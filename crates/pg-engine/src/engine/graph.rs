@@ -1,12 +1,13 @@
-//! Phase 5b-1 Stage A graph registry, DDL, DML, and derived-index maintenance.
+//! Phase 5b-1 graph registry, DML, derived indexes, and bounded traversal.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use pg_am_btree::BTreeAM;
 use pg_am_graph::{
-    GraphItem, GraphKeyCodec, GraphKeyKind, GraphMetadata, GraphStore, GRAPH_AM_OID,
+    GraphDirection, GraphHit, GraphItem, GraphKeyCodec, GraphKeyKind, GraphMetadata, GraphStore,
+    GraphTraversalAlgorithm, GraphTraversalOptions, GraphTraversalRequest, GRAPH_AM_OID,
     GRAPH_ITEM_COLUMNS, GRAPH_RECORD_EDGE, GRAPH_RECORD_NODE,
 };
 use pg_am_heap::access_method::{DeleteContext, InsertContext, UpdateContext};
@@ -41,13 +42,17 @@ pub(crate) struct GraphEntry {
 }
 
 impl Engine {
-    pub(crate) fn execute_graph_auto(&self, stmt: Statement) -> Result<QueryResult> {
+    pub(crate) fn execute_graph_auto(
+        &self,
+        stmt: Statement,
+        options: GraphTraversalOptions,
+    ) -> Result<QueryResult> {
         if let Statement::CreateGraph { name, directed } = stmt {
             return self.create_graph(&name, directed).map(|_| QueryResult::Ok);
         }
         self.auto_commit(|snap| {
             let xid = snap.current_xid();
-            self.execute_graph_dml(snap, xid, stmt)
+            self.execute_graph_dml(snap, xid, stmt, options, true)
         })
     }
 
@@ -56,11 +61,12 @@ impl Engine {
         snap: &Snapshot,
         xid: TxnId,
         stmt: Statement,
+        options: GraphTraversalOptions,
     ) -> Result<QueryResult> {
         // Graph integrity constraints must see the state after the table-lock
-        // wait, including this transaction's own writes. Ordinary SELECTs keep
-        // the explicit transaction's original SI snapshot.
-        self.execute_graph_dml(snap, xid, stmt)
+        // wait, including this transaction's own writes. Graph traversals are
+        // reads and keep the explicit transaction's original SI snapshot.
+        self.execute_graph_dml(snap, xid, stmt, options, false)
     }
 
     fn execute_graph_dml(
@@ -68,6 +74,8 @@ impl Engine {
         snap: &Snapshot,
         xid: TxnId,
         stmt: Statement,
+        options: GraphTraversalOptions,
+        refresh_traversal_snapshot: bool,
     ) -> Result<QueryResult> {
         match stmt {
             Statement::GraphAddNode {
@@ -122,9 +130,22 @@ impl Engine {
                 self.graph_delete_edge_inner(&snap, &graph, edge_id)
                     .map(QueryResult::Affected)
             }
-            Statement::GraphBfs(_) | Statement::GraphDfs(_) => Err(EngineError::Unsupported(
-                "graph traversal execution is implemented in Stage B".to_string(),
-            )),
+            Statement::GraphBfs(traversal) => self.execute_graph_traversal(
+                snap,
+                xid,
+                GraphTraversalAlgorithm::Bfs,
+                traversal,
+                options,
+                refresh_traversal_snapshot,
+            ),
+            Statement::GraphDfs(traversal) => self.execute_graph_traversal(
+                snap,
+                xid,
+                GraphTraversalAlgorithm::Dfs,
+                traversal,
+                options,
+                refresh_traversal_snapshot,
+            ),
             Statement::CreateGraph { .. } => Err(EngineError::InvalidArgument(
                 "CREATE GRAPH must run as a standalone DDL statement".to_string(),
             )),
@@ -588,7 +609,7 @@ impl Engine {
             .read()
             .get(name)
             .cloned()
-            .ok_or_else(|| EngineError::InvalidArgument(format!("graph {name:?} does not exist")))
+            .ok_or_else(|| EngineError::GraphNotFound(name.to_string()))
     }
 
     fn graph_index(&self, graph: &GraphEntry, kind: GraphKeyKind) -> Result<IndexEntry> {
@@ -962,4 +983,578 @@ fn graph_index_catalog_rows(
             ],
         ),
     ]
+}
+
+#[derive(Debug, Clone)]
+struct GraphWork {
+    source_tid: Tid,
+    node_id: i64,
+    depth: i32,
+    path: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GraphItemIds {
+    record_type: i32,
+    id: i64,
+    src: i64,
+    dst: i64,
+}
+
+impl Engine {
+    fn execute_graph_traversal(
+        &self,
+        snap: &Snapshot,
+        xid: TxnId,
+        algorithm: GraphTraversalAlgorithm,
+        traversal: crate::sql::GraphTraversal,
+        options: GraphTraversalOptions,
+        refresh_snapshot: bool,
+    ) -> Result<QueryResult> {
+        let direction = match traversal.direction {
+            crate::sql::GraphDirection::Out => GraphDirection::Out,
+            crate::sql::GraphDirection::In => GraphDirection::In,
+            crate::sql::GraphDirection::Both => GraphDirection::Both,
+        };
+        let mut request = GraphTraversalRequest::new(
+            algorithm,
+            graph_i64(&traversal.start_node_id, "graph start node ID")?,
+            direction,
+            traversal.max_depth,
+            options,
+        )
+        .map_err(graph_error)?;
+        let graph = self.lock_graph(xid, &traversal.graph, LockMode::AccessShare)?;
+        if !graph.metadata.directed {
+            request.direction = GraphDirection::Both;
+        }
+        if refresh_snapshot {
+            let (snap, _re_guard) = self.graph_snapshot_after_lock(snap, xid);
+            self.graph_traverse(&snap, &graph, &request)
+        } else {
+            self.graph_traverse(snap, &graph, &request)
+        }
+    }
+
+    fn graph_traverse(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        request: &GraphTraversalRequest,
+    ) -> Result<QueryResult> {
+        let Some(start) =
+            self.graph_lookup_identity_ids(snap, graph, GRAPH_RECORD_NODE, request.start_node_id)?
+        else {
+            if self.graph_has_visible_nodes(snap, graph)? {
+                return Err(EngineError::InvalidArgument(format!(
+                    "graph start node {} does not exist",
+                    request.start_node_id
+                )));
+            }
+            return Ok(graph_rows(Vec::new()));
+        };
+        let work = GraphWork {
+            source_tid: start.0,
+            node_id: start.1.id,
+            depth: 0,
+            path: vec![start.1.id],
+        };
+        let mut hits = Vec::new();
+        match request.algorithm {
+            GraphTraversalAlgorithm::Bfs => {
+                self.graph_bfs(snap, graph, request, work, &mut hits)?;
+                hits.sort_by_key(|hit| (hit.depth, hit.node_id));
+            }
+            GraphTraversalAlgorithm::Dfs => {
+                self.graph_dfs(snap, graph, request, work, &mut hits)?;
+            }
+        }
+        Ok(graph_rows(hits))
+    }
+
+    fn graph_lookup_identity_ids(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        record_type: i32,
+        id: i64,
+    ) -> Result<Option<(Tid, GraphItemIds)>> {
+        let key = GraphKeyCodec::identity(record_type, id);
+        let entry = self.graph_index(graph, GraphKeyKind::Identity)?;
+        for tid in self.open_btree(&entry)?.lookup_all(&key)? {
+            let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
+                continue;
+            };
+            let item = self.graph_read_item_ids(graph, visible_tid)?;
+            if item.record_type == record_type && item.id == id {
+                return Ok(Some((visible_tid, item)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn graph_read_item_ids(&self, graph: &GraphEntry, tid: Tid) -> Result<GraphItemIds> {
+        // This raw row read never detoasts properties. Traversal needs only the
+        // fixed-width identity fields, not the JSONB payload.
+        let (values, _) =
+            self.read_row_by_tid_with_node_id(&graph.table, &column_types(&graph.table), tid)?;
+        graph_item_ids_from_values(&values)
+    }
+
+    fn graph_has_visible_nodes(&self, snap: &Snapshot, graph: &GraphEntry) -> Result<bool> {
+        let start = GraphKeyCodec::identity(GRAPH_RECORD_NODE, i64::MIN);
+        let end = GraphKeyCodec::identity(GRAPH_RECORD_EDGE, i64::MIN);
+        let entry = self.graph_index(graph, GraphKeyKind::Identity)?;
+        let mut found = false;
+        self.open_btree(&entry)?
+            .try_for_each_range(Some(&start), Some(&end), |key, tid| {
+                if key.len() != start.len() {
+                    return Err(EngineError::Corrupted(format!(
+                        "graph identity index contains a malformed {}-byte key",
+                        key.len()
+                    )));
+                }
+                let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
+                    return Ok(true);
+                };
+                if self.graph_read_item_ids(graph, visible_tid)?.record_type == GRAPH_RECORD_NODE {
+                    found = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+        Ok(found)
+    }
+
+    fn graph_bfs(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        request: &GraphTraversalRequest,
+        start: GraphWork,
+        hits: &mut Vec<GraphHit>,
+    ) -> Result<()> {
+        let mut queue = VecDeque::from([start]);
+        let mut discovered = BTreeSet::from([queue[0].node_id]);
+        let mut response_bytes = 0usize;
+        while let Some(work) = queue.pop_front() {
+            self.push_graph_hit(
+                hits,
+                &work,
+                discovered.len(),
+                &mut response_bytes,
+                request.options,
+            )?;
+            if work.depth as u32 >= request.max_depth {
+                continue;
+            }
+            for (neighbor, _edge_id) in self.graph_neighbors(
+                snap,
+                graph,
+                request.direction,
+                work.node_id,
+                &discovered,
+                request.options,
+            )? {
+                Self::ensure_graph_discovery_budget(discovered.len(), request.options)?;
+                Self::ensure_graph_response_budget(
+                    response_bytes,
+                    neighbor,
+                    work.depth + 1,
+                    &work.path,
+                    request.options,
+                )?;
+                let Some(source_tid) = self.graph_node_tid(snap, graph, neighbor)? else {
+                    continue;
+                };
+                let mut path = work.path.clone();
+                path.push(neighbor);
+                discovered.insert(neighbor);
+                queue.push_back(GraphWork {
+                    source_tid,
+                    node_id: neighbor,
+                    depth: work.depth + 1,
+                    path,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn graph_dfs(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        request: &GraphTraversalRequest,
+        start: GraphWork,
+        hits: &mut Vec<GraphHit>,
+    ) -> Result<()> {
+        let mut visited = BTreeSet::new();
+        let mut response_bytes = 0usize;
+        self.graph_dfs_visit(
+            snap,
+            graph,
+            request,
+            start,
+            hits,
+            &mut visited,
+            &mut response_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn graph_dfs_visit(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        request: &GraphTraversalRequest,
+        work: GraphWork,
+        hits: &mut Vec<GraphHit>,
+        visited: &mut BTreeSet<i64>,
+        response_bytes: &mut usize,
+    ) -> Result<()> {
+        if !visited.insert(work.node_id) {
+            return Ok(());
+        }
+        self.push_graph_hit(hits, &work, visited.len(), response_bytes, request.options)?;
+        if work.depth as u32 >= request.max_depth {
+            return Ok(());
+        }
+        for (neighbor, _edge_id) in self.graph_neighbors(
+            snap,
+            graph,
+            request.direction,
+            work.node_id,
+            visited,
+            request.options,
+        )? {
+            if visited.contains(&neighbor) {
+                continue;
+            }
+            Self::ensure_graph_discovery_budget(visited.len(), request.options)?;
+            Self::ensure_graph_response_budget(
+                *response_bytes,
+                neighbor,
+                work.depth + 1,
+                &work.path,
+                request.options,
+            )?;
+            let Some(source_tid) = self.graph_node_tid(snap, graph, neighbor)? else {
+                continue;
+            };
+            let mut path = work.path.clone();
+            path.push(neighbor);
+            self.graph_dfs_visit(
+                snap,
+                graph,
+                request,
+                GraphWork {
+                    source_tid,
+                    node_id: neighbor,
+                    depth: work.depth + 1,
+                    path,
+                },
+                hits,
+                visited,
+                response_bytes,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn graph_neighbors(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        direction: GraphDirection,
+        node_id: i64,
+        discovered: &BTreeSet<i64>,
+        options: GraphTraversalOptions,
+    ) -> Result<Vec<(i64, i64)>> {
+        let mut neighbors: BTreeMap<i64, i64> = BTreeMap::new();
+        for kind in match direction {
+            GraphDirection::Out => vec![GraphKeyKind::Out],
+            GraphDirection::In => vec![GraphKeyKind::In],
+            GraphDirection::Both => vec![GraphKeyKind::Out, GraphKeyKind::In],
+        } {
+            self.graph_visit_adjacent_edges(snap, graph, kind, node_id, |item| {
+                let neighbor = match direction {
+                    GraphDirection::Out => item.dst,
+                    GraphDirection::In => item.src,
+                    GraphDirection::Both => {
+                        if item.src == node_id {
+                            item.dst
+                        } else {
+                            item.src
+                        }
+                    }
+                };
+                if discovered.contains(&neighbor) {
+                    return Ok(true);
+                }
+                if let Some(edge_id) = neighbors.get_mut(&neighbor) {
+                    *edge_id = (*edge_id).min(item.id);
+                    return Ok(true);
+                }
+                Self::ensure_graph_discovery_budget(discovered.len() + neighbors.len(), options)?;
+                neighbors.insert(neighbor, item.id);
+                Ok(true)
+            })?;
+        }
+        Ok(neighbors.into_iter().collect())
+    }
+
+    fn graph_visit_adjacent_edges<F>(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        kind: GraphKeyKind,
+        node_id: i64,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(GraphItemIds) -> Result<bool>,
+    {
+        let entry = self.graph_index(graph, kind)?;
+        let start = match kind {
+            GraphKeyKind::Out => GraphKeyCodec::out(GRAPH_RECORD_EDGE, node_id, i64::MIN),
+            GraphKeyKind::In => GraphKeyCodec::inbound(GRAPH_RECORD_EDGE, node_id, i64::MIN),
+            GraphKeyKind::Identity => {
+                return Err(EngineError::InvalidArgument(
+                    "identity is not an adjacency index".to_string(),
+                ))
+            }
+        };
+        self.open_btree(&entry)?
+            .try_for_each_range(Some(&start), None, |key, tid| {
+                if key.len() != start.len() {
+                    return Err(EngineError::Corrupted(format!(
+                        "graph adjacency index contains a malformed {}-byte key",
+                        key.len()
+                    )));
+                }
+                if key[..12] != start[..12] {
+                    return Ok(false);
+                }
+                let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
+                    return Ok(true);
+                };
+                let item = self.graph_read_item_ids(graph, visible_tid)?;
+                let matches = match kind {
+                    GraphKeyKind::Out => item.src == node_id,
+                    GraphKeyKind::In => item.dst == node_id,
+                    GraphKeyKind::Identity => unreachable!(),
+                };
+                if item.record_type == GRAPH_RECORD_EDGE && matches {
+                    visit(item)
+                } else {
+                    Ok(true)
+                }
+            })
+    }
+
+    fn graph_node_tid(
+        &self,
+        snap: &Snapshot,
+        graph: &GraphEntry,
+        node_id: i64,
+    ) -> Result<Option<Tid>> {
+        if let Some((tid, _)) =
+            self.graph_lookup_identity_ids(snap, graph, GRAPH_RECORD_NODE, node_id)?
+        {
+            return Ok(Some(tid));
+        }
+        if self.graph_identity_has_physical_entry(graph, node_id)? {
+            // A visible edge may point to a node committed after this
+            // transaction's snapshot. Skip that edge instead of treating the
+            // snapshot's invisibility as physical corruption.
+            return Ok(None);
+        }
+        Err(EngineError::Corrupted(format!(
+            "graph adjacency references missing node {node_id}"
+        )))
+    }
+
+    fn graph_identity_has_physical_entry(&self, graph: &GraphEntry, node_id: i64) -> Result<bool> {
+        let key = GraphKeyCodec::identity(GRAPH_RECORD_NODE, node_id);
+        let entry = self.graph_index(graph, GraphKeyKind::Identity)?;
+        for tid in self.open_btree(&entry)?.lookup_all(&key)? {
+            let item = self.graph_read_item_ids(graph, tid)?;
+            if item.record_type == GRAPH_RECORD_NODE && item.id == node_id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn ensure_graph_discovery_budget(
+        discovered: usize,
+        options: GraphTraversalOptions,
+    ) -> Result<()> {
+        if discovered >= options.max_results {
+            return Err(graph_budget_error(
+                "result",
+                "max_results",
+                options.max_results,
+            ));
+        }
+        if discovered >= options.max_visited_nodes {
+            return Err(graph_budget_error(
+                "visited-node",
+                "max_visited_nodes",
+                options.max_visited_nodes,
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_graph_response_budget(
+        current_bytes: usize,
+        neighbor: i64,
+        depth: i32,
+        parent_path: &[i64],
+        options: GraphTraversalOptions,
+    ) -> Result<()> {
+        let projected = current_bytes
+            .checked_add(graph_response_bytes(
+                neighbor,
+                depth,
+                parent_path,
+                Some(neighbor),
+            ))
+            .ok_or_else(|| graph_budget_overflow("projected-value"))?;
+        if projected > options.max_response_bytes {
+            return Err(graph_budget_error(
+                "projected-value",
+                "max_response_bytes",
+                options.max_response_bytes,
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_graph_hit(
+        &self,
+        hits: &mut Vec<GraphHit>,
+        work: &GraphWork,
+        visited_count: usize,
+        response_bytes: &mut usize,
+        options: GraphTraversalOptions,
+    ) -> Result<()> {
+        if hits.len() >= options.max_results {
+            return Err(graph_budget_error(
+                "result",
+                "max_results",
+                options.max_results,
+            ));
+        }
+        if visited_count > options.max_visited_nodes {
+            return Err(graph_budget_error(
+                "visited-node",
+                "max_visited_nodes",
+                options.max_visited_nodes,
+            ));
+        }
+        let next_response_bytes = response_bytes
+            .checked_add(graph_work_response_bytes(work))
+            .ok_or_else(|| graph_budget_overflow("projected-value"))?;
+        if next_response_bytes > options.max_response_bytes {
+            return Err(graph_budget_error(
+                "projected-value",
+                "max_response_bytes",
+                options.max_response_bytes,
+            ));
+        }
+        hits.push(
+            GraphHit::new(work.source_tid, work.node_id, work.depth, &work.path)
+                .map_err(graph_error)?,
+        );
+        *response_bytes = next_response_bytes;
+        Ok(())
+    }
+}
+
+fn graph_budget_error(kind: &str, key: &str, max: usize) -> EngineError {
+    EngineError::Unsupported(format!(
+        "graph traversal {kind} budget exceeded: {key}={max}; reduce MAX_DEPTH or increase the configured budget"
+    ))
+}
+
+fn graph_budget_overflow(kind: &str) -> EngineError {
+    EngineError::Unsupported(format!(
+        "graph traversal {kind} budget overflow; reduce MAX_DEPTH or increase the configured budget"
+    ))
+}
+
+fn graph_item_ids_from_values(values: &[Value]) -> Result<GraphItemIds> {
+    let [Some(Datum::Int4(record_type)), Some(Datum::Int8(id)), Some(Datum::Int8(src)), Some(Datum::Int8(dst)), Some(properties)] =
+        values
+    else {
+        return Err(EngineError::Corrupted(
+            "GraphItem contains NULL or mistyped attributes".to_string(),
+        ));
+    };
+    if !matches!(properties, Datum::Jsonb(_) | Datum::External(_)) {
+        return Err(EngineError::Corrupted(
+            "GraphItem properties are not JSONB or a TOAST pointer".to_string(),
+        ));
+    }
+    match *record_type {
+        GRAPH_RECORD_NODE if id == src && id == dst => {}
+        GRAPH_RECORD_NODE => {
+            return Err(EngineError::Corrupted(
+                "graph node requires id = src = dst".to_string(),
+            ))
+        }
+        GRAPH_RECORD_EDGE => {}
+        other => {
+            return Err(EngineError::Corrupted(format!(
+                "unknown graph record_type {other}"
+            )))
+        }
+    }
+    Ok(GraphItemIds {
+        record_type: *record_type,
+        id: *id,
+        src: *src,
+        dst: *dst,
+    })
+}
+
+fn graph_rows(hits: Vec<GraphHit>) -> QueryResult {
+    QueryResult::Rows {
+        columns: vec![
+            "node_id".to_string(),
+            "depth".to_string(),
+            "path".to_string(),
+        ],
+        rows: hits
+            .into_iter()
+            .map(|hit| {
+                vec![
+                    Some(Datum::Int8(hit.node_id)),
+                    Some(Datum::Int4(hit.depth)),
+                    Some(Datum::Jsonb(hit.path)),
+                ]
+            })
+            .collect(),
+    }
+}
+
+fn graph_work_response_bytes(work: &GraphWork) -> usize {
+    graph_response_bytes(work.node_id, work.depth, &work.path, None)
+}
+
+fn graph_response_bytes(node_id: i64, depth: i32, path: &[i64], suffix: Option<i64>) -> usize {
+    node_id.to_string().len() + depth.to_string().len() + graph_path_json_bytes(path, suffix)
+}
+
+fn graph_path_json_bytes(path: &[i64], suffix: Option<i64>) -> usize {
+    let count = path.len() + usize::from(suffix.is_some());
+    2 + count.saturating_sub(1)
+        + path
+            .iter()
+            .chain(suffix.iter())
+            .map(|node_id| node_id.to_string().len())
+            .sum::<usize>()
 }

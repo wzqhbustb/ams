@@ -283,6 +283,9 @@ pub struct EngineConfig {
     /// Defaults to the built-in mixed analyzer; custom configurations are
     /// accepted only when the persisted identity matches exactly.
     pub inverted_analyzer: pg_am_inverted::AnalyzerConfig,
+    /// Hard result, visited-node, and projected-value-byte budgets for graph
+    /// traversal. Wire and ordinary SQL execution always use this config.
+    pub graph_traversal: pg_am_graph::GraphTraversalOptions,
 }
 
 impl EngineConfig {
@@ -297,6 +300,7 @@ impl EngineConfig {
             inverted_merge_enabled: true,
             inverted_seal_batch_size: 128,
             inverted_analyzer: pg_am_inverted::AnalyzerConfig::builtin(),
+            graph_traversal: pg_am_graph::GraphTraversalOptions::default(),
         }
     }
 }
@@ -358,6 +362,20 @@ pub enum Predicate {
         /// The value to compare against (type must match the column).
         value: Datum,
     },
+    /// Keep rows whose column `col_index` is greater than or equal to `value`.
+    GtEq {
+        /// 0-based column position in the table's schema.
+        col_index: usize,
+        /// The value to compare against (type must match the column).
+        value: Datum,
+    },
+    /// Keep rows whose column `col_index` is less than or equal to `value`.
+    LtEq {
+        /// 0-based column position in the table's schema.
+        col_index: usize,
+        /// The value to compare against (type must match the column).
+        value: Datum,
+    },
     /// Keep rows whose TEXT column matches the analyzed full-text query.
     FullText {
         /// 0-based column position in the table's schema.
@@ -376,6 +394,8 @@ impl Predicate {
             Predicate::Eq { col_index, .. }
             | Predicate::Lt { col_index, .. }
             | Predicate::Gt { col_index, .. }
+            | Predicate::GtEq { col_index, .. }
+            | Predicate::LtEq { col_index, .. }
             | Predicate::FullText { col_index, .. } => *col_index,
         }
     }
@@ -386,6 +406,8 @@ impl Predicate {
             Predicate::Eq { value, .. }
             | Predicate::Lt { value, .. }
             | Predicate::Gt { value, .. }
+            | Predicate::GtEq { value, .. }
+            | Predicate::LtEq { value, .. }
             | Predicate::FullText { value, .. } => value,
         }
     }
@@ -399,6 +421,8 @@ impl Predicate {
             Predicate::Eq { value, .. } => d == value,
             Predicate::Lt { value, .. } => d < value,
             Predicate::Gt { value, .. } => d > value,
+            Predicate::GtEq { value, .. } => d >= value,
+            Predicate::LtEq { value, .. } => d <= value,
             Predicate::FullText {
                 value: Datum::Text(query),
                 analyzer,
@@ -760,6 +784,8 @@ pub struct Engine {
     inverted_merge_enabled: bool,
     /// Analyzer identity used when creating new inverted segments.
     inverted_analyzer: pg_am_inverted::AnalyzerConfig,
+    /// Graph traversal budgets supplied by [`EngineConfig`].
+    graph_traversal_options: pg_am_graph::GraphTraversalOptions,
     sequences: SequenceManager,
 }
 
@@ -1376,6 +1402,7 @@ impl Engine {
             inverted_seal_batch_size: config.inverted_seal_batch_size,
             inverted_merge_enabled: config.inverted_merge_enabled,
             inverted_analyzer: config.inverted_analyzer,
+            graph_traversal_options: config.graph_traversal,
             sequences,
         };
         engine.initialize_sequences()?;
@@ -6508,7 +6535,7 @@ impl Engine {
     ) -> Result<QueryResult> {
         let started = Instant::now();
         let stmt = sql::parse(sql)?;
-        self.exec_parsed(session, txn, sql, started, stmt, None)
+        self.exec_parsed(session, txn, sql, started, stmt, None, None)
     }
 
     /// Execute an AP query synchronously without nesting a runtime on the current thread.
@@ -6642,7 +6669,28 @@ impl Engine {
     ) -> Result<QueryResult> {
         let started = Instant::now();
         let stmt = sql::parse(sql)?;
-        self.exec_parsed(session, txn, sql, started, stmt, Some(params))
+        self.exec_parsed(session, txn, sql, started, stmt, Some(params), None)
+    }
+
+    /// Execute one SQL statement with explicit Graph traversal budgets.
+    pub fn exec_with_options(
+        &self,
+        txn: Option<&TxnHandle>,
+        sql: &str,
+        graph_options: pg_am_graph::GraphTraversalOptions,
+    ) -> Result<QueryResult> {
+        let mut session = SqlSession::new(NEXT_SQL_SESSION_ID.fetch_add(1, Ordering::Relaxed));
+        let started = Instant::now();
+        let stmt = sql::parse(sql)?;
+        self.exec_parsed(
+            &mut session,
+            txn,
+            sql,
+            started,
+            stmt,
+            None,
+            Some(graph_options),
+        )
     }
 
     /// Infer the schema type of every parameter slot in `$1..$max` order.
@@ -6661,6 +6709,7 @@ impl Engine {
         Ok(inference.slots)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_parsed(
         &self,
         session: &mut SqlSession,
@@ -6669,18 +6718,19 @@ impl Engine {
         started: Instant,
         stmt: Statement,
         params: Option<&[Value]>,
+        graph_options: Option<pg_am_graph::GraphTraversalOptions>,
     ) -> Result<QueryResult> {
         let mut path = ExecutionPath::of(&stmt);
         let result = match params {
             Some(params) => self
                 .bind_parameters(stmt, params)
                 .and_then(|stmt| match txn {
-                    None => self.exec_auto(session, stmt, &mut path),
-                    Some(handle) => self.exec_txn(session, handle, stmt, &mut path),
+                    None => self.exec_auto(session, stmt, &mut path, graph_options),
+                    Some(handle) => self.exec_txn(session, handle, stmt, &mut path, graph_options),
                 }),
             None => match txn {
-                None => self.exec_auto(session, stmt, &mut path),
-                Some(handle) => self.exec_txn(session, handle, stmt, &mut path),
+                None => self.exec_auto(session, stmt, &mut path, graph_options),
+                Some(handle) => self.exec_txn(session, handle, stmt, &mut path, graph_options),
             },
         };
         // F2 (Stage E review): capacity 0 means "stats off" — skip the
@@ -6742,25 +6792,34 @@ impl Engine {
         })
     }
 
-    fn explain_graph(stmt: &Statement) -> Option<QueryResult> {
+    fn explain_graph(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
         let (algorithm, traversal) = match stmt {
             Statement::GraphBfs(traversal) => ("BFS", traversal),
             Statement::GraphDfs(traversal) => ("DFS", traversal),
             _ => return None,
         };
-        let direction = match traversal.direction {
+        let graph = match self.graph_entry(&traversal.graph) {
+            Ok(graph) => graph,
+            Err(error) => return Some(Err(error)),
+        };
+        let requested_direction = match traversal.direction {
             sql::GraphDirection::Out => "OUT",
             sql::GraphDirection::In => "IN",
             sql::GraphDirection::Both => "BOTH",
         };
+        let effective_direction = if graph.metadata.directed {
+            requested_direction
+        } else {
+            "BOTH"
+        };
         let plan = format!(
-            "GraphTraversal algorithm={algorithm} graph={} direction={direction} max_depth={} indexes=identity,out,in est_candidates=unknown",
+            "GraphTraversal algorithm={algorithm} graph={} direction={effective_direction} requested_direction={requested_direction} max_depth={} indexes=identity,out,in est_candidates=unknown",
             traversal.graph, traversal.max_depth
         );
-        Some(QueryResult::Rows {
+        Some(Ok(QueryResult::Rows {
             columns: vec!["plan".to_string()],
             rows: vec![vec![Some(Datum::Text(plan))]],
-        })
+        }))
     }
 
     fn exec_auto(
@@ -6768,6 +6827,7 @@ impl Engine {
         session: &mut SqlSession,
         stmt: Statement,
         path: &mut ExecutionPath,
+        graph_options: Option<pg_am_graph::GraphTraversalOptions>,
     ) -> Result<QueryResult> {
         match stmt {
             // Transaction control is programmatic only (Stage O review):
@@ -6786,8 +6846,8 @@ impl Engine {
                 self.sequence_query(session, function, &sequence)
             }
             Statement::Explain(inner) => {
-                if let Some(result) = Self::explain_graph(&inner) {
-                    return Ok(result);
+                if let Some(result) = self.explain_graph(&inner) {
+                    return result;
                 }
                 let Statement::Select {
                     table,
@@ -7054,7 +7114,8 @@ impl Engine {
             | Statement::GraphDeleteNode { .. }
             | Statement::GraphDeleteEdge { .. }
             | Statement::GraphBfs(_)
-            | Statement::GraphDfs(_)) => self.execute_graph_auto(graph),
+            | Statement::GraphDfs(_)) => self
+                .execute_graph_auto(graph, graph_options.unwrap_or(self.graph_traversal_options)),
         }
     }
 
@@ -7064,6 +7125,7 @@ impl Engine {
         handle: &TxnHandle,
         stmt: Statement,
         path: &mut ExecutionPath,
+        graph_options: Option<pg_am_graph::GraphTraversalOptions>,
     ) -> Result<QueryResult> {
         // A handle is bound to its creating engine (Stage O review): using
         // it against another instance would run statements against the wrong
@@ -7089,8 +7151,8 @@ impl Engine {
                 self.sequence_query(session, function, &sequence)
             }
             Statement::Explain(inner) => {
-                if let Some(result) = Self::explain_graph(&inner) {
-                    return Ok(result);
+                if let Some(result) = self.explain_graph(&inner) {
+                    return result;
                 }
                 let Statement::Select {
                     table,
@@ -7248,7 +7310,12 @@ impl Engine {
             | Statement::GraphDeleteNode { .. }
             | Statement::GraphDeleteEdge { .. }
             | Statement::GraphBfs(_)
-            | Statement::GraphDfs(_)) => self.execute_graph_txn(&snap, handle.xid(), graph),
+            | Statement::GraphDfs(_)) => self.execute_graph_txn(
+                &snap,
+                handle.xid(),
+                graph,
+                graph_options.unwrap_or(self.graph_traversal_options),
+            ),
         }
     }
 
@@ -7911,6 +7978,14 @@ impl Engine {
         self.registry.read().get(table).cloned()
     }
 
+    /// Return a live graph's side-file metadata when `name` is registered.
+    pub fn describe_graph(&self, name: &str) -> Option<pg_am_graph::GraphMetadata> {
+        self.graphs
+            .read()
+            .get(name)
+            .map(|entry| entry.metadata.clone())
+    }
+
     /// The storage engine handle (testing / advanced use).
     pub fn storage(&self) -> &StorageEngine {
         &self.storage
@@ -8371,6 +8446,8 @@ pub(crate) fn filter_to_predicate_with_analyzer(
         CmpOp::Eq => Predicate::Eq { col_index, value },
         CmpOp::Lt => Predicate::Lt { col_index, value },
         CmpOp::Gt => Predicate::Gt { col_index, value },
+        CmpOp::GtEq => Predicate::GtEq { col_index, value },
+        CmpOp::LtEq => Predicate::LtEq { col_index, value },
         CmpOp::FullText => Predicate::FullText {
             col_index,
             value,
@@ -8636,6 +8713,7 @@ fn parameter_to_literal(
     let (actual, literal) = match datum {
         Datum::Int4(value) => (ColumnType::Int4, Literal::Int(i64::from(*value))),
         Datum::Int8(value) => (ColumnType::Int8, Literal::Int(*value)),
+        Datum::Timestamptz(value) => (ColumnType::Timestamptz, Literal::Int(*value)),
         Datum::Float8(value) => (ColumnType::Float8, Literal::Float(*value)),
         Datum::Text(value) => (ColumnType::Text, Literal::Str(value.clone())),
         Datum::Jsonb(value) => {
@@ -11299,6 +11377,10 @@ mod tests {
             engine.parameter_types(&stmt).unwrap(),
             vec![Some(ColumnType::Int8), Some(ColumnType::Jsonb)]
         );
+        engine.exec(None, "CREATE GRAPH g").unwrap();
+        engine
+            .exec(None, "GRAPH ADD NODE g 1 PROPERTIES '{}'")
+            .unwrap();
         let result = engine
             .exec(None, "EXPLAIN GRAPH BFS g 1 OUT MAX_DEPTH 3")
             .unwrap();
@@ -11314,10 +11396,13 @@ mod tests {
         assert!(plan.contains("max_depth=3"));
         assert!(plan.contains("indexes=identity,out,in"));
         assert!(plan.contains("est_candidates=unknown"));
-        assert!(matches!(
-            engine.exec(None, "GRAPH BFS g 1 OUT MAX_DEPTH 3"),
-            Err(EngineError::Unsupported(_))
-        ));
+        let traversal = engine.exec(None, "GRAPH BFS g 1 OUT MAX_DEPTH 3").unwrap();
+        let QueryResult::Rows { columns, rows } = traversal else {
+            panic!("expected Graph traversal")
+        };
+        assert_eq!(columns, ["node_id", "depth", "path"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Some(Datum::Int8(1)));
         engine.shutdown();
     }
 }

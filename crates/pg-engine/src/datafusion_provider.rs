@@ -1017,8 +1017,12 @@ fn df_filter(expr: &Expr, entry: &TableEntry) -> Option<SqlFilter> {
         (Operator::Eq, _) => CmpOp::Eq,
         (Operator::Lt, false) => CmpOp::Lt,
         (Operator::Gt, false) => CmpOp::Gt,
+        (Operator::GtEq, false) => CmpOp::GtEq,
+        (Operator::LtEq, false) => CmpOp::LtEq,
         (Operator::Lt, true) => CmpOp::Gt,
         (Operator::Gt, true) => CmpOp::Lt,
+        (Operator::LtEq, true) => CmpOp::GtEq,
+        (Operator::GtEq, true) => CmpOp::LtEq,
         _ => return None,
     };
     let value = match scalar {

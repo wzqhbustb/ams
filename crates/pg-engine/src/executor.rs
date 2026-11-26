@@ -795,6 +795,19 @@ fn execute_btree(
             .into_iter()
             .map(|(_, tid)| tid)
             .collect(),
+        CmpOp::GtEq => index
+            .range_scan(Some(key.as_slice()), None)?
+            .into_iter()
+            .map(|(_, tid)| tid)
+            .collect(),
+        // range_scan's end is EXCLUSIVE. Add the equal-key entries separately
+        // so `<=` does not lose the boundary (including duplicate keys).
+        CmpOp::LtEq => index
+            .range_scan(None, Some(key.as_slice()))?
+            .into_iter()
+            .map(|(_, tid)| tid)
+            .chain(index.lookup_all(&key)?)
+            .collect(),
         CmpOp::FullText => {
             return Err(EngineError::Unsupported(
                 "a full-text predicate cannot execute through a B+Tree".to_string(),
@@ -1072,6 +1085,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(Datum::Int8(1))]
         );
+    }
+
+    #[test]
+    fn inclusive_range_scans_keep_boundary_duplicates() {
+        let (_tmp, engine) = setup(true);
+        engine
+            .exec(None, "INSERT INTO t VALUES (2, 'dup')")
+            .unwrap();
+        for (op, expected) in [(CmpOp::GtEq, vec![2, 2, 3]), (CmpOp::LtEq, vec![1, 2, 2])] {
+            let output = execute_with(
+                &engine,
+                Some(Filter {
+                    column: "id".to_string(),
+                    op,
+                    value: Literal::Int(2),
+                }),
+            );
+            assert!(matches!(output.plan.spec, ScanSpec::BTree(_)));
+            assert_eq!(
+                output
+                    .rows
+                    .into_iter()
+                    .map(|(_, values)| values[0].clone())
+                    .collect::<Vec<_>>(),
+                expected
+                    .into_iter()
+                    .map(|value| Some(Datum::Int8(value)))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     fn setup_text_index() -> (TempDir, Engine) {

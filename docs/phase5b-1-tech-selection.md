@@ -1,6 +1,6 @@
 # Phase 5b-1 技术选型：Graph AM 与 multi-AM GC coordinator
 
-版本：v1.13（2026-11-25）
+版本：v1.18（2026-11-26）
 状态：技术选型草案，供后续 coding plan 与 Stage 拆分直接引用
 前置事实：Phase 1（存储/MVCC/B+Tree）、Phase 2（HNSW）、Phase 3（inverted）与 Phase 4a（SQL TP/ANN、Extended Query、TOAST、DataFusion AP、Sequence/SERIAL）已完成。当前已满足 Graph 所需的 SQL 层和 multi-AM GC 所需的 ≥2 AM 条件。Phase 2 的 24h 压测、CI coverage 与 `phase2-m6` tag 继续并行，不阻塞本阶段。
 
@@ -49,7 +49,7 @@
 
 | 已有能力 | 本阶段使用方式 | 硬约束 |
 |---|---|---|
-| `AccessMethod`（`pg-am-heap/src/access_method.rs`） | Graph AM 注册、build、恢复入口 | `build` 初始化 GraphStore；`search` 仅 BFS/DFS；`insert/delete/scan` 显式 `Unsupported`，Graph DML 只走 GraphStore API；`freshness()` 返回 `None`（同步 AM，不走 Tier 2）。禁止空 Ok、空 Vec 或伪造 heap tuple |
+| `AccessMethod`（`pg-am-heap/src/access_method.rs`） | Graph AM 注册、build、恢复入口 | `build` 初始化 GraphStore；BFS/DFS 由拥有 heap 快照的 pg-engine adapter 执行，metadata-only `GraphStore::search` 保持响亮 `Unsupported`；`insert/delete/scan` 显式 `Unsupported`，Graph DML 只走 GraphStore API；`freshness()` 返回 `None`（同步 AM，不走 Tier 2）。禁止空 Ok、空 Vec 或伪造 heap tuple |
 | heap AM、slotted page、HOT、TOAST | GraphItem 的持久化、属性外置、版本可见性 | Graph 与所有其他表共用同一 heap/WAL/MVCC 事实源 |
 | B+Tree（`pg-am-btree`） | `src` / `dst` 邻接索引、空页合并与清理 | 不引入第二套邻接索引导航；先索引清理，再堆物理回收 |
 | `pg-txn` Snapshot / SnapshotGuard / visibility | Graph 遍历和 GC 的旧快照保护 | 禁止 `Snapshot::everything()` 代替真实快照；Guard 覆盖完整执行流 |
@@ -145,7 +145,7 @@ in       = record_type:u32 + dst:u64 + id:u64
 
 - 字段继续使用既有 sign-flipped big-endian，保证字节序等于原生整数序。
 - `identity` 同时服务 `record_type=node AND id=node_id` 的节点查重和 `record_type=edge AND id=edge_id` 的精确删除，不再依赖 src/dst 扫描。
-- `out`/`in` 的 `(neighbor_id,edge_id)` 顺序由索引天然提供，不需要额外内存排序；遍历时只取 `record_type=edge` 前缀，node 记录不会混入边结果。
+- `out`/`in` 的物理索引序是 `(src/dst,edge_id)`，并不直接提供 `(neighbor_id,edge_id)` 顺序；遍历用受预算约束的 BTreeMap 按 `(neighbor_id,edge_id)` 归并去重。读取只取 `record_type=edge` 前缀，node 记录不会混入边结果。
 
 选择单一 relation 而非 nodes/edges 两张表，原因：
 
@@ -225,7 +225,7 @@ GRAPH DFS g 1 BOTH MAX_DEPTH 2;
 - `GRAPH DELETE NODE` 同事务级联删除全部关联边；`GRAPH DELETE EDGE` 按 `edge_id` 精确定位。
 - Graph DML 使用普通 auto-commit 或显式事务，遵守现有隐式/显式事务失败语义。
 
-**QueryStats 与 EXPLAIN**：Graph 查询进入 SQL text path 统计，新增 `ExecutionPath::GraphTraversal`；`EXPLAIN GRAPH BFS` 输出 direction/max_depth、identity/out/in 索引及估计候选数，不得漏报或伪装成普通 SeqScan。
+**QueryStats 与 EXPLAIN**：Graph 查询进入 SQL text path 统计，新增 `ExecutionPath::GraphTraversal`；`EXPLAIN GRAPH BFS` 输出有效 direction、requested_direction、max_depth、identity/out/in 索引及估计候选数，不得漏报或伪装成普通 SeqScan。无向图的有效方向必须为 BOTH；当前没有图统计，`est_candidates=unknown` 是明确的降级值，后续统计工作再替换为数值。
 
 **Graph 完整性与锁协议**：`GRAPH ADD NODE`、`GRAPH ADD EDGE`、`GRAPH DELETE NODE` 在整个 DML 临界区使用 `AccessExclusive`，序列化所有同类写操作，不能只依赖 B+Tree 去重或事务隔离：
 
@@ -243,10 +243,11 @@ GRAPH DFS g 1 BOTH MAX_DEPTH 2;
 - BFS：按 `(depth,node_id)` 输出最短路径；同层按节点 ID 升序。
 - DFS：按前序输出，邻接按 `(neighbor_id,edge_id)` 升序，确保字节级可复现。
 - `path` 是从 start 到当前节点的节点 ID 数组，包含 start 和当前节点。
-- 邻接项只在去重后进入队列；`visited` 使用有界 `HashSet/HashMap`，总大小受当前遍历触及的节点数限制。
-- 不存在的 start、非法深度、非 Graph 名称均返回结构化错误；空图返回空结果集而非异常。**Stage B 必须在 engine 的执行与 EXPLAIN 两条路径都校验 graph 注册表，并把 wire 的 relation 存在性预检扩展到 `GraphBfs/GraphDfs` 及 EXPLAIN 包裹形态**；Stage 0 尚无注册表，只允许冻结计划形状，不得把当前 `EXPLAIN GRAPH ... nosuchgraph` 成功当作最终语义。
+- BFS 的 discovered 在入队前去重并限制队列规模；DFS 用最大深度为 3 的确定性递归前序，不积累重复 stack work。邻接索引用可提前停止的流式扫描，按 `(neighbor_id,edge_id)` 归并，且只读取固定宽度身份字段，不 detoast 未使用的 JSONB 属性。
+- 不存在的 start、非法深度、非 Graph 名称均返回结构化错误；当前快照没有任何可见节点时按空图返回空结果集而非异常。**Stage B 必须在 engine 的执行与 EXPLAIN 两条路径都校验 graph 注册表，并把 wire 的 relation 存在性预检扩展到 `GraphBfs/GraphDfs` 及 EXPLAIN 包裹形态**；Stage 0 尚无注册表，只允许冻结计划形状，不得把当前 `EXPLAIN GRAPH ... nosuchgraph` 成功当作最终语义。
+- auto-commit 遍历在锁后刷新语句快照；显式事务的只读遍历沿用原 SI 快照，锁后刷新只用于 Graph DML 的完整性检查。无向图把 OUT/IN/BOTH 都视为双向遍历，不复制物理边。
 
-**遍历资源预算**：`GraphTraversalOptions { max_results, max_visited_nodes, max_response_bytes }` 是硬性预算，而不是“图有多大就能用多少内存”。默认上限分别为 100,000 条结果、1,000,000 个 visited 节点和 16 MiB 响应字节；构造 path、队列和响应前都先检查预算，超限返回 `Capacity` 并附可重试/分页提示，不把部分结果伪装成完整结果。预算配置只允许 engine config，不引入新的 SQL 语法。后续若支持分页，resume token 必须包含 `(direction,last_depth,last_node_id)`，且保持相同排序和去重语义。
+**遍历资源预算**：`GraphTraversalOptions { max_results, max_visited_nodes, max_response_bytes }` 是硬性预算，而不是“图有多大就能用多少内存”。默认上限分别为 100,000 条结果、1,000,000 个 visited 节点和 16 MiB 投影字段内容字节；构造 path、队列和响应前都先检查预算。为兼容冻结 API，`max_response_bytes` 保留原名，但它只计算十进制 `node_id`/`depth` 文本与 `path` JSON 的实际长度，**不是 Wire 帧字节或分配器内存字节**。超限返回 `Capacity`，错误消息提示减小 MAX_DEPTH 或增大配置预算，不把部分结果伪装成完整结果。预算由 engine config 提供，Wire 与普通 SQL 不开放 SQL 配置；typed `exec_with_options` 仅作为测试和高级调用方的显式逐调用覆盖。后续若支持分页，resume token 必须包含 `(direction,last_depth,last_node_id)`，且保持相同排序和去重语义。
 
 ### 5.3 Time-range query routing（接口预留）
 
@@ -254,7 +255,7 @@ ROADMAP 将 time-range routing 归为 Phase 4a 的 planner predicate routing。*
 
 - `created_at BETWEEN low AND high` 规范化为 `created_at >= low AND created_at <= high`，两端均要求合法 TIMESTAMPTZ；开区间与 `NULL` 语义保持与现有 predicate 一致。
 - 为未来的 `AmKind::TimeSeries` / `ScanSpec::TimeSeries` 保留注册位置，Phase 5a 落地前由精确 SeqScan 处理，不伪造 TimeSeries 路径、统计或索引结果。
-- 多个时间范围条件只允许 AND 组合；OR、跨列比较和非 `BETWEEN` 的复杂表达式沿用 Phase 4a 的精确回退，不提前扩展 planner。
+- 当前 mini parser 只接受单个 `BETWEEN`，不与额外 AND 谓词组合；`BETWEEN ... AND ... AND ...` 与 `... AND ... BETWEEN ...` 两种顺序均响亮返回 `InvalidArgument`，避免双谓词 AST 静默丢弃上界。显式 `>=`/`<=` 继续支持，包括 B+Tree 路径与边界重复键；OR、跨列比较和复杂表达式沿用 Phase 4a 的精确回退，不提前扩展 planner。
 
 ---
 
@@ -488,6 +489,8 @@ PageFreeV2 {
 
 性能数字必须记录硬件、OS、Rust 版本、数据/查询 hash、并发度和是否 warm cache。不能用微基准小图结果冒充百万边验收。
 
+**Stage B 外部 review 性能登记（非百万边实测）**：2,000 nodes × 64 = 128,000 edges 的 release 3 跳 BFS 实测为 OUT 51ms、IN 64ms、BOTH 109ms；按相同度分布线性外推，百万边约 0.4–0.9s，是 <50ms 目标的 8–17 倍，且更大索引可能更慢。构建 128,000 边约 19 分钟（约 9ms/edge，sequence WAL+fsync 与 catalog 更新是主要成本），百万边构建可能需要约两小时。Stage E 开工前必须裁决：优化邻接读取（减少重复 pin 与未输出 `source_tid` 的 identity 点查）并为 sequence 增加批量预登记，或正式调整指标/数据集；不得把该外推当成百万边实测结果。
+
 ---
 
 ## §11 测试与 CI 注册
@@ -535,9 +538,10 @@ PageFreeV2 {
 ## §14 风险与开放问题（登记，不阻塞）
 
 - **Graph DML 串行化**：三类完整性 DML 使用 `AccessExclusive`，写吞吐有明确上限；只有证明该协议正确后，才评估是否需要更细粒度的写锁，不在首版引入未定义的 graph write gate。
+- **Graph 读写锁与升级死锁（Stage E 前裁决）**：显式事务的遍历持 `AccessShare` 至事务结束，`ADD NODE`、`ADD EDGE`、`DELETE NODE` 的 `AccessExclusive` 会等待；写者排队后，防饿死规则还会阻塞后续遍历、`UPDATE NODE` 和 `DELETE EDGE`。两个会话各自“先遍历再加边”会在锁升级时互等并形成死锁，检测器约 80–100ms 选出牺牲者，被杀方可重试，不是永久挂起。单 Agent 低频写入的主场景影响有限，Stage B 仅登记；若要多会话事务内“先查后写”，Stage E 前必须完成更细粒度锁/短读锁协议与升级回归，否则明确该用法不受支持，仅保留检测器与重试约束。
 - **关系级短停写**：空 leaf merge 的父指针更新需要 `AccessExclusive`，这是首版明确接受的正确性降级；必须测量窗口，不能描述成完全 online/no-pause。
 - **多关系 GC 头阻塞**：单 worker 简单可靠，但大关系可能拖慢其他关系；后续按公平调度和页预算优化，不提前引入多 worker 锁竞争。
-- **Graph 遍历内存**：已有结果数、visited 和响应字节硬预算，超限返回 `Capacity`，不静默截断；枢纽节点场景仍需后续确定性分页。
+- **Graph 遍历资源**：已有结果数、visited 和投影字段内容字节硬预算，超限返回 `Capacity`，不静默截断；流式邻接只限制内存，不限制重复边/已访问边产生的 I/O，枢纽节点场景仍需确定性分页与 Stage E 重复边基准。`try_for_each_range` 在叶页读 guard 下执行回调，调用方禁止写入或重入同一 B+Tree，并保持 B+Tree→heap 的读取锁序。
 - **JSONB 语义**：首版只做合法性校验和文本输出，不保证对象键序、数值精度比较或 JSONPath。
 - **R2 行格式升级与多索引 backfill**：交叉引用 `docs/architecture-risks.md` R2。该 RFC 必须单独进行，不在 5b-1 顺手实施；当前 HNSW 的“仅空表可建、每表至多一个索引、不 backfill、行内单 NodeId”约束继续有效，GC coordinator 不得借此扩大范围。
 - **超大图遍历**：百万边是验收规模，不是无限扩展承诺；分布式遍历、分页和更复杂图算法不在本阶段。
@@ -576,3 +580,8 @@ PageFreeV2 {
 | v1.11 | 2026-11-25 | Stage A 深度审查修复：邻接扫描遇到非 20 字节 key 改为 `Corrupted`，避免级联删除静默漏边；side file 存在性校验同时从 Graph 索引和内部 Graph catalog relation 推导，覆盖全部索引与 side file 联合损坏。补对应回归。 |
 | v1.12 | 2026-11-25 | Stage A 并发修复：非 HOT 更新只插入新 TID 项，删除也保留旧项至 vacuum，未提交操作不再隐藏已提交版本；补跨页更新与未提交删除的并发回归。图重名错误消息明确为 graph，移除恒真的 refresh_after_lock 死参数。 |
 | v1.13 | 2026-11-25 | Stage A 审查收尾：新增 `GraphExists` 错误变体并保留 wire SQLSTATE 映射；并发回归改为两个事务删除同一条边，明确未提交删除的可见性语义；文档同步删除旧项保留至 vacuum。 |
+| v1.14 | 2026-11-25 | Stage B 实现：BFS/DFS 确定性遍历、OUT/IN/BOTH 邻接去重、遍历预算、Graph registry 与 wire 存在性校验、Simple/Extended JSONB 结果形状、Time-range BETWEEN 归一化与 Timestamptz 参数绑定。 |
+| v1.15 | 2026-11-26 | Stage B 审查修复：显式事务遍历保持原 SI 快照；无向图所有方向均双向遍历，快照空图返回固定 schema 空集。邻接改为可提前停止的流式扫描与 `(neighbor_id,edge_id)` 有界归并，BFS 入队前去重、DFS 深度受限递归，path/队列/响应预检预算并增量计数；读取不 detoast 未使用属性。预算接入 EngineConfig，typed per-call 覆盖登记为例外；校正 GraphStore/search 与邻接索引顺序契约，补真实 Simple/Extended 空/非空对拍。 |
+| v1.16 | 2026-11-26 | Stage B 深度审查修复：`max_response_bytes` 明确为投影字段内容字节而非 Wire/分配器字节，错误消息补减小深度或增大预算提示；EXPLAIN 同时输出 requested/effective direction，无向图与执行一致。补 B+Tree 回调持锁契约、跨叶错误传播、删除 TOAST 块后遍历仍成功的判别性测试；登记邻接 I/O 与 est_candidates=unknown 降级。 |
+| v1.17 | 2026-11-26 | Stage B 外部 review 修复：BETWEEN 与额外 AND 的两种顺序均响亮拒绝，修复上界被静默丢弃；邻居仅对事务快照不可见时跳过，物理缺失才报 Corrupted，消除 DML 锁后快照与事务原快照并存导致的误报。缺失 graph 统一为 GraphNotFound/42P01，解析器注释与 `>=`/`<=` SQL 面同步；登记 128k 边实测外推及 Stage E 前置性能裁决。 |
+| v1.18 | 2026-11-26 | Stage B 二轮深度审查登记：显式事务遍历持 AccessShare 至结束会阻塞 AccessExclusive 写入，排队写者还会因防饿死阻塞后续读/RowExclusive；两会话“先遍历再加边”可形成升级死锁，检测器选牺牲者可重试。主场景影响有限，Stage B 不改代码；Stage E 前裁决细粒度锁/短读锁或明确不支持该用法。 |

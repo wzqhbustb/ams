@@ -56,6 +56,7 @@ impl WireError {
             EngineError::TableExists(_) => "42P07",   // duplicate_table
             EngineError::IndexNotFound(_) => "42P01", // undefined_table-ish
             EngineError::IndexExists(_) | EngineError::GraphExists(_) => "42P07", // duplicate_table-ish
+            EngineError::GraphNotFound(_) => "42P01",                             // undefined_table
             EngineError::Unsupported(_) => "0A000", // feature_not_supported
             EngineError::InvalidArgument(_) | EngineError::InvalidPredicate(_) => "42601", // syntax_error
             _ => "XX000", // internal_error

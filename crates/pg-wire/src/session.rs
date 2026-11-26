@@ -520,6 +520,26 @@ impl Session {
                 ));
             }
         }
+        let graph = match stmt {
+            Statement::GraphBfs(traversal) | Statement::GraphDfs(traversal) => {
+                Some(&traversal.graph)
+            }
+            Statement::Explain(inner) => match inner.as_ref() {
+                Statement::GraphBfs(traversal) | Statement::GraphDfs(traversal) => {
+                    Some(&traversal.graph)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(graph) = graph {
+            if self.engine.describe_graph(graph).is_none() {
+                return Err(StatementError(
+                    "42P01",
+                    format!("graph {graph:?} does not exist"),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1219,6 +1239,16 @@ impl Session {
             };
             return Ok(vec![make_field(name.to_string(), 0, 0, ColumnType::Int8)]);
         }
+        if matches!(
+            stmt.as_ref(),
+            Statement::GraphBfs(_) | Statement::GraphDfs(_)
+        ) {
+            return Ok(vec![
+                make_field("node_id".to_string(), 0, 0, ColumnType::Int8),
+                make_field("depth".to_string(), 0, 0, ColumnType::Int4),
+                make_field("path".to_string(), 0, 0, ColumnType::Jsonb),
+            ]);
+        }
         if matches!(stmt.as_ref(), Statement::Explain(_)) {
             return Ok(vec![make_field("plan".to_string(), 0, 0, ColumnType::Text)]);
         }
@@ -1289,6 +1319,37 @@ impl Session {
         columns: &[String],
         rows: &[Vec<Value>],
     ) -> Vec<FieldDesc> {
+        if matches!(stmt, Statement::GraphBfs(_) | Statement::GraphDfs(_)) {
+            return vec![
+                FieldDesc {
+                    name: "node_id".to_string(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: wire_type(pg_engine::ColumnType::Int8).oid,
+                    type_len: wire_type(pg_engine::ColumnType::Int8).len,
+                    type_modifier: -1,
+                    format: 0,
+                },
+                FieldDesc {
+                    name: "depth".to_string(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: wire_type(pg_engine::ColumnType::Int4).oid,
+                    type_len: wire_type(pg_engine::ColumnType::Int4).len,
+                    type_modifier: -1,
+                    format: 0,
+                },
+                FieldDesc {
+                    name: "path".to_string(),
+                    table_oid: 0,
+                    attnum: 0,
+                    type_oid: wire_type(pg_engine::ColumnType::Jsonb).oid,
+                    type_len: wire_type(pg_engine::ColumnType::Jsonb).len,
+                    type_modifier: -1,
+                    format: 0,
+                },
+            ];
+        }
         let (schema, select_items) = match stmt {
             Statement::Select { table, columns, .. } => (
                 self.engine.describe_table(table),
@@ -1453,6 +1514,87 @@ mod stage0_bm25_tests {
         assert_eq!(simple[0].type_oid, 701);
         assert_eq!(simple[0].table_oid, 0);
         assert_eq!(simple[0].attnum, 0);
+        session.engine.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+    use pg_engine::EngineConfig;
+
+    fn graph_engine() -> Arc<Engine> {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Arc::new(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap());
+        engine.exec(None, "CREATE GRAPH memory").unwrap();
+        engine
+            .exec(None, "GRAPH ADD NODE memory 1 PROPERTIES '{}'")
+            .unwrap();
+        engine
+            .exec(None, "GRAPH ADD NODE memory 2 PROPERTIES '{}'")
+            .unwrap();
+        engine
+            .exec(None, "GRAPH ADD EDGE memory 1 2 PROPERTIES '{}'")
+            .unwrap();
+        engine
+    }
+
+    #[test]
+    fn graph_simple_and_extended_results_have_stable_types() {
+        let engine = graph_engine();
+        let mut session = Session::new(Arc::clone(&engine));
+        let stmt = pg_engine::sql::parse("GRAPH BFS memory 1 OUT MAX_DEPTH 3").unwrap();
+        let fields = session.field_descs(
+            &stmt,
+            &[
+                "node_id".to_string(),
+                "depth".to_string(),
+                "path".to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(fields[0].type_oid, 20);
+        assert_eq!(fields[1].type_oid, 23);
+        assert_eq!(fields[2].type_oid, 114);
+
+        let prepared = PreparedStatementKind::Sql(Box::new(stmt));
+        let extended = match session.statement_field_descs(&prepared, FORMAT_TEXT) {
+            Ok(fields) => fields,
+            Err(_) => panic!("graph statement description failed"),
+        };
+        assert_eq!(extended[0].type_oid, 20);
+        assert_eq!(extended[1].type_oid, 23);
+        assert_eq!(extended[2].type_oid, 114);
+
+        let mut out = Vec::new();
+        session.handle_query("GRAPH BFS memory 1 OUT MAX_DEPTH 3", &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("[1,2]"));
+        session.engine.shutdown();
+    }
+
+    #[test]
+    fn graph_description_and_missing_graph_are_structured() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Arc::new(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap());
+        engine.exec(None, "CREATE GRAPH memory").unwrap();
+        engine
+            .exec(None, "GRAPH ADD NODE memory 1 PROPERTIES '{}'")
+            .unwrap();
+        let mut session = Session::new(Arc::clone(&engine));
+        let stmt = pg_engine::sql::parse("GRAPH BFS memory 1 OUT MAX_DEPTH 3").unwrap();
+        let fields = session.field_descs(
+            &stmt,
+            &[
+                "node_id".to_string(),
+                "depth".to_string(),
+                "path".to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(fields[2].type_oid, 114);
+        let mut out = Vec::new();
+        session.handle_query("GRAPH BFS nosuchgraph 1 OUT MAX_DEPTH 3", &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("42P01"));
         session.engine.shutdown();
     }
 }

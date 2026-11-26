@@ -681,6 +681,30 @@ impl BTreeIndex {
         end: Option<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Tid)>> {
         let mut out = Vec::new();
+        self.try_for_each_range(start, end, |key, tid| {
+            out.push((key.to_vec(), tid));
+            Ok::<bool, BTreeError>(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Streaming variant of [`Self::range_scan`]. The callback returns `true`
+    /// to continue and `false` to stop early without materializing the rest of
+    /// the range. Callback and B+Tree failures use the same error channel.
+    ///
+    /// The current leaf's read guard remains held while `visit` runs. The
+    /// callback must not write or re-enter this B+Tree; cross-AM reads must
+    /// preserve the established B+Tree-before-heap lock order.
+    pub fn try_for_each_range<F, E>(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        mut visit: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(&[u8], Tid) -> std::result::Result<bool, E>,
+        E: From<BTreeError>,
+    {
         let probe_tid = Tid {
             page_id: PageId::INVALID,
             slot_id: 0,
@@ -700,19 +724,21 @@ impl BTreeIndex {
                     let (k, tid) = page::decode_leaf_entry(entry_bytes(page, slot)?)?;
                     if let Some(e) = end {
                         if k >= e {
-                            return Ok(out);
+                            return Ok(());
                         }
                     }
-                    out.push((k.to_vec(), tid));
+                    if !visit(k, tid)? {
+                        return Ok(());
+                    }
                     slot += 1;
                 }
                 BtreePage::next(page)?
             };
             if next == PageId::INVALID {
-                return Ok(out);
+                return Ok(());
             }
             // Coupled right hop (module doc).
-            let next_guard = self.buffer_pool.pin(next)?;
+            let next_guard = self.buffer_pool.pin(next).map_err(BTreeError::from)?;
             drop(guard);
             guard = next_guard;
             slot = 0;
@@ -720,7 +746,8 @@ impl BTreeIndex {
             if hops > MAX_CHAIN_HOPS {
                 return Err(BTreeError::Corrupted(
                     "leaf sibling chain exceeds hop bound (cycle?)".to_string(),
-                ));
+                )
+                .into());
             }
         }
     }

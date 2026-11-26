@@ -17,9 +17,10 @@
 //! - Quoted identifiers (`"MyTable"`), hence no case-sensitive or
 //!   keyword-colliding names.
 //! - Multi-statement input (only ONE optional trailing `;`).
-//! - RETURNING, JOIN, subqueries, aggregates, GROUP BY/HAVING, `<=`/`>=`/
-//!   `<>`/`!=` (only `=` / `<` / `>`), parenthesized expressions, and general
-//!   arithmetic outside the three ORDER BY distance operators.
+//! - RETURNING, JOIN, subqueries, aggregates, GROUP BY/HAVING, `<>`/`!=`,
+//!   parenthesized expressions, and general arithmetic outside the three
+//!   ORDER BY distance operators. `<=`/`>=` and a single BETWEEN are
+//!   supported; AND predicates combined with BETWEEN are rejected.
 //! - `FOR NO KEY UPDATE` / `FOR KEY SHARE` (only the bare `FOR UPDATE` /
 //!   `FOR SHARE` forms). `FOR SHARE` is fully implemented since M2c
 //!   Stage S ("multixact lite"): it stamps a shared row lock
@@ -271,6 +272,8 @@ pub enum CmpOp {
     Eq,
     Lt,
     Gt,
+    LtEq,
+    GtEq,
     /// `@@` full-text match (Phase 3).
     FullText,
 }
@@ -313,6 +316,7 @@ enum Token {
     Select,
     From,
     Where,
+    Between,
     Order,
     By,
     Asc,
@@ -354,6 +358,8 @@ enum Token {
     Eq,
     Lt,
     Gt,
+    Ge,
+    Le,
     /// `USING` (index method clause, Phase 4a).
     Using,
     /// `<->` — L2 distance operator (ANN, Phase 4a §5.2).
@@ -463,6 +469,9 @@ impl<'a> Tokenizer<'a> {
                             self.bump();
                             self.bump();
                             tokens.push(operator);
+                        } else if self.peek == Some('=') {
+                            self.bump();
+                            tokens.push(Token::Le);
                         } else {
                             tokens.push(Token::Lt);
                         }
@@ -471,7 +480,12 @@ impl<'a> Tokenizer<'a> {
                         tokens.push(Token::Eq);
                     } else if c == '>' {
                         self.bump();
-                        tokens.push(Token::Gt);
+                        if self.peek == Some('=') {
+                            self.bump();
+                            tokens.push(Token::Ge);
+                        } else {
+                            tokens.push(Token::Gt);
+                        }
                     } else if c == ',' {
                         self.bump();
                         tokens.push(Token::Comma);
@@ -642,6 +656,7 @@ impl<'a> Tokenizer<'a> {
             "SELECT" => Token::Select,
             "FROM" => Token::From,
             "WHERE" => Token::Where,
+            "BETWEEN" => Token::Between,
             "ORDER" => Token::Order,
             "BY" => Token::By,
             "ASC" => Token::Asc,
@@ -1295,8 +1310,14 @@ impl Parser {
         let columns = self.parse_select_cols()?;
         self.eat(&Token::From)?;
         let table = self.eat_ident()?;
-        let filter = self.parse_optional_filter()?;
+        let (filter, between_extra) = self.parse_optional_filter()?;
         let extra_filter = self.parse_optional_extra_filter()?;
+        if between_extra.is_some() && extra_filter.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "AND predicates combined with BETWEEN are not supported".to_string(),
+            ));
+        }
+        let extra_filter = extra_filter.or(between_extra);
         let order_by = self.parse_optional_order_by()?;
         let limit = self.parse_optional_limit()?;
         let lock = self.parse_optional_lock_clause()?;
@@ -1426,12 +1447,13 @@ impl Parser {
         Ok((op, self.parse_literal()?))
     }
 
-    fn parse_optional_filter(&mut self) -> Result<Option<Filter>> {
+    fn parse_optional_filter(&mut self) -> Result<(Option<Filter>, Option<Filter>)> {
         if !matches!(self.peek(), Token::Where) {
-            return Ok(None);
+            return Ok((None, None));
         }
         self.bump(); // WHERE
-        self.parse_filter().map(Some)
+        let (filter, between_extra) = self.parse_filter()?;
+        Ok((Some(filter), between_extra))
     }
 
     fn parse_optional_extra_filter(&mut self) -> Result<Option<Filter>> {
@@ -1439,16 +1461,41 @@ impl Parser {
             return Ok(None);
         }
         self.bump(); // AND
-        self.parse_filter().map(Some)
+        let (filter, between_extra) = self.parse_filter()?;
+        if between_extra.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "AND predicates combined with BETWEEN are not supported".to_string(),
+            ));
+        }
+        Ok(Some(filter))
     }
 
-    fn parse_filter(&mut self) -> Result<Filter> {
+    fn parse_filter(&mut self) -> Result<(Filter, Option<Filter>)> {
         let column = self.eat_ident()?;
         let op = match self.bump() {
             Token::Eq => CmpOp::Eq,
             Token::Lt => CmpOp::Lt,
             Token::Gt => CmpOp::Gt,
+            Token::Ge => CmpOp::GtEq,
+            Token::Le => CmpOp::LtEq,
             Token::FullTextOp => CmpOp::FullText,
+            Token::Between => {
+                let low = self.parse_literal()?;
+                self.eat(&Token::Ident("and".to_string()))?;
+                let high = self.parse_literal()?;
+                return Ok((
+                    Filter {
+                        column: column.clone(),
+                        op: CmpOp::GtEq,
+                        value: low,
+                    },
+                    Some(Filter {
+                        column,
+                        op: CmpOp::LtEq,
+                        value: high,
+                    }),
+                ));
+            }
             other => {
                 return Err(EngineError::InvalidArgument(format!(
                     "expected comparison operator, got {other:?}"
@@ -1456,7 +1503,7 @@ impl Parser {
             }
         };
         let value = self.parse_literal()?;
-        Ok(Filter { column, op, value })
+        Ok((Filter { column, op, value }, None))
     }
 
     fn parse_optional_order_by(&mut self) -> Result<Option<OrderByKind>> {
@@ -1546,7 +1593,12 @@ impl Parser {
                 _ => break,
             }
         }
-        let filter = self.parse_optional_filter()?;
+        let (filter, between_extra) = self.parse_optional_filter()?;
+        if between_extra.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "BETWEEN is only supported in SELECT".to_string(),
+            ));
+        }
         self.eat(&Token::Eof)?;
         Ok(Statement::Update {
             table,
@@ -1559,7 +1611,12 @@ impl Parser {
         self.bump(); // DELETE
         self.eat(&Token::From)?;
         let table = self.eat_ident()?;
-        let filter = self.parse_optional_filter()?;
+        let (filter, between_extra) = self.parse_optional_filter()?;
+        if between_extra.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "BETWEEN is only supported in SELECT".to_string(),
+            ));
+        }
         self.eat(&Token::Eof)?;
         Ok(Statement::Delete { table, filter })
     }

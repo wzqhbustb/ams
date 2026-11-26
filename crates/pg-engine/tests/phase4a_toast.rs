@@ -1410,3 +1410,73 @@ fn create_table_commit_failure_leaves_no_table_and_allows_retry() {
         Some(Datum::Text("x".repeat(4_500)))
     );
 }
+
+#[test]
+fn graph_traversal_does_not_detoast_unused_properties() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path());
+    engine.exec(None, "CREATE GRAPH memory").unwrap();
+    let properties = format!("{{\"pad\":\"{}\"}}", "x".repeat(3_000));
+    for id in 1..=2 {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD NODE memory {id} PROPERTIES '{properties}'"),
+            )
+            .unwrap();
+    }
+    engine
+        .exec(
+            None,
+            &format!("GRAPH ADD EDGE memory 1 2 PROPERTIES '{properties}'"),
+        )
+        .unwrap();
+    let graph_oid = engine.indexes()[0].table_oid;
+    let table = format!("__graph_{}", graph_oid.0);
+    let entry = engine.describe_table(&table).unwrap();
+    let (node_tid, _) = engine
+        .scan(&table, None)
+        .unwrap()
+        .into_iter()
+        .find(|(_, values)| values[0] == Some(Datum::Int4(1)))
+        .unwrap();
+    let columns: Vec<ColumnType> = entry.columns.iter().map(|column| column.col_type).collect();
+    let pointer = {
+        let guard = engine
+            .storage()
+            .buffer_pool()
+            .pin(node_tid.page_id)
+            .unwrap();
+        let page: &[u8; PAGE_SIZE] = guard.page().try_into().unwrap();
+        let bytes = SlottedPage::tuple(page, node_tid.slot_id).unwrap().unwrap();
+        let (_, values) = decode_tuple(bytes, &columns).unwrap();
+        match &values[4] {
+            Some(Datum::External(pointer)) => *pointer,
+            other => panic!("expected external properties, got {other:?}"),
+        }
+    };
+    let chunk = chunk_tid(&engine, &entry, pointer.va_valueid, 0);
+    let (xid, snapshot) = writer_snapshot(&engine);
+    engine
+        .heap()
+        .delete(DeleteContext {
+            rel: toast_relation(&entry),
+            snapshot: &snapshot,
+            tid: chunk,
+            clog: engine.clog().as_ref(),
+        })
+        .unwrap();
+    engine.txn_manager().commit_txn(xid).unwrap();
+
+    assert!(
+        engine.scan(&table, None).is_err(),
+        "the ordinary row scan must prove the missing chunk is real"
+    );
+    let result = rows(
+        engine
+            .exec(None, "GRAPH BFS memory 1 OUT MAX_DEPTH 1")
+            .unwrap(),
+    );
+    assert_eq!(result.len(), 2);
+    engine.shutdown();
+}

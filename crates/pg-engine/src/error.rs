@@ -84,6 +84,10 @@ pub enum EngineError {
     #[error("graph {0:?} already exists")]
     GraphExists(String),
 
+    /// The named graph does not exist.
+    #[error("graph {0:?} does not exist")]
+    GraphNotFound(String),
+
     /// `index_lookup` named a (table, column) pair with no index.
     #[error("no index on {0}")]
     IndexNotFound(String),

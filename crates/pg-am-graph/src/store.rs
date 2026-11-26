@@ -17,8 +17,8 @@ use crate::traversal::GraphTraversalRequest;
 pub const GRAPH_AM_OID: Oid = Oid(9880);
 
 /// A graph handle backed by the common GraphItem heap relation and its side
-/// file. pg-engine orchestrates DML through its graph adapter; real adjacency
-/// execution remains a later-stage responsibility.
+/// file. pg-engine orchestrates DML and traversal through its graph adapter,
+/// which owns the heap snapshots and adjacency reads.
 #[derive(Debug, Clone)]
 pub struct GraphStore {
     data_dir: PathBuf,
@@ -101,11 +101,12 @@ impl GraphStore {
         )
     }
 
-    /// Reserved BFS/DFS entry point. It is deliberately loud until Stage B;
-    /// an unsupported traversal never becomes an empty successful result.
+    /// BFS/DFS is executed by pg-engine's graph adapter, which owns heap
+    /// snapshots and adjacency reads. This metadata-only AM handle stays loud
+    /// rather than fabricating an empty successful result.
     pub fn search(&self, _request: &GraphTraversalRequest) -> Result<Vec<GraphHit>> {
         Err(GraphError::Unsupported(
-            "graph traversal execution is implemented in Stage B",
+            "graph traversal is executed by pg-engine's graph adapter",
         ))
     }
 }

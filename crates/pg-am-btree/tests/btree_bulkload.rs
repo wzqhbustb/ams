@@ -85,6 +85,46 @@ fn bulk_load_multi_level_validate_and_scan() {
 }
 
 #[test]
+fn streaming_range_scan_stops_at_callback_boundary() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let index = build_index(&engine, 2_000);
+    let mut got = Vec::new();
+    index
+        .try_for_each_range(Some(&key(500)), Some(&key(510)), |key, _| {
+            got.push(decode_i32(key.try_into().unwrap()));
+            Ok::<bool, pg_am_btree::BTreeError>(got.len() < 3)
+        })
+        .unwrap();
+    assert_eq!(got, vec![500, 501, 502]);
+}
+
+#[test]
+fn streaming_range_scan_crosses_leaves_and_propagates_callback_errors() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let index = build_index(&engine, 2_000);
+    let mut got = Vec::new();
+    let error = index
+        .try_for_each_range(Some(&key(500)), Some(&key(2_000)), |key, _| {
+            got.push(decode_i32(key.try_into().unwrap()));
+            if got.len() == 600 {
+                return Err(pg_am_btree::BTreeError::Corrupted(
+                    "callback stop".to_string(),
+                ));
+            }
+            Ok::<bool, pg_am_btree::BTreeError>(true)
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("callback stop"));
+    assert_eq!(got.len(), 600);
+    assert_eq!(got.first(), Some(&500));
+    assert_eq!(got.last(), Some(&1_099));
+}
+
+#[test]
 fn bulk_load_empty_and_single_page() {
     let tmp = TempDir::new().unwrap();
     let config = StorageConfig::new(tmp.path());

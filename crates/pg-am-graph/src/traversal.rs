@@ -7,7 +7,7 @@ use crate::model::{GraphDirection, MAX_GRAPH_DEPTH};
 pub const DEFAULT_MAX_RESULTS: usize = 100_000;
 /// Default maximum number of visited nodes.
 pub const DEFAULT_MAX_VISITED_NODES: usize = 1_000_000;
-/// Default maximum projected response size.
+/// Default maximum projected result-value payload size.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Traversal algorithm selected by SQL.
@@ -19,14 +19,18 @@ pub enum GraphTraversalAlgorithm {
     Dfs,
 }
 
-/// Hard budgets supplied only by engine configuration, never SQL syntax.
+/// Hard budgets supplied by engine configuration, never SQL syntax. The
+/// engine's typed `exec_with_options` API is an explicit per-call override for
+/// tests and advanced callers; Wire always uses the engine configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphTraversalOptions {
     /// Maximum number of hits before returning `Capacity`.
     pub max_results: usize,
     /// Maximum number of visited nodes before returning `Capacity`.
     pub max_visited_nodes: usize,
-    /// Maximum response bytes before returning `Capacity`.
+    /// Maximum projected result-value payload bytes before returning
+    /// `Capacity`: decimal `node_id` and `depth` text plus the JSON `path`.
+    /// This is not a Wire-frame or allocator-memory byte limit.
     pub max_response_bytes: usize,
 }
 
@@ -40,7 +44,7 @@ impl Default for GraphTraversalOptions {
     }
 }
 
-/// Fully typed BFS/DFS request. Execution lands in Stage B.
+/// Fully typed BFS/DFS request executed by pg-engine's graph adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphTraversalRequest {
     /// BFS or DFS.
