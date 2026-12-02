@@ -222,7 +222,9 @@
 //!    array. The right page is then flushed **before** the left guard is
 //!    released, so the left page's post-copy image can never reach disk
 //!    without the right page's (redo recomputes the moved entries from the
-//!    left page; that contract would break otherwise).
+//!    left page; that contract would break otherwise). The left page is then
+//!    compacted and a post-copy full-page image is logged, reclaiming its
+//!    dead bytes for the next insert and for subsequent redo.
 //! 3. [`BTreeIndex::split_commit`] — emit `BTreeSplitCommit`, insert the
 //!    downlink `(separator_key, right_page)` into the parent (splitting the
 //!    parent recursively first if it has no room; a root split allocates a
@@ -932,12 +934,15 @@ impl BTreeIndex {
         position_for_insert: bool,
     ) -> Result<PageGuard<'a>> {
         let mut hops = 0usize;
-        // Insert placement only: the page id whose left sibling was already
-        // probed this walk and found NOT to sort above the probe. The probe
-        // drops cur's latch to read the left sibling (never move left while
-        // holding one), so without this cache a stable candidate page would
-        // be re-probed forever.
+        // The page id whose left neighborhood was already probed and found
+        // not to contain the probe. This prevents stable candidates from
+        // being re-probed after their latch is dropped.
         let mut placement_verified = PageId::INVALID;
+        // A LOCATE tail scan is done at most once per candidate page. Left
+        // jumps and right-tail steps track actual revisits separately so a
+        // long legal empty-leaf run is not misreported as a cycle.
+        let mut right_exhausted = PageId::INVALID;
+        let mut locate_left_seen = std::collections::HashSet::new();
         loop {
             let mut moved = false;
 
@@ -979,19 +984,29 @@ impl BTreeIndex {
                         let cur_id = guard.page_id();
                         // Never move left while holding a latch: drop cur,
                         // then find the true left neighbor by walking RIGHT
-                        // from the (possibly stale) prev hint.
+                        // from the (possibly stale) prev hint, past empty
+                        // hint pages to the chain head.
                         drop(guard);
-                        match self.nearest_nonempty_left(cur_id)? {
+                        match self.nearest_nonempty_left_chain(cur_id)? {
                             Some(walk) => {
                                 let go_left = {
                                     let pguard = self.buffer_pool.pin(walk)?;
                                     let page = as_page(&pguard);
                                     let pcount = SlottedPage::slot_count(page);
-                                    let (lk, lt) = page::decode_leaf_entry(entry_bytes(
-                                        page,
-                                        pcount as u16 - 1,
-                                    )?)?;
-                                    (lk, lt) > (key, *tid)
+                                    if pcount == 0 {
+                                        // The neighbor drained after the
+                                        // search dropped its read latch.
+                                        // Continue FROM it so the next pass
+                                        // searches further left instead of
+                                        // reading a nonexistent last slot.
+                                        true
+                                    } else {
+                                        let (lk, lt) = page::decode_leaf_entry(entry_bytes(
+                                            page,
+                                            pcount as u16 - 1,
+                                        )?)?;
+                                        (lk, lt) > (key, *tid)
+                                    }
                                 };
                                 hops += 1;
                                 if go_left {
@@ -1022,22 +1037,34 @@ impl BTreeIndex {
                         }
                     }
                 } else {
-                    // LOCATE (lookup/delete): an EXISTING entry may sit left
-                    // of its separator (born-left split-boundary duplicate),
-                    // so the walk moves left whenever cur's first entry
-                    // sorts above the probe — and, for an EMPTY cur (a
-                    // delete-drained split twin; M2b has no page merge),
-                    // whenever a left sibling exists at all: the empty page
-                    // owns nothing, and the right check below can never
-                    // bounce back from it (first_entry_key = None), so this
-                    // cannot cycle. An empty chain head (prev = INVALID)
-                    // simply owns the probe: nothing further left exists.
+                    // LOCATE (lookup/delete): jump directly to the nearest
+                    // non-empty left sibling instead of revisiting every
+                    // empty page on both the left and right walks. The
+                    // search continues past EMPTY prev hints up to the chain
+                    // head: a drained hint is not evidence that everything
+                    // further left is drained too. Only a chain with no
+                    // non-empty page to the left makes the candidate final.
                     let dominated = count == 0 || first_above;
-                    if dominated && prev_id != PageId::INVALID {
-                        // Drop-then-acquire: never move left while holding a
-                        // latch (module doc).
+                    if dominated
+                        && prev_id != PageId::INVALID
+                        && placement_verified != guard.page_id()
+                    {
+                        let cur_id = guard.page_id();
                         drop(guard);
-                        guard = self.buffer_pool.pin(prev_id)?;
+                        match self.nearest_nonempty_left_chain(cur_id)? {
+                            Some(walk) => {
+                                if walk == cur_id || !locate_left_seen.insert(walk) {
+                                    return Err(BTreeError::Corrupted(format!(
+                                        "leaf sibling chain cycle detected at page {walk}"
+                                    )));
+                                }
+                                guard = self.buffer_pool.pin(walk)?;
+                            }
+                            None => {
+                                placement_verified = cur_id;
+                                guard = self.buffer_pool.pin(cur_id)?;
+                            }
+                        }
                         moved = true;
                         hops += 1;
                     }
@@ -1085,7 +1112,14 @@ impl BTreeIndex {
             // split point needs >= 2 entries), so the skip walk cannot tear.
             let mut next = BtreePage::next(as_page(&guard))?;
             let mut hop_guard = None;
-            while next != PageId::INVALID {
+            let mut right_seen = std::collections::HashSet::new();
+            right_seen.insert(guard.page_id());
+            while next != PageId::INVALID && right_exhausted != guard.page_id() {
+                if !right_seen.insert(next) {
+                    return Err(BTreeError::Corrupted(format!(
+                        "sibling chain cycle detected at page {next}"
+                    )));
+                }
                 // Coupled: the sibling's read latch is taken while cur's is
                 // still held, so the sibling link cannot tear under us.
                 let next_guard = self.buffer_pool.pin(next)?;
@@ -1095,11 +1129,6 @@ impl BTreeIndex {
                     drop(next_guard);
                     next = n2;
                     hops += 1;
-                    if hops > MAX_CHAIN_HOPS {
-                        return Err(BTreeError::Corrupted(
-                            "sibling chain exceeds hop bound (cycle?)".to_string(),
-                        ));
-                    }
                     continue;
                 }
                 let owns = if level == 0 {
@@ -1119,6 +1148,9 @@ impl BTreeIndex {
                 }
                 break;
             }
+            if next == PageId::INVALID {
+                right_exhausted = guard.page_id();
+            }
             if let Some(next_guard) = hop_guard {
                 drop(guard);
                 guard = next_guard;
@@ -1130,9 +1162,9 @@ impl BTreeIndex {
             if !moved {
                 return Ok(guard);
             }
-            if hops > MAX_CHAIN_HOPS {
+            if (position_for_insert || level != 0) && hops > MAX_CHAIN_HOPS {
                 return Err(BTreeError::Corrupted(
-                    "sibling chain exceeds hop bound (cycle?)".to_string(),
+                    "sibling chain exceeds hop bound".to_string(),
                 ));
             }
         }
@@ -1375,8 +1407,11 @@ impl BTreeIndex {
         }
     }
 
-    /// The nearest NON-EMPTY leaf left of `page`, or `None` (Stage T final
-    /// review).
+    /// The nearest NON-EMPTY leaf left of `page`, or `None`, inspecting only
+    /// the pages between `page`'s prev hint and `page` (Stage T final
+    /// review). For leaves use [`BTreeIndex::nearest_nonempty_left_chain`],
+    /// which also searches past an empty hint; this form is for internal
+    /// pages, which are never empty.
     ///
     /// `page`'s `prev` link is only a HINT: split Prepare re-points
     /// `left.next` and writes the twin's `prev`, but never updates the OLD
@@ -1392,14 +1427,9 @@ impl BTreeIndex {
     /// before the current one is released): a concurrent split can only
     /// splice a twin between two chain-adjacent pages, and splicing needs
     /// the split page's write latch — blocked by our read latch — so the
-    /// walked segment cannot change under us.
-    fn nearest_nonempty_left(&self, page: PageId) -> Result<Option<PageId>> {
-        Self::nearest_nonempty_left_on(&self.buffer_pool, page)
-    }
-
-    /// [`BTreeIndex::nearest_nonempty_left`] on an explicit pool (the
-    /// pessimistic write descent holds its path guards through a local
-    /// `Arc` clone rather than `self`).
+    /// walked segment cannot change under us. Takes the pool explicitly for
+    /// the pessimistic write descent, which holds its path guards through a
+    /// local `Arc` clone rather than `self`.
     fn nearest_nonempty_left_on(pool: &BufferPool, page: PageId) -> Result<Option<PageId>> {
         let start = {
             let guard = pool.pin(page)?;
@@ -1437,6 +1467,95 @@ impl BTreeIndex {
                     "leaf sibling chain exceeds hop bound (cycle?)".to_string(),
                 ));
             }
+        }
+    }
+
+    /// [`BTreeIndex::nearest_nonempty_left_on`] extended past an empty `prev`
+    /// hint. That helper only inspects the pages between `page`'s prev hint
+    /// and `page`. The hint is the EXACT left neighbour on a never-split
+    /// chain (bulk build), so once that neighbour is drained it reports
+    /// `None` although a non-empty page may exist further left — e.g. the
+    /// surviving head of a duplicate-key run whose tail was deleted. This
+    /// walks the hint chain to the chain head and returns the true nearest
+    /// non-empty left sibling.
+    fn nearest_nonempty_left_chain(&self, page: PageId) -> Result<Option<PageId>> {
+        Self::nearest_nonempty_left_chain_on(&self.buffer_pool, page)
+    }
+
+    /// [`BTreeIndex::nearest_nonempty_left_chain`] on an explicit pool (the
+    /// pessimistic write descent holds its path guards through a local
+    /// `Arc` clone rather than `self`).
+    fn nearest_nonempty_left_chain_on(pool: &BufferPool, page: PageId) -> Result<Option<PageId>> {
+        let mut target = page;
+        let mut seen_targets: Option<std::collections::HashSet<PageId>> = None;
+        let mut hops = 0usize;
+        loop {
+            let start = {
+                let guard = pool.pin(target)?;
+                BtreePage::prev(as_page(&guard))?
+            };
+            if start == PageId::INVALID {
+                // Chain head: nothing exists to its left.
+                return Ok(None);
+            }
+            if start == target {
+                return Err(BTreeError::Corrupted(format!(
+                    "page {target} lists itself as its left sibling"
+                )));
+            }
+            // Walk RIGHT from the (possibly stale) hint back to `target`,
+            // tracking the last non-empty page in between.
+            let mut found = None;
+            let mut guard = pool.pin(start)?;
+            loop {
+                let (count, next) = {
+                    let p = as_page(&guard);
+                    (SlottedPage::slot_count(p), BtreePage::next(p)?)
+                };
+                if count > 0 {
+                    found = Some(guard.page_id());
+                }
+                if next == target {
+                    break;
+                }
+                if next == PageId::INVALID {
+                    return Err(BTreeError::Corrupted(format!(
+                        "stale-prev walk from {} never reached {target}",
+                        guard.page_id()
+                    )));
+                }
+                let next_guard = pool.pin(next)?;
+                drop(guard);
+                guard = next_guard;
+                hops += 1;
+                if hops > MAX_CHAIN_HOPS {
+                    return Err(BTreeError::Corrupted(
+                        "leaf sibling chain exceeds hop bound (cycle?)".to_string(),
+                    ));
+                }
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+            // Every page in [start, target) is empty: continue left of
+            // `start`, which is strictly left of everything inspected so far.
+            let seen = seen_targets.get_or_insert_with(|| {
+                let mut s = std::collections::HashSet::new();
+                s.insert(page);
+                s
+            });
+            if !seen.insert(start) {
+                return Err(BTreeError::Corrupted(format!(
+                    "leaf prev hint cycle detected at page {start}"
+                )));
+            }
+            hops += 1;
+            if hops > MAX_CHAIN_HOPS {
+                return Err(BTreeError::Corrupted(
+                    "leaf sibling chain exceeds hop bound (cycle?)".to_string(),
+                ));
+            }
+            target = start;
         }
     }
 
@@ -1495,8 +1614,8 @@ impl BTreeIndex {
     /// # Residual (documented, never silent)
     ///
     /// The "no non-empty left page" verdict is taken after dropping cur
-    /// (`nearest_nonempty_left` must walk left, which no latch may be held
-    /// across). A concurrent slot-0 insert into one of those empty pages —
+    /// (`nearest_nonempty_left_chain` must walk left, which no latch may be
+    /// held across). A concurrent slot-0 insert into one of those empty pages —
     /// reachable only after DELETEs drained it (in-flight split twins are
     /// undescendable: no downlink) — could in principle land a larger
     /// same-key entry left of ours in the verdict→apply window, inverting
@@ -1584,8 +1703,9 @@ impl BTreeIndex {
             drop(guard);
             // Never move left while holding a latch: cur is dropped; the
             // true nearest non-empty left sibling is found by walking RIGHT
-            // from the (possibly stale) prev hint.
-            let left = self.nearest_nonempty_left(cur_id)?;
+            // from the (possibly stale) prev hint, past empty hint pages to
+            // the chain head.
+            let left = self.nearest_nonempty_left_chain(cur_id)?;
             if let Some(lid) = left {
                 let mut lguard = self.buffer_pool.pin_mut_without_fpi(lid)?;
                 if SlottedPage::slot_count(as_page_mut(&mut lguard)) == 0 {
@@ -1800,15 +1920,29 @@ impl BTreeIndex {
             return Ok(Pessimistic::Done);
         }
 
+        // A delete-drained large-key leaf can have fewer than the two live
+        // entries split requires while its dead bytes still prevent an insert.
+        // Compact under the existing write guard and retry the placement: a
+        // page that held its previous entries has room again after compaction.
+        if SlottedPage::slot_count(as_page_mut(&mut leaf_guard)) < 2 {
+            let page_id = leaf_guard.page_id();
+            let page = as_page_mut(&mut leaf_guard);
+            BtreePage::compact(page)?;
+            // Persist the compacted layout, not the pre-compact layout: redo
+            // of any later insert must start from the page that has room.
+            log_page_init(&self.wal_writer, page_id, page)?;
+            return Ok(Pessimistic::Retry);
+        }
+
         // Space reservation: allocate the split's right page BEFORE the
         // split pair is touched. Allocation can fail under pressure; per
         // spec that releases everything and restarts, not a bare Err bubble.
         // (The leaf has been write-latched continuously since the descent
-        // validated it, so `split_prepare_on_guards`'s SPLIT_INCOMPLETE /
-        // count pre-checks cannot actually fail here; if a future change
-        // breaks that continuity, a failed Prepare AFTER this point simply
-        // leaks the reserved page id — one empty 8 KB page, reclaimed by no
-        // one but corrupting nothing.)
+        // validated it. The compaction above handles the 0–1 live-entry case;
+        // the remaining count pre-check is therefore reachable only for a
+        // future protocol violation. A failed Prepare after this point leaks
+        // the reserved page id — one empty 8 KB page, reclaimed by no one but
+        // corrupting nothing.)
         let mut right_guard = match Self::reserve_split_page(&pool) {
             Ok(guard) => guard,
             Err(_) => return Ok(Pessimistic::Retry),
@@ -1839,7 +1973,7 @@ impl BTreeIndex {
             // half now has room.
             drop(leaf_guard);
             let separator = entry_key(&right_first, st.level)?.to_vec();
-            self.split_commit_guarded(&st, separator, &mut stack)?;
+            self.split_commit_guarded(&st, separator, &mut stack, &pool)?;
             return Ok(Pessimistic::Retry);
         }
 
@@ -1860,7 +1994,7 @@ impl BTreeIndex {
         // is touched).
         drop(leaf_guard);
         let separator = entry_key(&right_first, st.level)?.to_vec();
-        self.split_commit_guarded(&st, separator, &mut stack)?;
+        self.split_commit_guarded(&st, separator, &mut stack, &pool)?;
         Ok(Pessimistic::Done)
     }
 
@@ -1954,8 +2088,9 @@ impl BTreeIndex {
             // cur is a left CANDIDATE when it is empty or its first entry
             // sorts above the probe in full `(key, tid)` order — but the
             // decider is the TRUE nearest non-empty LEFT sibling's LAST
-            // entry (`nearest_nonempty_left_on`: the prev link can skip
-            // freshly split twins). Only if THAT sorts above the probe does
+            // entry (`nearest_nonempty_left_chain_on`: the prev link can skip
+            // freshly split twins or name an already-drained neighbor). Only
+            // if THAT sorts above the probe does
             // the new entry belong further left. The sibling's key alone
             // (or cur's) cannot decide: churn deleting a boundary key's
             // entries from cur leaves cur's first KEY above the probe's,
@@ -1984,13 +2119,20 @@ impl BTreeIndex {
             if candidate {
                 let cur_id = guard.page_id();
                 drop(guard);
-                let left = Self::nearest_nonempty_left_on(pool, cur_id)?;
+                let left = Self::nearest_nonempty_left_chain_on(pool, cur_id)?;
                 let (go_left, walk) = match left {
                     None => (false, PageId::INVALID),
                     Some(lid) => {
                         let lguard = pool.pin(lid)?;
                         let page = as_page(&lguard);
                         let lcount = SlottedPage::slot_count(page);
+                        if lcount == 0 {
+                            // The neighbor drained after the search dropped
+                            // its read latch. Retry the whole pessimistic
+                            // pass rather than reading a nonexistent last
+                            // slot or caching a stale placement verdict.
+                            return Ok(None);
+                        }
                         let (lk, lt) =
                             page::decode_leaf_entry(entry_bytes(page, lcount as u16 - 1)?)?;
                         ((lk, lt) > (key, *tid), lid)
@@ -2064,15 +2206,6 @@ impl BTreeIndex {
                 // (coupled, right-order latch acquisition) and continue
                 // the descent instead of restarting. In the second,
                 // restart as before.
-                let parent_has_downlink = match stack.last_mut() {
-                    Some(parent_guard) => {
-                        internal_page_points_at(as_page_mut(parent_guard), target)?
-                    }
-                    None => false, // the root has no parent to check
-                };
-                if !parent_has_downlink {
-                    return Ok(None);
-                }
                 // Read-pin → write-pin transition: the target is re-pinned
                 // for write WITHOUT re-checking here. That is safe
                 // because the loop's next iteration re-validates
@@ -2103,6 +2236,65 @@ impl BTreeIndex {
         }
     }
 
+    /// Find the parent on the sibling chain that owns `target`'s downlink.
+    /// Page-id order is not sibling-chain order after freelist reuse, so a
+    /// completed split's downlink may be on either side of the current parent.
+    fn find_parent_with_downlink<'a>(
+        pool: &'a BufferPool,
+        mut guard: PageGuardMut<'a>,
+        target: PageId,
+        key: &[u8],
+    ) -> Result<Option<PageGuardMut<'a>>> {
+        let mut right_seen = std::collections::HashSet::new();
+        let mut search_right = true;
+        loop {
+            if search_right && !right_seen.insert(guard.page_id()) {
+                return Err(BTreeError::Corrupted(format!(
+                    "internal sibling chain cycle detected at page {}",
+                    guard.page_id()
+                )));
+            }
+            if BtreePage::flags(as_page_mut(&mut guard))? & BTREE_FLAG_SPLIT_INCOMPLETE != 0 {
+                return Ok(None);
+            }
+            pool.ensure_fpi(&mut guard)?;
+            if internal_page_points_at(as_page_mut(&mut guard), target)? {
+                return Ok(Some(guard));
+            }
+            let next = BtreePage::next(as_page_mut(&mut guard))?;
+            let prev = BtreePage::prev(as_page_mut(&mut guard))?;
+            if search_right
+                && next != PageId::INVALID
+                && first_entry_key(as_page_mut(&mut guard))?
+                    .is_some_and(|first_key| !first_key.is_empty() && first_key.as_slice() > key)
+            {
+                search_right = false;
+            }
+            if search_right && next != PageId::INVALID {
+                let next_guard = pool.pin_mut_without_fpi(next)?;
+                drop(guard);
+                guard = next_guard;
+                continue;
+            }
+            if prev != PageId::INVALID {
+                search_right = false;
+                // Never move left while holding a latch: drop first, then
+                // jump to the nearest non-empty left page. Raw prev links can
+                // skip a twin that owns the required downlink.
+                let current = guard.page_id();
+                drop(guard);
+                match Self::nearest_nonempty_left_on(pool, current)? {
+                    Some(left) => {
+                        guard = pool.pin_mut_without_fpi(left)?;
+                    }
+                    None => return Ok(None),
+                }
+                continue;
+            }
+            return Ok(None);
+        }
+    }
+
     /// Guarded variant of [`BTreeIndex::split_commit`] for the pessimistic
     /// online path: the descent path above `st.left` is already
     /// write-latched (`stack`, root..parent). Emits the same records in the
@@ -2110,11 +2302,12 @@ impl BTreeIndex {
     /// from the descent instead of being re-pinned, child-level latches are
     /// released before the parent level is touched, and the flag-clearing
     /// latch on `st.left` is a plain down-acquisition below the held path.
-    fn split_commit_guarded(
+    fn split_commit_guarded<'a>(
         &mut self,
         st: &SplitState,
         separator: Vec<u8>,
-        stack: &mut Vec<PageGuardMut<'_>>,
+        stack: &mut Vec<PageGuardMut<'a>>,
+        pool: &'a BufferPool,
     ) -> Result<()> {
         let downlink = page::encode_internal_entry(&separator, st.right);
 
@@ -2179,13 +2372,28 @@ impl BTreeIndex {
         // the twin downlink here without the check would silently corrupt
         // the parent's key ranges. Fail loudly instead of writing wrong.
         if !internal_page_points_at(as_page_mut(&mut parent_guard), st.left)? {
-            return Err(BTreeError::Unsupported(format!(
-                "descent path page {} holds no downlink to split page {}; the probe \
-                 fell into a stale internal separator gap (documented Stage Q \
-                 limitation) — cannot safely commit the split",
-                parent_guard.page_id(),
-                st.left
-            )));
+            // A recursive parent split can invalidate the ancestors captured
+            // during the original descent. Rebuild the path for THIS st.left
+            // before declaring the documented stale-gap failure.
+            let stale_parent = parent_guard.page_id();
+            let Some(new_parent) =
+                Self::find_parent_with_downlink(pool, parent_guard, st.left, &separator)?
+            else {
+                return Err(BTreeError::Unsupported(format!(
+                    "descent path page {stale_parent} holds no downlink to split page {}; the probe \
+                     fell into a stale internal separator gap (documented Stage Q \
+                     limitation) — cannot safely commit the split",
+                    st.left
+                )));
+            };
+            parent_guard = new_parent;
+            if !internal_page_points_at(as_page_mut(&mut parent_guard), st.left)? {
+                return Err(BTreeError::Unsupported(format!(
+                    "rebuilt parent page {} holds no downlink to split page {}; cannot safely commit the split",
+                    parent_guard.page_id(),
+                    st.left
+                )));
+            }
         }
 
         if SlottedPage::free_space(as_page_mut(&mut parent_guard)) >= downlink.len() + 4 {
@@ -2229,7 +2437,7 @@ impl BTreeIndex {
         // Release the parent latch before recursing: the recursive Commit
         // re-acquires `pst.left` down-order for the flag clear.
         drop(parent_guard);
-        self.split_commit_guarded(&pst, p2_first_key.clone(), stack)?;
+        self.split_commit_guarded(&pst, p2_first_key.clone(), stack, pool)?;
 
         // Choose the side for THIS split's downlink, in full (key, child)
         // order — the SAME rule `choose_split_slot` used when reserving room
@@ -2502,6 +2710,13 @@ impl BTreeIndex {
         stamp_pd_lsn(as_page_mut(left_guard), lsn);
         stamp_pd_lsn(as_page_mut(&mut right_guard), lsn);
 
+        // Truncating the LP array leaves the moved bytes behind. Reclaim them
+        // now, with a post-copy FPI, so the next large insert fits and redo
+        // starts from the compacted layout after replaying this record.
+        let left_page = as_page_mut(left_guard);
+        BtreePage::compact(left_page)?;
+        log_page_init(&self.wal_writer, st.left, left_page)?;
+
         // Flush the right page's post-copy image first (see the doc above).
         // Dropping the guard releases the write latch so `flush` can take a
         // read latch; the left guard stays held by the caller, so the left
@@ -2746,6 +2961,20 @@ impl BTreeIndex {
         Ok(())
     }
 
+    /// Compact one page in place and WAL-log the compacted full-page image.
+    /// Split-incomplete pages are left untouched for the split protocol and
+    /// must never receive a post-commit FPI with a pre-commit image.
+    pub fn compact_page(&mut self, page_id: PageId) -> Result<()> {
+        let mut guard = self.buffer_pool.pin_mut_without_fpi(page_id)?;
+        if BtreePage::flags(as_page_mut(&mut guard))? & BTREE_FLAG_SPLIT_INCOMPLETE != 0 {
+            return Ok(());
+        }
+        let page = as_page_mut(&mut guard);
+        BtreePage::compact(page)?;
+        log_page_init(&self.wal_writer, page_id, page)?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Structural validation (tests / diagnostics)
     // ------------------------------------------------------------------
@@ -2918,7 +3147,13 @@ impl BTreeIndex {
         }
 
         // Entries must be strictly sorted in full `(key, trailer)` order
-        // (duplicate keys are allowed; the trailer disambiguates).
+        // (duplicate keys are allowed; the trailer disambiguates): a leaf
+        // by `(key, tid)`, an internal page by `(key, child)`. Both are
+        // the binary-search order (`leaf_lower_bound`,
+        // `internal_lower_bound`), so an inversion inside a page is real
+        // damage. Freelist reuse only breaks the correspondence between
+        // child PageId order and sibling-chain order ACROSS pages, which
+        // the range check below allows for.
         for slot in 1..count as u16 {
             let prev = entry_bytes(page, slot - 1)?;
             let cur = entry_bytes(page, slot)?;
@@ -2955,7 +3190,7 @@ impl BTreeIndex {
                 continue;
             };
             if let Some(prev) = &prev_last {
-                if entry_cmp(&child_first, prev, true)? != Ordering::Greater
+                if entry_key(&child_first, 0)? < entry_key(prev, 0)?
                     && prev_sep.as_deref() != Some(sep)
                 {
                     return Err(BTreeError::Corrupted(format!(
@@ -3205,12 +3440,23 @@ fn choose_split_slot(page: &[u8; PAGE_SIZE], level: u8, pending: Option<&[u8]>) 
         let left_need = left_bytes(s) + if lands_left { pending_cost } else { 0 };
         right_need <= BTREE_PAGE_CAPACITY && left_need <= BTREE_PAGE_CAPACITY
     };
-    // The valid split point closest to the median, for balance.
+    let right_has_headroom = |s: usize| {
+        let lands_left = s >= p;
+        let right_need = total - left_bytes(s) + if lands_left { 0 } else { pending_cost };
+        right_need + pending_cost <= BTREE_PAGE_CAPACITY
+    };
+    // Prefer a split whose right half can absorb one more entry. Falling back
+    // to the original validity rule keeps the split always available.
     let mid = count / 2;
-    for d in 0..=count / 2 + 1 {
-        for s in [mid + d, mid.saturating_sub(d)] {
-            if (1..count).contains(&s) && valid(s) {
-                return Ok(s as u16);
+    for require_headroom in [true, false] {
+        for d in 0..=count / 2 + 1 {
+            for s in [mid + d, mid.saturating_sub(d)] {
+                if (1..count).contains(&s)
+                    && valid(s)
+                    && (!require_headroom || right_has_headroom(s))
+                {
+                    return Ok(s as u16);
+                }
             }
         }
     }

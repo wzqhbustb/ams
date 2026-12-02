@@ -664,6 +664,15 @@ pub(crate) fn graph_item_from_values(values: &[Value]) -> Result<GraphItem> {
     Ok(item)
 }
 
+pub(crate) fn graph_key_from_values(kind: GraphKeyKind, values: &[Value]) -> Result<Vec<u8>> {
+    let item = graph_item_ids_from_values(values)?;
+    Ok(match kind {
+        GraphKeyKind::Identity => GraphKeyCodec::identity(item.record_type, item.id).to_vec(),
+        GraphKeyKind::Out => GraphKeyCodec::out(item.record_type, item.src, item.id).to_vec(),
+        GraphKeyKind::In => GraphKeyCodec::inbound(item.record_type, item.dst, item.id).to_vec(),
+    })
+}
+
 pub(crate) fn graph_key_kind_from_column(column: &str) -> Option<GraphKeyKind> {
     match column {
         "id" => Some(GraphKeyKind::Identity),

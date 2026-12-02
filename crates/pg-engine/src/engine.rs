@@ -117,6 +117,7 @@
 //! so a `DROP TABLE` racing them can still produce `TableNotFound` —
 //! unchanged from M2b.
 
+pub mod gc;
 pub(crate) mod graph;
 
 use std::cell::RefCell;
@@ -286,6 +287,10 @@ pub struct EngineConfig {
     /// Hard result, visited-node, and projected-value-byte budgets for graph
     /// traversal. Wire and ordinary SQL execution always use this config.
     pub graph_traversal: pg_am_graph::GraphTraversalOptions,
+    /// Maximum pages inspected in one incremental GC batch, including clean pages.
+    pub gc_max_pages_per_batch: usize,
+    /// Maximum estimated page/dead-work bytes admitted to one incremental GC batch.
+    pub gc_max_estimated_bytes_per_batch: u64,
 }
 
 impl EngineConfig {
@@ -301,6 +306,8 @@ impl EngineConfig {
             inverted_seal_batch_size: 128,
             inverted_analyzer: pg_am_inverted::AnalyzerConfig::builtin(),
             graph_traversal: pg_am_graph::GraphTraversalOptions::default(),
+            gc_max_pages_per_batch: 64,
+            gc_max_estimated_bytes_per_batch: 1024 * 1024,
         }
     }
 }
@@ -786,7 +793,37 @@ pub struct Engine {
     inverted_analyzer: pg_am_inverted::AnalyzerConfig,
     /// Graph traversal budgets supplied by [`EngineConfig`].
     graph_traversal_options: pg_am_graph::GraphTraversalOptions,
+    /// Incremental multi-AM garbage collector and its optional worker.
+    gc: gc::GcCoordinator,
     sequences: SequenceManager,
+}
+
+/// Best-effort cleanup when an auto-commit operation unwinds. It is armed only
+/// around user/engine `op` execution, never after a commit has started.
+struct AutoCommitOpGuard<'a> {
+    engine: &'a Engine,
+    xid: TxnId,
+    armed: bool,
+}
+
+impl Drop for AutoCommitOpGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        apply_index_undo(
+            &self.engine.index_undo,
+            self.engine.storage.buffer_pool(),
+            self.engine.storage.wal_writer(),
+            &self.engine.hnsw_handles,
+            self.xid,
+        );
+        if let Err(error) = self.engine.txn.abort_txn(self.xid) {
+            tracing::warn!(%error, xid = self.xid.0, "auto-commit panic abort failed");
+        }
+        self.engine.pending_hnsw.lock().remove(&self.xid);
+        self.engine.lock_manager.release_all(self.xid);
+    }
 }
 
 /// A handle to an explicit transaction (§21 M2b API).
@@ -1252,6 +1289,11 @@ impl Engine {
                 "inverted_seal_batch_size must be greater than zero".to_string(),
             ));
         }
+        if config.gc_max_pages_per_batch == 0 || config.gc_max_estimated_bytes_per_batch == 0 {
+            return Err(EngineError::InvalidArgument(
+                "GC batch budgets must be greater than zero".to_string(),
+            ));
+        }
         // 1. Disk CLOG first: WAL replay during storage recovery records
         //    terminal states into it (idempotently).
         let clog = Arc::new(ClogBuffer::open(data_dir, config.clog_buffer_frames)?);
@@ -1403,6 +1445,10 @@ impl Engine {
             inverted_merge_enabled: config.inverted_merge_enabled,
             inverted_analyzer: config.inverted_analyzer,
             graph_traversal_options: config.graph_traversal,
+            gc: gc::GcCoordinator::new(
+                config.gc_max_pages_per_batch,
+                config.gc_max_estimated_bytes_per_batch,
+            ),
             sequences,
         };
         engine.initialize_sequences()?;
@@ -1865,13 +1911,21 @@ impl Engine {
     /// Gracefully shut down background threads (deadlock detector,
     /// checkpointer, WAL writer).
     pub fn shutdown(&self) {
-        // Stop the detector FIRST (M2c Stage R): it only reads the two
-        // managers, but stopping it here guarantees no tick can mark a
-        // victim while storage is tearing down underneath a wait loop.
+        // Stop the GC worker FIRST so no new batch can touch storage while it
+        // is being torn down. Then stop the detector and the storage workers.
+        self.gc.stop();
         self.deadlock_detector.stop();
         self.storage.shutdown();
     }
+}
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.gc.stop();
+    }
+}
+
+impl Engine {
     fn initialize_sequences(&self) -> Result<()> {
         self.ensure_sequence_relation(
             PG_RUST_SEQUENCES_OID,
@@ -4519,6 +4573,12 @@ impl Engine {
         Ok(None)
     }
 
+    /// Validate one B+Tree's structural invariants, including parent/child
+    /// range ordering. Intended for regression tests and diagnostics.
+    pub fn validate_index(&self, table: &str, column: &str) -> Result<()> {
+        Ok(self.btree_index(table, column)?.validate()?)
+    }
+
     /// Whether the heap tuple at `tid` is visible under `snap` (the
     /// `index_lookup` visibility mask): reads the tuple header directly
     /// from its page and runs the §7.2 judgment against the engine's CLOG.
@@ -5884,17 +5944,7 @@ impl Engine {
             // Phase 3: read-only key extraction, BEFORE any physical rewrite.
             // Dead/loser rows cannot use query-snapshot detoast; their unique
             // valueids are resolved by the physical maintenance path instead.
-            let keys = self
-                .heap
-                .collect_index_keys(rel, &dead)?
-                .into_iter()
-                .map(|(tid, values)| {
-                    self.heap
-                        .detoast_values_physical(&rel, &values)
-                        .map(|values| (tid, values))
-                        .map_err(EngineError::from)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let keys = self.heap.collect_index_keys(rel, &dead)?;
             stats.index_keys = keys.len();
 
             // Phase 4: push-mode index cleanup, one descent per (key, tid)
@@ -5909,9 +5959,7 @@ impl Engine {
                     })?;
                     let mut index = self.open_btree(idx)?;
                     for (tid, values) in &keys {
-                        let item = graph::graph_item_from_values(values)?;
-                        let key = pg_am_graph::GraphKeyCodec::encode(kind, &item)
-                            .map_err(|error| EngineError::Corrupted(error.to_string()))?;
+                        let key = graph::graph_key_from_values(kind, values)?;
                         match index.delete(&key, *tid) {
                             Ok(()) => stats.index_entries_removed += 1,
                             Err(BTreeError::EntryNotFound) => {
@@ -6013,6 +6061,11 @@ impl Engine {
                     let Some(datum) = &values[*col_index] else {
                         continue;
                     };
+                    if matches!(datum, Datum::External(_)) {
+                        // Ordinary DML removes these entries eagerly. Physical
+                        // detoast would not find additional cleanup work.
+                        continue;
+                    }
                     let key = encode_key(datum)?;
                     match index.delete(&key, *tid) {
                         Ok(()) => stats.index_entries_removed += 1,
@@ -7581,11 +7634,10 @@ impl Engine {
     ///
     /// # Panic policy
     ///
-    /// A panic inside `op` skips `release_all` (and the abort path): the
-    /// transaction's XID and table locks leak. That is deliberate — a
-    /// panic mid-transaction leaves in-memory state no one can vouch for,
-    /// and the process-level failure policy (same as a WAL-fatal error)
-    /// applies rather than a best-effort cleanup that might make it worse.
+    /// A panic inside `op` activates `AutoCommitOpGuard`: index undo,
+    /// best-effort abort, pending-HNSW cleanup and table-lock release run
+    /// before unwinding continues. The guard is disarmed immediately when
+    /// `op` returns, so it can never abort a transaction after commit starts.
     #[cfg(any(test, feature = "test-harness"))]
     fn run_before_auto_commit_hook() {
         BEFORE_AUTO_COMMIT_HOOK.with(|hook| {
@@ -7706,11 +7758,32 @@ impl Engine {
         self.auto_commit_with_hooks(op, || Ok(()), || {})
     }
 
+    /// Run a short prerequisite before registering the transaction snapshot.
+    /// GC uses this to take its table lock without pinning the vacuum horizon
+    /// while the lock wait lasts.
+    fn auto_commit_with_pre<R, T>(
+        &self,
+        pre: impl FnOnce(TxnId) -> Result<R>,
+        op: impl FnOnce(&Snapshot, R) -> Result<T>,
+    ) -> Result<T> {
+        self.auto_commit_with_hooks_and_pre(pre, op, || Ok(()), || {})
+    }
+
     /// `on_success` runs after a durable commit but before table locks are
     /// released; `on_error` runs before lock release on either failure path.
     fn auto_commit_with_hooks<T>(
         &self,
         op: impl FnOnce(&Snapshot) -> Result<T>,
+        on_success: impl FnOnce() -> Result<()>,
+        on_error: impl FnOnce(),
+    ) -> Result<T> {
+        self.auto_commit_with_hooks_and_pre(|_| Ok(()), |snap, ()| op(snap), on_success, on_error)
+    }
+
+    fn auto_commit_with_hooks_and_pre<R, T>(
+        &self,
+        pre: impl FnOnce(TxnId) -> Result<R>,
+        op: impl FnOnce(&Snapshot, R) -> Result<T>,
         on_success: impl FnOnce() -> Result<()>,
         on_error: impl FnOnce(),
     ) -> Result<T> {
@@ -7721,9 +7794,21 @@ impl Engine {
         // "someone older is still reading" and defer every map removal
         // forever (Stage D review P2).
         let op_result = {
-            let (mut snap, _snap_guard) = self.txn.snapshot(xid);
-            snap.advance_curcid();
-            op(&snap)
+            let mut unwind_guard = AutoCommitOpGuard {
+                engine: self,
+                xid,
+                armed: true,
+            };
+            let result = match pre(xid) {
+                Ok(prepared) => {
+                    let (mut snap, _snap_guard) = self.txn.snapshot(xid);
+                    snap.advance_curcid();
+                    op(&snap, prepared)
+                }
+                Err(error) => Err(error),
+            };
+            unwind_guard.armed = false;
+            result
         };
         match op_result {
             Ok(v) => {
@@ -7961,6 +8046,34 @@ impl Engine {
             return Err(EngineError::TableNotFound(table.to_string()));
         }
         Ok(current)
+    }
+
+    /// Acquire a table lock in FIFO order with a bounded wait. The registry
+    /// re-check is identical to `lock_table_entry`'s TOCTOU guard.
+    fn lock_table_entry_timeout(
+        &self,
+        xid: TxnId,
+        table: &str,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Result<Option<TableEntry>> {
+        let entry = self.table_entry(table)?;
+        if !self
+            .lock_manager
+            .acquire_timeout(xid, entry.oid, mode, timeout)?
+        {
+            return Ok(None);
+        }
+        let current = self
+            .registry
+            .read()
+            .get(table)
+            .cloned()
+            .ok_or_else(|| EngineError::TableNotFound(table.to_string()))?;
+        if current.oid != entry.oid {
+            return Err(EngineError::TableNotFound(table.to_string()));
+        }
+        Ok(Some(current))
     }
 
     /// All live table names and entries, used by the optional AP router.
@@ -8928,6 +9041,36 @@ mod tests {
         let mut config = EngineConfig::new(dir);
         config.inverted_seal_batch_size = 1;
         Engine::open(dir, config).unwrap()
+    }
+
+    #[test]
+    fn auto_commit_panic_aborts_and_releases_table_locks() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine
+            .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+            .unwrap();
+        let xid = std::cell::Cell::new(TxnId::INVALID);
+        let result: std::result::Result<
+            std::result::Result<(), EngineError>,
+            Box<dyn std::any::Any + Send>,
+        > = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.auto_commit(|snap| {
+                xid.set(snap.current_xid());
+                engine
+                    .lock_table_entry(snap.current_xid(), "t", LockMode::AccessExclusive)
+                    .unwrap();
+                panic!("auto-commit unwind probe");
+            })
+        }));
+        assert!(result.is_err());
+        assert!(!engine.txn.is_active(xid.get()));
+        let entry = engine.describe_table("t").unwrap();
+        assert!(!engine
+            .lock_manager
+            .is_granted(xid.get(), entry.oid, LockMode::AccessExclusive));
+        engine.exec(None, "INSERT INTO t VALUES (1, 'ok')").unwrap();
+        engine.shutdown();
     }
 
     fn create_l2_table(engine: &Engine) {

@@ -1,6 +1,6 @@
 # Phase 5b-1 技术选型：Graph AM 与 multi-AM GC coordinator
 
-版本：v1.18（2026-11-26）
+版本：v1.34（2026-12-02）
 状态：技术选型草案，供后续 coding plan 与 Stage 拆分直接引用
 前置事实：Phase 1（存储/MVCC/B+Tree）、Phase 2（HNSW）、Phase 3（inverted）与 Phase 4a（SQL TP/ANN、Extended Query、TOAST、DataFusion AP、Sequence/SERIAL）已完成。当前已满足 Graph 所需的 SQL 层和 multi-AM GC 所需的 ≥2 AM 条件。Phase 2 的 24h 压测、CI coverage 与 `phase2-m6` tag 继续并行，不阻塞本阶段。
 
@@ -541,6 +541,7 @@ PageFreeV2 {
 - **Graph 读写锁与升级死锁（Stage E 前裁决）**：显式事务的遍历持 `AccessShare` 至事务结束，`ADD NODE`、`ADD EDGE`、`DELETE NODE` 的 `AccessExclusive` 会等待；写者排队后，防饿死规则还会阻塞后续遍历、`UPDATE NODE` 和 `DELETE EDGE`。两个会话各自“先遍历再加边”会在锁升级时互等并形成死锁，检测器约 80–100ms 选出牺牲者，被杀方可重试，不是永久挂起。单 Agent 低频写入的主场景影响有限，Stage B 仅登记；若要多会话事务内“先查后写”，Stage E 前必须完成更细粒度锁/短读锁协议与升级回归，否则明确该用法不受支持，仅保留检测器与重试约束。
 - **关系级短停写**：空 leaf merge 的父指针更新需要 `AccessExclusive`，这是首版明确接受的正确性降级；必须测量窗口，不能描述成完全 online/no-pause。
 - **多关系 GC 头阻塞**：单 worker 简单可靠，但大关系可能拖慢其他关系；后续按公平调度和页预算优化，不提前引入多 worker 锁竞争。
+- **GC 末批收尾预算边界**：页/字节预算只约束增量扫描与批内索引键处理，不包含末批 `vacuum_toast` 的主表/TOAST 全量物理扫描、随后的 chunk 物理删除及 WAL/fsync，也不包含 HNSW redirect 的全节点扫描与邻接表物化。这些收尾仍在 `AccessExclusive` 临界区内，停写时间可随表/图大小线性增长，不得宣称整个 GC 周期都是严格有界批次。
 - **Graph 遍历资源**：已有结果数、visited 和投影字段内容字节硬预算，超限返回 `Capacity`，不静默截断；流式邻接只限制内存，不限制重复边/已访问边产生的 I/O，枢纽节点场景仍需确定性分页与 Stage E 重复边基准。`try_for_each_range` 在叶页读 guard 下执行回调，调用方禁止写入或重入同一 B+Tree，并保持 B+Tree→heap 的读取锁序。
 - **JSONB 语义**：首版只做合法性校验和文本输出，不保证对象键序、数值精度比较或 JSONPath。
 - **R2 行格式升级与多索引 backfill**：交叉引用 `docs/architecture-risks.md` R2。该 RFC 必须单独进行，不在 5b-1 顺手实施；当前 HNSW 的“仅空表可建、每表至多一个索引、不 backfill、行内单 NodeId”约束继续有效，GC coordinator 不得借此扩大范围。
@@ -585,3 +586,19 @@ PageFreeV2 {
 | v1.16 | 2026-11-26 | Stage B 深度审查修复：`max_response_bytes` 明确为投影字段内容字节而非 Wire/分配器字节，错误消息补减小深度或增大预算提示；EXPLAIN 同时输出 requested/effective direction，无向图与执行一致。补 B+Tree 回调持锁契约、跨叶错误传播、删除 TOAST 块后遍历仍成功的判别性测试；登记邻接 I/O 与 est_candidates=unknown 降级。 |
 | v1.17 | 2026-11-26 | Stage B 外部 review 修复：BETWEEN 与额外 AND 的两种顺序均响亮拒绝，修复上界被静默丢弃；邻居仅对事务快照不可见时跳过，物理缺失才报 Corrupted，消除 DML 锁后快照与事务原快照并存导致的误报。缺失 graph 统一为 GraphNotFound/42P01，解析器注释与 `>=`/`<=` SQL 面同步；登记 128k 边实测外推及 Stage E 前置性能裁决。 |
 | v1.18 | 2026-11-26 | Stage B 二轮深度审查登记：显式事务遍历持 AccessShare 至结束会阻塞 AccessExclusive 写入，排队写者还会因防饿死阻塞后续读/RowExclusive；两会话“先遍历再加边”可形成升级死锁，检测器选牺牲者可重试。主场景影响有限，Stage B 不改代码；Stage E 前裁决细粒度锁/短读锁或明确不支持该用法。 |
+| v1.19 | 2026-11-26 | Stage C 实现：落地增量 multi-AM coordinator、页/字节预算、horizon 合并重 collect、Weak 后台 worker 与 gc_once 同路径执行。Heap 页级 dead scan、Graph 三派生键、B+Tree 页内压缩（FPI）、inverted 提交后 merge、HNSW tombstone/redirect 接入；续游标区分最后已处理页与首个未处理页，避免漏页。 |
+| v1.20 | 2026-11-26 | Stage C 审查修复：split-incomplete 页禁止压缩且预检查不触发 FPI，避免 pre-commit 图像覆盖 split；后台只消费显式队列以允许空闲，失败重试始终等待 100ms 背压，stop 同时等待 worker join 与手动 gc_once 互斥，避免 shutdown 竞态。 |
+| v1.21 | 2026-11-26 | Stage C 深度审查修复：start/stop 通过 worker gate 串行化 join 与执行互斥，消除停止过程中重启 worker 的竞态；补 20 次反复启停回归。 |
+| v1.22 | 2026-11-26 | Stage C 统计修复：`heap_pages_compacted` 改为按 HOT 分类后的真实 kill 集计数，不再把含 dead candidate 的页误报为已压缩；补部分 HOT 链回归。 |
+| v1.23 | 2026-11-27 | Stage C 外部 review 修复：永久 `Corrupted` 关系在 engine 生命周期内隔离，暂时错误按 100ms 退避，`gc_once` 继续处理其他关系并汇总错误；倒排刷新失败不再回滚已提交 heap 批次。干净页计入扫描预算，显式返回最后已处理游标，避免漏页、重复末批与持锁扫描全表；索引键在 compact 前提取且 heap 只回收一次，统计使用真实结果，`manual_active` 改为 RAII，末批只有干净页时仍执行本轮 TOAST/HNSW 收尾，中间批次不做倒排刷新或全图 redirect。 |
+| v1.24 | 2026-11-27 | Stage C 二轮深挖修复：普通 B+Tree 确需外部键时每批至多一次 TOAST 扫描，Graph/Inverted/HNSW 不再 detoast，离线 vacuum 同步批量化。后台锁等待可响应 stop，worker 内最后 Arc 释放跳过 self-join；暂时错误白名单重试，其余 fail-stop，错误按关系去重；在途完成不覆盖更新游标，worker unwind 隔离关系并允许重启。登记末批 TOAST/HNSW 全量收尾不受页预算约束的停写边界。 |
+| v1.25 | 2026-11-30 | Stage C 三轮深挖修复：B+Tree LOCATE 直接跳最近非空左邻并缓存右侧链尾，真实重复页才报 cycle，600+ 空叶不再平方退化或假损坏。后台锁等待改回 FIFO `acquire_timeout`，保留 stop 中断且避免写者下饿死；在途请求完整保留新 horizon，HNSW 保留结构化 StorageError。批量 detoast 按 valueid 建索引并只复制目标 chunk，离线 vacuum 同样按需触发。成功批次清除暂时错误，隔离原因独立持久保存；auto_commit op unwind 增加 best-effort abort/undo/锁释放。末批边界补充实际 chunk 删除与 WAL/fsync 成本。 |
+| v1.26 | 2026-11-30 | Stage C 四轮复核修复：GC 批次在表锁后注册快照并直接使用当前最老快照，worker 与 `gc_once` 真正互斥，消除并发 GC 快照相互钉住水位导致的新删除漏回收；reset 使用新 horizon。普通 B+Tree 外部键不再重建键值，GC 与离线 vacuum 都跳过无效 detoast。补并发一次回收和锁原语单测。 |
+| v1.27 | 2026-11-30 | 历史边界修复（早于 Stage C）：大键叶被删到 0–1 个活条目后，死空间可能阻止再次插入并触发 `<2 entries` split 错误。pessimistic insert 在分配 split 右页前先利用现有写 guard 与 FPI 就地压缩并重试，避免把合法空叶当成损坏；2500 字节键全删后连续三次重插均通过。 |
+| v1.28 | 2026-11-30 | P0 恢复与 split 空间复核：内联压缩、`compact_page` 和 SplitCopy 左页压缩统一在压缩后追加整页 FPI，禁止恢复先在旧布局重放后续插入导致 page full。SplitCopy 同时回收左页死空间；pending 分割点优先给右半保留一个 pending entry 的空间，避免右半立即再次 split。大键纯插入 200 行及 bulk build 后续插 400 行均呈对数树高，两个无 checkpoint 崩溃恢复场景通过。 |
+| v1.29 | 2026-12-01 | 既有重复键页复用 P1 修复：freelist 复用后 child PageId 不再等于兄弟链顺序，写下降在右叶候选缺少 downlink 时沿父层双向 sibling 链定位实际父页，不再每次从根重试。保留既有查询候选顺序，不改变 on-disk downlink 格式。bulk build 重复键索引全删、GC 后连续重插 3000 行全部成功。 |
+| v1.30 | 2026-12-01 | 重复键复核收尾：正常写路径改用 `find_child_for_insert` 选最左重复候选，避免正常插入依赖父层搜索；级联父页校验回退用右向 next 与 `nearest_nonempty_left_on` 跳陈旧 prev，左移先 drop 再取锁。覆盖 2500 字节重复键 2000 行、纯重复键 3000 行及唯一/重复混合键 6000 行重插，全部通过且不再触发 256 次重试或父节点校验失败。 |
+| v1.31 | 2026-12-01 | 第三轮复核纠正：撤销最左候选和位置落边/槽位，恢复原有叶定位、父 split 落边及 lower_bound。`validate` 按真实 key 比较并允许重复 key 的 TID/child PageId 逆序，以真实兄弟链范围校验为准，避免把页复用造成的合法逆序当成损坏。保留 nearest_nonempty_left 回退。大键、纯重复及混合键重插均通过 validate。 |
+| v1.32 | 2026-12-01 | loom 模型只检查锁编排，不检查崩溃耐久性；页分配器扩容 fsync 与其他 setup-path fsync 一样在 `cfg(loom)` 下跳过，避免每次交错执行真实 F_FULLFSYNC。该裁剪不减少锁调度点；preemption-2 两模型全绿，测试体约 217 秒。 |
+| v1.33 | 2026-12-02 | 第四轮复核修复：叶层左走改用 `nearest_nonempty_left_chain`（跨过已删空的 prev 提示直至链头，并防 prev 成环），消除 bulk-built 重复键索引删尾段后查找返回 0 行的回归；`validate_page` 页内条目恢复严格 `(key, tid)` / `(key, child)` 全序，仅跨页范围检查允许页复用带来的 child PageId 与兄弟链顺序差异；两个直接构造页内逆序的负例确认校验不会重新放宽。`btree_loom` 在无 I/O 监控抢占时实测约 116 秒（并行）/169 秒（串行），高频 TempDir 抖动受 macOS `fseventsd`/安全扫描限速时耗时显著拉长。 |
+| v1.34 | 2026-12-02 | 左链搜索返回的是非空页 ID 而非持续持有的 guard，调用方重新 pin 时该页可能已被并发删空。POSITION 遇此情况从空页继续重查，pessimistic 写下降返回 Retry；禁止对 0 条目页执行 `count - 1`，与既有 slot-0 路径的重试语义一致。 |

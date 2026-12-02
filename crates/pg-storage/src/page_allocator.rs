@@ -354,6 +354,10 @@ impl PageAllocator {
             let growth = DATA_FILE_GROWTH_BYTES;
             let target = required.div_ceil(growth) * growth;
             self.data_file.set_len(target)?;
+            // Model builds check latch choreography, not crash durability;
+            // skipping this setup-path fsync matches WAL preallocation and
+            // avoids one real F_FULLFSYNC per loom interleaving.
+            #[cfg(not(loom))]
             self.data_file.sync_all()?;
             self.current_file_len = target;
         }

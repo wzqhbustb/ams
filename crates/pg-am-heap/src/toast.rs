@@ -362,6 +362,83 @@ pub(crate) fn detoast_values_physical(
         .into_iter()
         .map(|(tid, _header, values)| (tid, values))
         .collect();
+    heap.record_physical_detoast_scan();
+    detoast_values_from_physical_rows(heap, main, values, &rows)
+}
+
+/// Resolve external values for a batch of physical index keys with at most
+/// one full TOAST scan. Callers that have no external values pay no TOAST I/O.
+pub(crate) fn detoast_many_physical(
+    heap: &HeapAM,
+    main: &RelationDesc<'_>,
+    keys: &[(Tid, Vec<Option<Datum>>)],
+) -> Result<Vec<(Tid, Vec<Option<Datum>>)>> {
+    let needed: HashSet<u32> = keys
+        .iter()
+        .flat_map(|(_, values)| values.iter())
+        .filter_map(|value| match value {
+            Some(Datum::External(pointer)) => Some(pointer.va_valueid),
+            _ => None,
+        })
+        .collect();
+    if needed.is_empty() {
+        return Ok(keys.to_vec());
+    }
+    let pointer = keys
+        .iter()
+        .flat_map(|(_, values)| values.iter())
+        .find_map(|value| match value {
+            Some(Datum::External(pointer)) => Some(pointer),
+            _ => None,
+        })
+        .expect("needed valueids prove an external pointer exists");
+    let toast = checked_toast_relation(heap, main, pointer)?;
+    let mut groups: BTreeMap<u32, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
+    for (_tid, _header, values) in heap.scan_physical(&toast.relation_desc())? {
+        let Some((valueid, seq, payload)) = chunk_parts_ref(&values)? else {
+            continue;
+        };
+        if !needed.contains(&valueid) {
+            continue;
+        }
+        if groups
+            .entry(valueid)
+            .or_default()
+            .insert(seq, payload.to_vec())
+            .is_some()
+        {
+            return Err(HeapError::Corrupted(format!(
+                "duplicate TOAST chunk ({valueid}, {seq})"
+            )));
+        }
+    }
+    heap.record_physical_detoast_scan();
+    keys.iter()
+        .map(|(tid, values)| {
+            values
+                .iter()
+                .zip(main.columns.iter())
+                .map(|(value, &column)| match value {
+                    Some(Datum::External(pointer)) => {
+                        checked_toast_relation(heap, main, pointer)?;
+                        let empty = BTreeMap::new();
+                        let chunks = groups.get(&pointer.va_valueid).unwrap_or(&empty);
+                        assemble_chunks(column, pointer, chunks)
+                    }
+                    _ => Ok(value.clone()),
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(|values| (*tid, values))
+        })
+        .collect()
+}
+
+fn detoast_values_from_physical_rows(
+    heap: &HeapAM,
+    main: &RelationDesc<'_>,
+    values: &[Option<Datum>],
+    rows: &[(Tid, Vec<Option<Datum>>)],
+) -> Result<Vec<Option<Datum>>> {
     values
         .iter()
         .zip(main.columns.iter())
@@ -402,20 +479,27 @@ fn assemble_value(
 ) -> Result<Option<Datum>> {
     let mut chunks = BTreeMap::new();
     for (_tid, values) in rows {
-        let Some((valueid, seq, payload)) = chunk_parts(&values)? else {
+        let Some((valueid, seq, payload)) = chunk_parts_ref(&values)? else {
             continue;
         };
         if valueid != pointer.va_valueid {
             continue;
         }
-        if chunks.insert(seq, payload).is_some() {
+        if chunks.insert(seq, payload.to_vec()).is_some() {
             return Err(HeapError::Corrupted(format!(
                 "duplicate TOAST chunk ({}, {seq})",
                 pointer.va_valueid
             )));
         }
     }
+    assemble_chunks(column, pointer, &chunks)
+}
 
+fn assemble_chunks(
+    column: ColumnType,
+    pointer: &ToastPointer,
+    chunks: &BTreeMap<u32, Vec<u8>>,
+) -> Result<Option<Datum>> {
     let expected_size = pointer.va_extsize as usize;
     // Even a zero-length value has one seq=0 empty chunk. No visible chunks
     // therefore always means missing/corrupt data, never a valid empty value.
@@ -446,8 +530,8 @@ fn assemble_value(
             pointer.va_valueid
         ))
     })?;
-    for (expected_seq, (seq, bytes)) in chunks.into_iter().enumerate() {
-        if seq != expected_seq as u32 {
+    for (expected_seq, (seq, bytes)) in chunks.iter().enumerate() {
+        if *seq != expected_seq as u32 {
             return Err(HeapError::Corrupted(format!(
                 "missing or out-of-order TOAST chunk {} at sequence {expected_seq}: got {seq}",
                 pointer.va_valueid
@@ -460,7 +544,7 @@ fn assemble_value(
                 bytes.len()
             )));
         }
-        payload.extend_from_slice(&bytes);
+        payload.extend_from_slice(bytes);
     }
     if payload.len() != expected_size || pointer.va_rawsize as usize != payload.len() {
         return Err(HeapError::Corrupted(format!(
@@ -476,7 +560,7 @@ fn assemble_value(
 
 /// `None` means the row belongs to another valueid; malformed chunk schemas
 /// are corruption rather than something a scan may silently skip.
-fn chunk_parts(values: &[Option<Datum>]) -> Result<Option<(u32, u32, Vec<u8>)>> {
+fn chunk_parts_ref(values: &[Option<Datum>]) -> Result<Option<(u32, u32, &[u8])>> {
     let (
         Some(Some(Datum::Int8(valueid))),
         Some(Some(Datum::Int4(seq))),
@@ -491,7 +575,12 @@ fn chunk_parts(values: &[Option<Datum>]) -> Result<Option<(u32, u32, Vec<u8>)>> 
         .map_err(|_| HeapError::Corrupted(format!("invalid TOAST valueid {valueid}")))?;
     let seq = u32::try_from(*seq)
         .map_err(|_| HeapError::Corrupted(format!("invalid TOAST chunk sequence {seq}")))?;
-    Ok(Some((valueid, seq, payload.clone())))
+    Ok(Some((valueid, seq, payload.as_slice())))
+}
+
+fn chunk_parts(values: &[Option<Datum>]) -> Result<Option<(u32, u32, Vec<u8>)>> {
+    chunk_parts_ref(values)
+        .map(|parts| parts.map(|(valueid, seq, payload)| (valueid, seq, payload.to_vec())))
 }
 
 pub(crate) fn max_valueid(heap: &HeapAM, toast: &RelationDesc<'_>) -> Result<u64> {

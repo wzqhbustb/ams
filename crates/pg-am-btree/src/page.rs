@@ -300,6 +300,35 @@ impl BtreePage {
         Ok(())
     }
 
+    /// Compact all live entries into a fresh page body while preserving the
+    /// page's level, flags, siblings, and `pd_lsn`. The caller must WAL-log
+    /// the compacted full-page image immediately afterwards; a pre-compact
+    /// image alone can make later insert redo fail on the old layout.
+    pub fn compact(page: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        let header = Self::checked_header(page)?;
+        let level = Self::level(page)?;
+        let flags = Self::flags(page)?;
+        let prev = Self::prev(page)?;
+        let next = Self::next(page)?;
+        let count = (header.pd_lower as usize - PAGE_HEADER_SIZE) / LINE_POINTER_SIZE;
+        let mut entries = Vec::with_capacity(count);
+        for slot in 0..count as u16 {
+            let bytes = SlottedPage::tuple(page, slot)?.ok_or_else(|| {
+                BTreeError::Corrupted(format!("missing live entry at slot {slot}"))
+            })?;
+            entries.push(bytes.to_vec());
+        }
+        let lsn = header.pd_lsn;
+        Self::init(page, level, flags);
+        Self::set_prev(page, prev);
+        Self::set_next(page, next);
+        for (slot, entry) in entries.iter().enumerate() {
+            Self::insert_entry_at(page, slot as u16, entry)?;
+        }
+        page[0..8].copy_from_slice(&lsn.0.to_le_bytes());
+        Ok(())
+    }
+
     /// Drop every slot at index `>= keep` by shrinking the LP array (split
     /// copy step: the entries were moved to the right sibling). The tuple
     /// bytes stay as dead space, so the moved content remains readable from
@@ -603,6 +632,32 @@ mod tests {
         let (k0, _) = decode_leaf_entry(SlottedPage::tuple(&page, 0).unwrap().unwrap()).unwrap();
         let (k1, _) = decode_leaf_entry(SlottedPage::tuple(&page, 1).unwrap().unwrap()).unwrap();
         assert_eq!(k0, b"b");
+        assert_eq!(k1, b"c");
+    }
+
+    #[test]
+    fn compact_reclaims_dead_space_and_preserves_links() {
+        let mut page = fresh_page(0, BTREE_FLAG_LEAF);
+        BtreePage::set_prev(&mut page, PageId(11));
+        BtreePage::set_next(&mut page, PageId(22));
+        page[0..8].copy_from_slice(&42u64.to_le_bytes());
+        for (i, k) in [b"a", b"b", b"c"].iter().enumerate() {
+            let e = encode_leaf_entry(*k, tid(i as u64, 0));
+            BtreePage::insert_entry_at(&mut page, i as u16, &e).unwrap();
+        }
+        BtreePage::remove_entry_at(&mut page, 1).unwrap();
+        let upper_before = SlottedPage::header(&page).pd_upper;
+        BtreePage::compact(&mut page).unwrap();
+        assert!(SlottedPage::header(&page).pd_upper > upper_before);
+        assert_eq!(
+            SlottedPage::header(&page).pd_lsn,
+            pg_storage::types::Lsn(42)
+        );
+        assert_eq!(BtreePage::prev(&page).unwrap(), PageId(11));
+        assert_eq!(BtreePage::next(&page).unwrap(), PageId(22));
+        let (k0, _) = decode_leaf_entry(SlottedPage::tuple(&page, 0).unwrap().unwrap()).unwrap();
+        let (k1, _) = decode_leaf_entry(SlottedPage::tuple(&page, 1).unwrap().unwrap()).unwrap();
+        assert_eq!(k0, b"a");
         assert_eq!(k1, b"c");
     }
 

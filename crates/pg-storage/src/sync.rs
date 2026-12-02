@@ -36,11 +36,11 @@
 //!   evicted page reloaded from disk would read zeros, since nothing was ever
 //!   written.
 //! - Setup-path fsyncs are no-ops ([`crate::io::sync_dir`],
-//!   [`crate::io::write_atomic`]'s temp-file fsync, and the WAL segment
-//!   preallocation fsync): durability is meaningless inside a model, and a
-//!   real F_FULLFSYNC (~ms each) per iteration makes exploring thousands of
-//!   interleavings prohibitively slow. Segment-file writes themselves are
-//!   kept (buffered, no fsync).
+//!   [`crate::io::write_atomic`]'s temp-file fsync, WAL segment preallocation,
+//!   and page-allocator data-file growth): durability is meaningless inside a
+//!   model, and a real F_FULLFSYNC (~ms each) per iteration makes exploring
+//!   thousands of interleavings prohibitively slow. Segment-file writes
+//!   themselves are kept (buffered, no fsync).
 //!
 //! # Caveat
 //!

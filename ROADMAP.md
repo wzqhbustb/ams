@@ -10,6 +10,7 @@
 6. **Correctness > performance > features**: better to drop a feature than to ship a bug.
 7. **No phase-skipping, no over-design**: enter the next phase only when every acceptance check of the current one passes. Interfaces may be extensible, but implementations never land early.
 8. **One technical blog post per phase**: material for outward communication.
+9. **Keep application-specific memory systems out of the kernel roadmap**: EAM and similar applications are external consumers and acceptance workloads only. Their schemas, LLM workflows, distillation/consolidation policies, trust models, and evaluation harnesses are out of scope for this repository. AMS delivers only generic database primitives, protocols, and performance/correctness validation.
 
 ---
 
@@ -92,7 +93,7 @@ Phase 7: production hardening
 
 ---
 
-## Current progress (2026-11-24)
+## Current progress (2026-11-27)
 
 | Phase | Status | Notes |
 |---|---|---|
@@ -102,7 +103,7 @@ Phase 7: production hardening
 | Phase 2c (concurrency + Tier 1) | 🚧 Closing | Concurrency protocol (shared handle + sharded latches + four loom models), Tier 1 transaction integration (in-row NodeId + sidecar map + IndexUndo), visibility-filtered search pipeline, vacuum extensions (leak accounting / local rebuild / dead-row backfill) — all delivered and reviewed; pgvector comparison landed (recall 0.9990 vs 0.9940, insert-throughput gap; see phase2-m6-benchmarks.md). **Still open**: first 24h stress run stalled at the watchdog (root cause under investigation), CI coverage report (needs a PR), the `phase2-m6` release tag (to be cut once CI is green, via branch + PR) |
 | Phase 3 (full-text inverted) | ✅ Complete | Inverted AM + BM25/WAND, Tier 2 WAL catch-up + watermark, segment merge/GC, crash recovery, SciFact and Chinese/mixed NDCG, WAND and Tier 2 benchmarks, adversarial reviews and full regression — final commit `65cab77` |
 | Phase 4a (SQL+PG Wire) | ✅ Complete | Mini SQL, B+Tree/HNSW/inverted single-path planning, PG Wire Simple/Extended Query, TOAST, DataFusion integration, Sequence/SERIAL, full regression |
-| Phase 5b-1 (Graph AM + multi-AM GC) | ⏳ Next | Phase 4a and ≥2 AM are ready; Graph storage/query syntax and unified GC can start independently |
+| Phase 5b-1 (Graph AM + multi-AM GC) | 🚧 In progress | Stage 0/A/B/C are implemented and validated: frozen Graph contracts, Graph DDL/DML and derived indexes, deterministic BFS/DFS and Wire, and incremental multi-AM GC (`0a50795` for A/B; Stage C pending final review/commit). Remaining: Stage D (empty-leaf merge, generation, PageFreeV2, DROP), Stage E (joint reclamation, million-edge and crash matrix), Stage F (full gates and two adversarial reviews). |
 | Phase 5b-2 (forgetting + layering) | ⏳ Not started | After the GC coordinator and `mark_for_gc` contract |
 | Phase 6 (full protocol+isolation) | ⏳ Not started | Needs Phase 4a's PG Wire foundation and SQL layer; may run alongside Phase 5b-1/5b-2 |
 | Phase 5a (TS+columnar+distill stub) | ⏳ Not started | Scheduled after Phase 6 for implementation focus; segment merge may reuse the Phase 3 architecture or a simple seal+TTL variant |
@@ -110,7 +111,7 @@ Phase 7: production hardening
 | Phase 5b-3 (Fusion integration + final acceptance) | ⏳ Not started | Graph and Time-series into Fusion require Phase 5a and Phase 4b |
 | Phase 7 (production) | ⏳ Not started | After Phase 4b, Phase 5b and Phase 6 |
 
-**Remaining implementation order**: Phase 5b-1 → Phase 5b-2 → Phase 6 → Phase 5a → Phase 4b → Phase 5b-3 → Phase 7. Phase 5b-1/5b-2 and Phase 6 may run in parallel; Phase 5b-3 must wait for both Phase 5a and Phase 4b. M6's closing items (PR/CI report, 24h rerun, tag) proceed independently and do not block this sequence.
+**Remaining implementation order**: Phase 5b-1 Stage D → Stage E → Stage F → Phase 5b-2 → Phase 6 → Phase 5a → Phase 4b → Phase 5b-3 → Phase 7. Phase 5b-1/5b-2 and Phase 6 may run in parallel; Phase 5b-3 must wait for both Phase 5a and Phase 4b. M6's closing items (PR/CI report, 24h rerun, tag) proceed independently and do not block this sequence. EAM-specific schemas, prompts, distillation, consolidation, trust, and evaluation work are explicitly excluded from AMS deliverables.
 
 ---
 
@@ -546,12 +547,24 @@ MultiIndexScan (fusion=hybrid, hard_filter=[btree, inverted], soft_rank=[hnsw])
 
 ---
 
-## Phase 5b: Graph + GC + forgetting/layering + Fusion integration (⏳ Not started)
+## Phase 5b: Graph + GC + forgetting/layering + Fusion integration (🚧 In progress)
 
 **Goal: complete the relationship dimension, unified GC, forgetting/layering, and wire time-series/graph into MultiIndexScan**
 
 **Time estimate (1–2 senior Rust engineers):** optimistic 2 months / P50 3–4 months / long tail 6 months
 **Risk:** 🟡 Many gates (4a / ≥2 AM / 4b landing progressively)
+
+### 5b.0 Current stage status
+
+| Stage | Status | Delivered or remaining |
+|---|---|---|
+| Stage 0 — contracts and formats | ✅ Complete | GraphItem/GraphKeyCodec, JSONB, Graph side file, GC contracts, PageFreeV2 and CI registration |
+| Stage A — Graph DDL/DML and indexes | ✅ Complete | Graph registry, node/edge DML, identity/out/in derived indexes, transaction and concurrent-integrity regressions |
+| Stage B — Traversal and protocols | ✅ Complete | Deterministic BFS/DFS, OUT/IN/BOTH, traversal budgets, Graph registry/EXPLAIN/wire, BETWEEN and Timestamptz binding (`0a50795`) |
+| Stage C — multi-AM GC coordinator | ✅ Implemented and validated | Incremental coordinator, page/byte budgets, horizon merge and recollect, weak worker with join, heap/B+Tree/Graph/inverted/HNSW integration; final review and commit pending |
+| Stage D — merge and lifecycle | ⏳ Remaining | Empty-leaf merge, relation/page generation, BTreePageCleanup, PageFreeV2 and DROP lifecycle |
+| Stage E — joint validation | ⏳ Remaining | Joint reclamation, million-edge and full crash matrix, performance and resource acceptance |
+| Stage F — closeout | ⏳ Remaining | Full debug/release gates, two adversarial reviews, benchmarks and final documentation |
 
 ### 5b.1 Kernel deliverables (required)
 
@@ -580,6 +593,9 @@ MultiIndexScan (fusion=hybrid, hard_filter=[btree, inverted], soft_rank=[hnsw])
 
 - Graph traversal: million-edge scale, 3-hop traversal < 50ms
 - GC coordination: no TID leaks and no dangling index entries across multiple AMs
+- Merge/lifecycle: compact/unlink/free are replayable at every crash point, with no half-merged pages, duplicate frees, or graph resurrection after DROP
+- Long-run behavior: high-delete churn preserves recall and keeps index size bounded; single-page merge window p99 < 100ms, with total pause time and resource usage recorded
+- Closeout: full debug/release regression, MSRV/Clippy/rustdoc checks, and two adversarial reviews with fixes documented in phase5b-1-benchmarks.md
 
 ### Value of Phase 5 (5a+5b) for the Agent team
 
@@ -602,6 +618,7 @@ MultiIndexScan (fusion=hybrid, hard_filter=[btree, inverted], soft_rank=[hnsw])
 | Module | Notes |
 |------|------|
 | Full PG Wire Protocol | Full Extended Query support, prepared statements, parameter binding, type mapping, error-code compatibility |
+| General SQL and schema completion | Multi-column constraints, ALTER TABLE, JSONB query/path, COPY/bulk import, and HNSW backfill/rebuild for embedding-model changes |
 | MCP Server | Native MCP tool interface exposing memory read/write/retrieval/management |
 | RLS (Row Level Security) | Agent-level row-level security policies, data isolation across agents |
 | Multi-tenant quotas | Per-agent storage/query quota limits |

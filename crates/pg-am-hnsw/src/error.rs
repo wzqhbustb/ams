@@ -53,13 +53,16 @@ pub enum HnswError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// A pg-storage failure surfaced through the M5 dependency edge
-    /// (2026-09-11, Phase 2 M5 Stage 0): WAL appends, buffer-pool operations,
-    /// and page-allocator calls. Carried as a formatted message for now —
-    /// Stage C (the write path) may introduce structured classification if a
-    /// caller needs to discriminate.
-    #[error("storage error: {0}")]
-    Storage(String),
+    /// A pg-storage failure surfaced through the M5 dependency edge. Keep the
+    /// original error so callers can distinguish retryable I/O and buffer
+    /// pressure from fail-stop corruption without parsing display strings.
+    #[error("storage error: {context}: {source}")]
+    Storage {
+        /// Operation that failed.
+        context: String,
+        /// Original storage failure.
+        source: pg_storage::error::StorageError,
+    },
 }
 
 /// A convenient type alias for HNSW AM results.

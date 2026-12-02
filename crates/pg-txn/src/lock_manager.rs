@@ -47,6 +47,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use thiserror::Error;
@@ -333,6 +334,60 @@ impl LockManager {
         }
     }
 
+    /// Acquire `mode` in FIFO order, returning `Ok(false)` if `timeout`
+    /// expires first. A grant observed at the timeout boundary wins. On a
+    /// real timeout the request is removed from the wait queue and compatible
+    /// successors are re-granted before returning.
+    pub fn acquire_timeout(
+        &self,
+        xid: TxnId,
+        table: Oid,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> LockResult<bool> {
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        let mut entries = self.entries.lock();
+        loop {
+            if self.deadlock_victims.take(xid) {
+                let became_empty = if let Some(entry) = entries.get_mut(&table) {
+                    entry.wait_queue.retain(|w| w.xid != xid);
+                    entry.regrant_heads();
+                    entry.granted.is_empty() && entry.wait_queue.is_empty()
+                } else {
+                    false
+                };
+                if became_empty {
+                    entries.remove(&table);
+                }
+                self.condvar.notify_all();
+                return Err(LockError::DeadlockVictim(xid));
+            }
+            let entry = entries.entry(table).or_default();
+            if entry.can_grant(xid, mode) {
+                entry.grant(xid, mode);
+                return Ok(true);
+            }
+            if timed_out {
+                entry.wait_queue.retain(|w| w.xid != xid);
+                entry.regrant_heads();
+                let became_empty = entry.granted.is_empty() && entry.wait_queue.is_empty();
+                if became_empty {
+                    entries.remove(&table);
+                }
+                self.condvar.notify_all();
+                return Ok(false);
+            }
+            entry.enqueue_if_absent(xid, mode);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                continue;
+            }
+            timed_out = self.condvar.wait_for(&mut entries, remaining).timed_out();
+        }
+    }
+
     /// Non-blocking acquire: returns `Ok(true)` if the lock was granted
     /// (immediately, following the same FIFO and upgrade rules as
     /// [`Self::acquire`]), `Ok(false)` if it would have had to wait. Never
@@ -481,5 +536,88 @@ mod tests {
         assert!(AccessShare < RowExclusive);
         assert!(RowExclusive < Exclusive);
         assert!(Exclusive < AccessExclusive);
+    }
+
+    #[test]
+    fn acquire_timeout_returns_false_and_cleans_waiters() {
+        let manager = LockManager::new();
+        let table = Oid(7);
+        manager.acquire(TxnId(1), table, AccessExclusive).unwrap();
+        assert!(!manager
+            .acquire_timeout(TxnId(2), table, AccessExclusive, Duration::from_millis(5))
+            .unwrap());
+        let state = manager.table_lock_state(table).unwrap();
+        assert!(state.waiters.is_empty());
+        assert_eq!(state.granted, vec![(TxnId(1), AccessExclusive)]);
+        manager.release_all(TxnId(1));
+        assert!(manager.table_lock_state(table).is_none());
+        assert!(manager
+            .acquire_timeout(TxnId(2), table, AccessExclusive, Duration::ZERO)
+            .unwrap());
+        manager.release_all(TxnId(2));
+    }
+
+    #[test]
+    fn acquire_timeout_returns_grant_when_wait_is_released() {
+        let manager = Arc::new(LockManager::new());
+        let table = Oid(8);
+        manager.acquire(TxnId(1), table, AccessExclusive).unwrap();
+        let waiter = Arc::clone(&manager);
+        let (grant_tx, grant_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let granted = waiter
+                .acquire_timeout(TxnId(2), table, AccessExclusive, Duration::from_secs(1))
+                .unwrap();
+            grant_tx.send(granted).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        manager.release_all(TxnId(1));
+        assert!(grant_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        handle.join().unwrap();
+        assert!(manager.is_granted(TxnId(2), table, AccessExclusive));
+        manager.release_all(TxnId(2));
+    }
+
+    #[test]
+    fn acquire_timeout_preserves_fifo_order() {
+        let manager = Arc::new(LockManager::new());
+        let table = Oid(9);
+        manager.acquire(TxnId(1), table, AccessExclusive).unwrap();
+        let (grant_tx, grant_rx) = std::sync::mpsc::channel();
+        let spawn_waiter = |xid| {
+            let manager = Arc::clone(&manager);
+            let grant_tx = grant_tx.clone();
+            std::thread::spawn(move || {
+                assert!(manager
+                    .acquire_timeout(xid, table, AccessExclusive, Duration::from_secs(1))
+                    .unwrap());
+                grant_tx.send(xid).unwrap();
+            })
+        };
+        let first = spawn_waiter(TxnId(2));
+        std::thread::sleep(Duration::from_millis(20));
+        let second = spawn_waiter(TxnId(3));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let state = manager.table_lock_state(table).unwrap();
+            if state.waiters.len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        manager.release_all(TxnId(1));
+        assert_eq!(
+            grant_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            TxnId(2)
+        );
+        manager.release_all(TxnId(2));
+        assert_eq!(
+            grant_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            TxnId(3)
+        );
+        first.join().unwrap();
+        second.join().unwrap();
+        manager.release_all(TxnId(3));
     }
 }

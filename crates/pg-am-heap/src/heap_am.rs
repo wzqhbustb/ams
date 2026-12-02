@@ -125,6 +125,7 @@
 //! locks being WAL-less.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pg_storage::buffer_pool::{BufferPool, PageGuardMut};
@@ -201,6 +202,8 @@ pub struct HeapAM {
     /// Next candidate valueid per MAIN relation OID. Values are monotonic in
     /// process and seeded from every physical chunk after recovery.
     toast_valueids: Mutex<HashMap<Oid, u64>>,
+    /// Number of full physical TOAST scans used by detoast maintenance.
+    physical_detoast_scans: AtomicU64,
     /// Page allocator handle for vacuum's page release (M3 Stage C),
     /// installed by the engine via [`Self::set_page_allocator`]. `reclaim`
     /// needs it only when a compacted page turns fully empty and is returned
@@ -223,6 +226,7 @@ impl HeapAM {
             share_locks: Mutex::new(HashMap::new()),
             toast_relations: Mutex::new(HashMap::new()),
             toast_valueids: Mutex::new(HashMap::new()),
+            physical_detoast_scans: AtomicU64::new(0),
             page_allocator: None,
         }
     }
@@ -359,6 +363,26 @@ impl HeapAM {
         values: &[Option<Datum>],
     ) -> Result<Vec<Option<Datum>>> {
         crate::toast::detoast_values_physical(self, main, values)
+    }
+
+    /// Resolve a batch of physical index keys with at most one TOAST scan.
+    pub fn detoast_many_physical(
+        &self,
+        main: &RelationDesc<'_>,
+        keys: &[(Tid, Vec<Option<Datum>>)],
+    ) -> Result<Vec<(Tid, Vec<Option<Datum>>)>> {
+        crate::toast::detoast_many_physical(self, main, keys)
+    }
+
+    pub(crate) fn record_physical_detoast_scan(&self) {
+        self.physical_detoast_scans.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Full physical TOAST scans performed by detoast maintenance. Intended
+    /// for regression tests that assert batching behavior.
+    #[doc(hidden)]
+    pub fn physical_detoast_scan_count(&self) -> u64 {
+        self.physical_detoast_scans.load(Ordering::Relaxed)
     }
 
     /// Reclaim chunk groups no longer referenced by any physical main row.
@@ -2101,6 +2125,154 @@ struct DeadClassification {
     kills: BTreeMap<PageId, Vec<u16>>,
 }
 
+impl HeapAM {
+    /// Scan exactly one relation page for dead tuples at `oldest_xmin`.
+    /// This is the incremental counterpart of `scan_dead_tuples`: it never
+    /// materializes another page's dead set and applies the same CLOG rules.
+    pub fn scan_dead_tuples_page(
+        &self,
+        rel: RelationDesc<'_>,
+        page_id: PageId,
+        oldest_xmin: TxnId,
+        clog: &dyn ClogAccessor,
+    ) -> Result<Vec<Tid>> {
+        if !self.relation_pages(&rel)?.contains(&page_id) {
+            return Err(HeapError::InvalidArgument(format!(
+                "page {page_id} does not belong to relation {}",
+                rel.rel_oid
+            )));
+        }
+        self.scan_dead_tuples_page_unchecked(page_id, oldest_xmin, clog)
+    }
+
+    /// Scan a page whose caller has already established relation ownership.
+    /// This avoids re-walking the relation chain for every collected page.
+    pub fn scan_dead_tuples_page_unchecked(
+        &self,
+        page_id: PageId,
+        oldest_xmin: TxnId,
+        clog: &dyn ClogAccessor,
+    ) -> Result<Vec<Tid>> {
+        let guard = self.buffer_pool.pin(page_id)?;
+        let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+        if SlottedPage::header(page).pd_upper == 0 {
+            return Ok(Vec::new());
+        }
+        let slot_count = SlottedPage::slot_count(page) as u16;
+        let mut dead = Vec::new();
+        for slot in 0..slot_count {
+            let Some(bytes) = SlottedPage::tuple(page, slot)? else {
+                continue;
+            };
+            let header = match TupleHeader::read_from(bytes) {
+                Ok(header) => header,
+                Err(error) => {
+                    tracing::warn!(%error, %page_id, slot, "scan_dead_tuples_page: skipping undecodable tuple");
+                    continue;
+                }
+            };
+            if clog.get_state(header.t_xmin) == TxnState::Aborted {
+                dead.push(Tid {
+                    page_id,
+                    slot_id: slot,
+                });
+                continue;
+            }
+            let xmax = header.t_xmax;
+            if header.t_infomask & HEAP_XMAX_LOCK_ONLY == 0
+                && xmax != TxnId::INVALID
+                && xmax.0 < oldest_xmin.0
+                && clog.get_state(xmax) == TxnState::Committed
+            {
+                dead.push(Tid {
+                    page_id,
+                    slot_id: slot,
+                });
+            }
+        }
+        Ok(dead)
+    }
+}
+
+/// Actual heap-page outcomes of one reclaim pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeapReclaimStats {
+    /// Pages compacted by a non-empty kill list.
+    pub compacted_pages: usize,
+    /// Non-head empty pages unlinked and returned to the allocator once.
+    pub freed_pages: usize,
+}
+
+impl HeapAM {
+    /// Reclaim dead tuples and report the actual compaction/free counts.
+    pub fn reclaim_with_stats(
+        &self,
+        rel: RelationDesc<'_>,
+        dead: &[Tid],
+    ) -> Result<HeapReclaimStats> {
+        let classification = self.classify_dead_tuples(&rel, dead)?;
+        let mut stats = HeapReclaimStats::default();
+        if classification.kills.is_empty() {
+            return Ok(stats);
+        }
+        let chain_pages = self.relation_pages(&rel)?;
+        let mut removed: HashSet<PageId> = HashSet::new();
+        for (page_id, kills) in &classification.kills {
+            stats.compacted_pages += 1;
+            let (becomes_empty, next_page) = {
+                let guard = self.buffer_pool.pin(*page_id)?;
+                let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+                let slot_count = SlottedPage::slot_count(page) as u16;
+                let mut live = 0usize;
+                for slot in 0..slot_count {
+                    if SlottedPage::line_pointer(page, slot)?.flags() != LpFlags::Unused {
+                        live += 1;
+                    }
+                }
+                (live == kills.len(), SlottedPage::next_page(page)?)
+            };
+            if becomes_empty && *page_id != rel.first_page {
+                let pos = chain_pages
+                    .iter()
+                    .position(|p| p == page_id)
+                    .ok_or_else(|| {
+                        HeapError::Corrupted(format!(
+                            "page {page_id} of rel {} missing from the chain-order page cache",
+                            rel.rel_oid
+                        ))
+                    })?;
+                let prev = chain_pages[..pos]
+                    .iter()
+                    .rev()
+                    .find(|p| !removed.contains(p))
+                    .copied()
+                    .ok_or_else(|| {
+                        HeapError::Corrupted(format!(
+                            "page {page_id} of rel {} has no live predecessor in the chain",
+                            rel.rel_oid
+                        ))
+                    })?;
+                let unlink_next = next_page.unwrap_or(PageId::INVALID);
+                let allocator = self.page_allocator.as_ref().ok_or_else(|| {
+                    HeapError::InvalidArgument(
+                        "reclaim: page release requires a page allocator \
+                         (HeapAM::set_page_allocator)"
+                            .to_string(),
+                    )
+                })?;
+                self.compact_page(*page_id, kills, prev, unlink_next)?;
+                removed.insert(*page_id);
+                self.evict_page(rel.rel_oid, *page_id);
+                allocator.lock().free_page(*page_id)?;
+                stats.freed_pages += 1;
+            } else {
+                self.compact_page(*page_id, kills, PageId::INVALID, PageId::INVALID)?;
+            }
+        }
+        Ok(stats)
+    }
+}
+
 impl Vacuumable for HeapAM {
     /// Scan `rel` for dead tuples.
     ///
@@ -2136,57 +2308,9 @@ impl Vacuumable for HeapAM {
         // tuple whose deleter aborted is NOT dead (the delete never took
         // effect). Only the tuple header is needed (xmin/xmax live at fixed
         // offsets), so no schema is required.
-        let page_ids = self.relation_pages(&rel)?;
-
         let mut dead = Vec::new();
-        for page_id in page_ids {
-            let guard = self.buffer_pool.pin(page_id)?;
-            let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
-            if SlottedPage::header(page).pd_upper == 0 {
-                continue;
-            }
-            let slot_count = SlottedPage::slot_count(page) as u16;
-            for slot in 0..slot_count {
-                let Some(bytes) = SlottedPage::tuple(page, slot)? else {
-                    continue;
-                };
-                let header = match TupleHeader::read_from(bytes) {
-                    Ok(h) => h,
-                    // A single corrupted tuple must not abort the whole scan:
-                    // vacuum is a background maintenance pass, so skip the
-                    // unreadable slot and keep going (the corruption itself is
-                    // surfaced loudly via the log).
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            %page_id,
-                            slot,
-                            "scan_dead_tuples: skipping undecodable tuple"
-                        );
-                        continue;
-                    }
-                };
-                if clog.get_state(header.t_xmin) == TxnState::Aborted {
-                    dead.push(Tid {
-                        page_id,
-                        slot_id: slot,
-                    });
-                    continue;
-                }
-                let xmax = header.t_xmax;
-                // A HEAP_XMAX_LOCK_ONLY stamp is a row lock, not a delete:
-                // the tuple is never dead because of it (§9.1, M2c Stage P).
-                if header.t_infomask & HEAP_XMAX_LOCK_ONLY == 0
-                    && xmax != TxnId::INVALID
-                    && xmax.0 < oldest_xmin.0
-                    && clog.get_state(xmax) == TxnState::Committed
-                {
-                    dead.push(Tid {
-                        page_id,
-                        slot_id: slot,
-                    });
-                }
-            }
+        for page_id in self.relation_pages(&rel)? {
+            dead.extend(self.scan_dead_tuples_page(rel, page_id, oldest_xmin, clog)?);
         }
         Ok(dead)
     }
@@ -2227,95 +2351,7 @@ impl Vacuumable for HeapAM {
     /// order's worst case is a single-page leak (unlinked but never freed,
     /// crash window ② of §12.1), the accepted trade-off.
     fn reclaim(&self, rel: RelationDesc<'_>, dead: &[Tid]) -> Result<()> {
-        let classification = self.classify_dead_tuples(&rel, dead)?;
-        if classification.kills.is_empty() {
-            return Ok(());
-        }
-        // Chain-order snapshot of the relation's pages: the predecessor of a
-        // spliced page is its left neighbor here.
-        let chain_pages = self.relation_pages(&rel)?;
-        // Pages already spliced out THIS pass. When several chain-adjacent
-        // pages all become empty, each unlink must relink the nearest
-        // STILL-CHAINED predecessor — never a page already removed (relinking
-        // a removed page would leave the live chain pointing at the page now
-        // being freed: structural corruption once the allocator rehands it).
-        let mut removed: HashSet<PageId> = HashSet::new();
-
-        for (page_id, kills) in &classification.kills {
-            // Under a read pin: does killing `kills` empty the page (every
-            // non-Unused slot is on the list), and who is the current
-            // successor (the relink target)?
-            let (becomes_empty, next_page) = {
-                let guard = self.buffer_pool.pin(*page_id)?;
-                let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
-                let slot_count = SlottedPage::slot_count(page) as u16;
-                let mut live = 0usize;
-                for slot in 0..slot_count {
-                    if SlottedPage::line_pointer(page, slot)?.flags() != LpFlags::Unused {
-                        live += 1;
-                    }
-                }
-                (live == kills.len(), SlottedPage::next_page(page)?)
-            };
-
-            // The chain HEAD is never unlinked or freed, even when empty: it
-            // is the relation's anchor (`RelationDesc::first_page` is what
-            // the catalog and `seed_from_chain` start from). An empty head
-            // stays as the head of a one-page chain and is simply compacted.
-            if becomes_empty && *page_id != rel.first_page {
-                let pos = chain_pages
-                    .iter()
-                    .position(|p| p == page_id)
-                    .ok_or_else(|| {
-                        HeapError::Corrupted(format!(
-                            "page {page_id} of rel {} missing from the chain-order page cache",
-                            rel.rel_oid
-                        ))
-                    })?;
-                // Nearest still-chained left neighbor (see `removed` above).
-                // The head is never removed, so the scan always terminates.
-                let prev = chain_pages[..pos]
-                    .iter()
-                    .rev()
-                    .find(|p| !removed.contains(p))
-                    .copied()
-                    .ok_or_else(|| {
-                        HeapError::Corrupted(format!(
-                            "page {page_id} of rel {} has no live predecessor in the chain",
-                            rel.rel_oid
-                        ))
-                    })?;
-                let unlink_next = next_page.unwrap_or(PageId::INVALID);
-                // Resolve the allocator BEFORE any page modification: a
-                // missing allocator is a configuration error knowable without
-                // touching the page. Failing AFTER the compact instead would
-                // leave the release half-applied — the page compacted and
-                // unlinked but neither cache-evicted nor freed (a stale cache
-                // entry could still route inserts into it) — and a caller
-                // retry cannot cleanly resume from that state: the killed
-                // slots are already Unused, so re-classification finds
-                // nothing to kill and never re-enters the unlink/free branch.
-                // Checking upfront keeps the error atomic (nothing touched).
-                let allocator = self.page_allocator.as_ref().ok_or_else(|| {
-                    HeapError::InvalidArgument(
-                        "reclaim: page release requires a page allocator \
-                         (HeapAM::set_page_allocator)"
-                            .to_string(),
-                    )
-                })?;
-                self.compact_page(*page_id, kills, prev, unlink_next)?;
-                // Evict BEFORE freeing: while the stale cache entry lives,
-                // `acquire_page_with_room` could route a new insert into the
-                // unlinked page (logically unreachable row). And freeing
-                // must come AFTER the unlink record — see the fn docs.
-                removed.insert(*page_id);
-                self.evict_page(rel.rel_oid, *page_id);
-                allocator.lock().free_page(*page_id)?;
-            } else {
-                self.compact_page(*page_id, kills, PageId::INVALID, PageId::INVALID)?;
-            }
-        }
-        Ok(())
+        self.reclaim_with_stats(rel, dead).map(|_| ())
     }
 }
 

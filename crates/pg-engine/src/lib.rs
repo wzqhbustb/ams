@@ -43,6 +43,7 @@ pub use engine::{
     DEFAULT_HNSW_LEAK_THRESHOLD,
 };
 pub use error::{EngineError, Result};
+pub use pg_storage::gc::GcStats;
 pub use query_stats::{
     ExecutionPath, QueryStatEntry, QueryStats, DEFAULT_QUERY_STATS_CAPACITY, MAX_QUERY_TEXT_BYTES,
 };

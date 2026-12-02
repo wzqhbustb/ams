@@ -71,6 +71,10 @@ pub enum EngineError {
     #[error("lock error: {0}")]
     Lock(#[from] pg_txn::LockError),
 
+    /// The background GC worker was asked to stop while waiting for a lock.
+    #[error("GC worker stopped while waiting for a table lock")]
+    GcStopping,
+
     /// The statement parses but its semantics are not implemented at this
     /// stage (e.g. `SELECT ... FOR SHARE`, which needs multixact row locks).
     #[error("unsupported: {0}")]

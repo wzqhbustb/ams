@@ -1,6 +1,7 @@
 //! Phase 4a Stage D: TOAST chunk I/O, MVCC, and reclamation.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use pg_am_heap::access_method::{DeleteContext, InsertContext, RelationDesc, UpdateContext};
 use pg_am_heap::toast::ToastRelation;
@@ -1478,5 +1479,90 @@ fn graph_traversal_does_not_detoast_unused_properties() {
             .unwrap(),
     );
     assert_eq!(result.len(), 2);
+    engine.shutdown();
+}
+
+#[test]
+fn gc_failed_inverted_relation_is_quarantined_while_other_relations_progress() {
+    let tmp = TempDir::new().unwrap();
+    let engine = std::sync::Arc::new(open(tmp.path()));
+    engine
+        .exec(None, "CREATE TABLE bad (id INT8, content TEXT)")
+        .unwrap();
+    engine
+        .exec(
+            None,
+            "CREATE INDEX bad_content ON bad USING inverted (content)",
+        )
+        .unwrap();
+    let large = "x".repeat(4_500);
+    engine
+        .exec(None, &format!("INSERT INTO bad VALUES (1, '{large}')"))
+        .unwrap();
+    // Leave one inline dead row so heap reclamation can commit. The live
+    // external value is corrupted afterwards, so only the post-commit
+    // inverted refresh encounters the fail-stop error.
+    engine
+        .exec(None, "INSERT INTO bad VALUES (2, 'short')")
+        .unwrap();
+    engine.exec(None, "DELETE FROM bad WHERE id = 2").unwrap();
+    let tid = engine.scan("bad", None).unwrap()[0].0;
+    let entry = engine.describe_table("bad").unwrap();
+    let pointer = raw_external_pointer(&engine, &entry, tid);
+    let chunk = chunk_tid(&engine, &entry, pointer.va_valueid, 0);
+    let (xid, snapshot) = writer_snapshot(&engine);
+    engine
+        .heap()
+        .delete(DeleteContext {
+            rel: toast_relation(&entry),
+            snapshot: &snapshot,
+            tid: chunk,
+            clog: engine.clog().as_ref(),
+        })
+        .unwrap();
+    engine.txn_manager().commit_txn(xid).unwrap();
+
+    engine
+        .exec(None, "CREATE TABLE good (id INT8, payload TEXT)")
+        .unwrap();
+    let values = (1..=20)
+        .map(|id| format!("({id}, 'payload-{id}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    engine
+        .exec(None, &format!("INSERT INTO good VALUES {values}"))
+        .unwrap();
+    engine.exec(None, "DELETE FROM good WHERE id >= 0").unwrap();
+    let bad_oid = entry.oid;
+
+    let stats = engine.gc_once().unwrap();
+    assert!(stats.dead_tuples >= 20, "{stats:?}");
+    assert!(engine.gc_failed_relations().contains(&bad_oid));
+    assert!(!engine.gc_last_cycle_errors().is_empty());
+    assert!(engine.gc_is_idle());
+    assert!(rows(engine.exec(None, "SELECT id FROM good").unwrap()).is_empty());
+
+    engine.start_gc();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !engine.gc_is_idle() {
+        assert!(
+            Instant::now() < deadline,
+            "background GC did not become idle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    engine.stop_gc();
+    assert!(engine.gc_failed_relations().contains(&bad_oid));
+    assert!(engine.gc_is_idle());
+    assert!(rows(engine.exec(None, "SELECT id FROM good").unwrap()).is_empty());
+    engine.gc_once().unwrap();
+    assert!(
+        engine.gc_last_cycle_errors().is_empty(),
+        "a quarantined relation must not be revived by a later full-registry scan"
+    );
+    let failures = engine.gc_failed_errors();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, bad_oid);
+    assert!(failures[0].1.contains("TOAST"));
     engine.shutdown();
 }

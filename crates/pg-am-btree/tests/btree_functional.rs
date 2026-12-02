@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use pg_am_btree::key::{decode_i32, encode_i32};
-use pg_am_btree::{BTreeAM, BTreeError, BTreeIndex};
+use pg_am_btree::{btree_redo_handlers, BTreeAM, BTreeError, BTreeIndex, BTreeUndoHandler};
+use pg_am_heap::HeapUndoHandler;
 
 use pg_am_heap::tuple::ColumnType;
 use pg_storage::config::StorageConfig;
@@ -556,4 +557,375 @@ fn validate_uses_meta_root_not_cached_root() {
 
     // A's validate must see the whole tree via the meta root and pass.
     a.validate().unwrap();
+}
+
+#[test]
+fn compact_skips_split_incomplete_pages() {
+    let (_tmp, engine, mut index) = setup();
+    let key = key(7);
+    let tid = tid(7);
+    index.insert(&key, tid).unwrap();
+    let leaf = index.descend_to_leaf(&key, &tid).unwrap().0;
+    let before = {
+        let mut guard = engine.buffer_pool().pin_mut(leaf).unwrap();
+        let page: &mut [u8; pg_storage::types::PAGE_SIZE] = guard.page_mut().try_into().unwrap();
+        pg_am_btree::page::BtreePage::set_flag(
+            page,
+            pg_am_btree::page::BTREE_FLAG_SPLIT_INCOMPLETE,
+            true,
+        )
+        .unwrap();
+        let mut before = page.to_vec();
+        before[0..8].fill(0);
+        before
+    };
+    index.compact_page(leaf).unwrap();
+    let guard = engine.buffer_pool().pin(leaf).unwrap();
+    let page: &[u8; pg_storage::types::PAGE_SIZE] = guard.page().try_into().unwrap();
+    let mut after = page.to_vec();
+    after[0..8].fill(0);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn locate_after_draining_more_than_600_leaves_is_not_a_cycle() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let am = BTreeAM::new(
+        Arc::clone(engine.buffer_pool()),
+        Arc::clone(engine.wal_writer()),
+    );
+    let mut index = am.create_index(REL_OID, ColumnType::Bytea).unwrap();
+    let key_for = |i: u64| {
+        let mut key = vec![0x5a; 200];
+        key[..8].copy_from_slice(&i.to_be_bytes());
+        key
+    };
+    for i in 0..18_000 {
+        index.insert(&key_for(i), tid(i)).unwrap();
+    }
+    for i in 0..18_000 {
+        index.delete(&key_for(i), tid(i)).unwrap();
+    }
+
+    assert_eq!(index.lookup(&key_for(9_000)).unwrap(), None);
+    assert!(index.lookup_all(&key_for(9_000)).unwrap().is_empty());
+    assert!(index.range_scan(None, None).unwrap().is_empty());
+    index.validate().unwrap();
+}
+
+#[test]
+fn reinsert_large_keys_after_draining_leaf_compacts_before_split() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let am = BTreeAM::new(
+        Arc::clone(engine.buffer_pool()),
+        Arc::clone(engine.wal_writer()),
+    );
+    let mut index = am.create_index(REL_OID, ColumnType::Bytea).unwrap();
+    let key_for = |i: u64| {
+        let mut key = vec![0x5a; 2_500];
+        key[..8].copy_from_slice(&i.to_be_bytes());
+        key
+    };
+    for i in 0..3 {
+        index.insert(&key_for(i), tid(i)).unwrap();
+    }
+    for i in 0..3 {
+        index.delete(&key_for(i), tid(i)).unwrap();
+    }
+
+    for i in 3..6 {
+        index.insert(&key_for(i), tid(i)).unwrap();
+        assert_eq!(index.lookup(&key_for(i)).unwrap(), Some(tid(i)));
+        index.validate().unwrap();
+    }
+}
+
+fn reopen_large_index(dir: &std::path::Path, meta_page: PageId) -> (StorageEngine, BTreeIndex) {
+    let config = StorageConfig::new(dir);
+    let engine = StorageEngine::open_with_redo_handlers(
+        dir,
+        &config,
+        btree_redo_handlers(),
+        vec![Box::new(HeapUndoHandler), Box::new(BTreeUndoHandler)],
+    )
+    .unwrap();
+    let am = BTreeAM::new(
+        Arc::clone(engine.buffer_pool()),
+        Arc::clone(engine.wal_writer()),
+    );
+    let index = am
+        .open_index(REL_OID, meta_page, ColumnType::Bytea)
+        .unwrap();
+    (engine, index)
+}
+
+fn large_key(i: u64) -> Vec<u8> {
+    let mut key = vec![0x5a; 2_500];
+    key[..8].copy_from_slice(&i.to_be_bytes());
+    key
+}
+
+#[test]
+fn large_key_insert_growth_is_logarithmic() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let am = BTreeAM::new(
+        Arc::clone(engine.buffer_pool()),
+        Arc::clone(engine.wal_writer()),
+    );
+    let mut index = am.create_index(REL_OID, ColumnType::Bytea).unwrap();
+    for i in 0..200 {
+        index.insert(&large_key(i), tid(i)).unwrap();
+    }
+    assert!(index.tree_level() <= 6, "tree level {}", index.tree_level());
+    for i in 0..200 {
+        assert_eq!(index.lookup(&large_key(i)).unwrap(), Some(tid(i)));
+    }
+    index.validate().unwrap();
+}
+
+#[test]
+fn bulk_build_large_keys_supports_continued_inserts() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let am = BTreeAM::new(
+        Arc::clone(engine.buffer_pool()),
+        Arc::clone(engine.wal_writer()),
+    );
+    let entries = (0..600).map(|i| (large_key(i), tid(i))).collect::<Vec<_>>();
+    let mut index = am.build_index(REL_OID, ColumnType::Bytea, entries).unwrap();
+    for i in 600..1_000 {
+        index.insert(&large_key(i), tid(i)).unwrap();
+    }
+    assert!(index.tree_level() <= 7, "tree level {}", index.tree_level());
+    for i in 0..1_000 {
+        assert_eq!(index.lookup(&large_key(i)).unwrap(), Some(tid(i)));
+    }
+    index.validate().unwrap();
+}
+
+#[test]
+fn compact_page_then_insert_recovers_without_checkpoint() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let am = BTreeAM::new(
+        Arc::clone(engine.buffer_pool()),
+        Arc::clone(engine.wal_writer()),
+    );
+    let mut index = am.create_index(REL_OID, ColumnType::Bytea).unwrap();
+    for i in 0..3 {
+        index.insert(&large_key(i), tid(i)).unwrap();
+    }
+    for i in 0..3 {
+        index.delete(&large_key(i), tid(i)).unwrap();
+    }
+    let root = index.root_page();
+    index.compact_page(root).unwrap();
+    index.insert(&large_key(3), tid(3)).unwrap();
+    let meta = index.meta_page();
+    std::mem::forget(engine);
+
+    let (_engine, index) = reopen_large_index(tmp.path(), meta);
+    assert_eq!(index.lookup(&large_key(3)).unwrap(), Some(tid(3)));
+    index.validate().unwrap();
+}
+
+#[test]
+fn inline_compact_then_insert_recovers_without_checkpoint() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let am = BTreeAM::new(
+        Arc::clone(engine.buffer_pool()),
+        Arc::clone(engine.wal_writer()),
+    );
+    let mut index = am.create_index(REL_OID, ColumnType::Bytea).unwrap();
+    for i in 0..3 {
+        index.insert(&large_key(i), tid(i)).unwrap();
+    }
+    for i in 0..3 {
+        index.delete(&large_key(i), tid(i)).unwrap();
+    }
+    index.insert(&large_key(3), tid(3)).unwrap();
+    let meta = index.meta_page();
+    std::mem::forget(engine);
+
+    let (_engine, index) = reopen_large_index(tmp.path(), meta);
+    assert_eq!(index.lookup(&large_key(3)).unwrap(), Some(tid(3)));
+    index.validate().unwrap();
+}
+
+/// Regression (Stage C review): deleting the TAIL of a duplicate-key run
+/// drains the leaf the lookup descent lands on and its left neighbours,
+/// while the surviving head of the run sits further left. The locate walk
+/// must keep searching left past those EMPTY `prev` hints; stopping at the
+/// first drained hint made every lookup of the key return nothing.
+#[test]
+fn lookup_survives_deleting_the_tail_of_a_duplicate_run() {
+    let (_tmp, _engine, mut index) = setup();
+    let k = key(7);
+    const DUPS: u64 = 12_000;
+    const DELETED_FROM: u64 = 9_000;
+    for i in 0..DUPS {
+        index.insert(&k, tid(i)).unwrap();
+    }
+    for i in DELETED_FROM..DUPS {
+        index.delete(&k, tid(i)).unwrap();
+    }
+
+    let survivors: Vec<Tid> = (0..DELETED_FROM).map(tid).collect();
+    assert_eq!(index.lookup_all(&k).unwrap(), survivors);
+    assert_eq!(index.lookup(&k).unwrap(), Some(tid(0)));
+    assert_eq!(
+        index.range_scan(Some(&k), None).unwrap().len(),
+        survivors.len()
+    );
+    assert!(index.range_scan(None, Some(&k)).unwrap().is_empty());
+    index.validate().unwrap();
+}
+
+/// Same regression with a distinct key every 50th entry, so the duplicate
+/// run is followed by a larger key and `find_child` lands to its right.
+#[test]
+fn lookup_survives_deleting_the_tail_of_a_mixed_duplicate_run() {
+    let (_tmp, _engine, mut index) = setup();
+    const ENTRIES: u64 = 12_000;
+    const DELETED_FROM: u64 = 9_000;
+    let key_of = |i: u64| {
+        if i % 50 == 0 {
+            key(1_000 + i as i32)
+        } else {
+            key(7)
+        }
+    };
+    for i in 0..ENTRIES {
+        index.insert(&key_of(i), tid(i)).unwrap();
+    }
+    for i in DELETED_FROM..ENTRIES {
+        index.delete(&key_of(i), tid(i)).unwrap();
+    }
+
+    let survivors: Vec<Tid> = (0..DELETED_FROM).filter(|i| i % 50 != 0).map(tid).collect();
+    assert_eq!(index.lookup_all(&key(7)).unwrap(), survivors);
+    for i in (0..DELETED_FROM).step_by(50) {
+        assert_eq!(index.lookup(&key(1_000 + i as i32)).unwrap(), Some(tid(i)));
+    }
+    index.validate().unwrap();
+}
+
+/// Regression (Stage C review): the insert placement used the same
+/// single-hint left search. After the run's tail was drained, an entry
+/// whose TID sorts before every surviving entry (slot reuse) was placed at
+/// slot 0 of an empty leaf in the drained tail — right of larger TIDs.
+#[test]
+fn insert_with_a_smaller_tid_after_a_partial_delete_keeps_chain_order() {
+    let (_tmp, _engine, mut index) = setup();
+    let k = key(7);
+    const DUPS: u64 = 12_000;
+    const DELETED_FROM: u64 = 9_000;
+    for i in 0..DUPS {
+        index.insert(&k, tid(i)).unwrap();
+    }
+    for i in DELETED_FROM..DUPS {
+        index.delete(&k, tid(i)).unwrap();
+    }
+
+    // Sorts before tid(0): the run's new head, not its tail.
+    let smallest = Tid {
+        page_id: PageId(41_999),
+        slot_id: 9,
+    };
+    index.insert(&k, smallest).unwrap();
+
+    let mut expected: Vec<Tid> = (0..DELETED_FROM).map(tid).collect();
+    expected.insert(0, smallest);
+    assert_eq!(index.lookup_all(&k).unwrap(), expected);
+    assert_eq!(index.lookup(&k).unwrap(), Some(smallest));
+    let scanned: Vec<Tid> = index
+        .range_scan(None, None)
+        .unwrap()
+        .into_iter()
+        .map(|(_, tid)| tid)
+        .collect();
+    assert_eq!(scanned, expected);
+    index.validate().unwrap();
+}
+
+/// A key-only comparison would accept this leaf. Full `(key, tid)` order is
+/// required by `leaf_lower_bound`, so validate must reject the inversion.
+#[test]
+fn validate_rejects_leaf_trailer_inversion() {
+    let (_tmp, engine, mut index) = setup();
+    let k = key(7);
+    index.insert(&k, tid(0)).unwrap();
+    index.insert(&k, tid(1)).unwrap();
+
+    let root = index.root_page();
+    let mut guard = engine.buffer_pool().pin_mut(root).unwrap();
+    let page: &mut [u8; pg_storage::types::PAGE_SIZE] = guard.page_mut().try_into().unwrap();
+    let flags = pg_am_btree::page::BtreePage::flags(page).unwrap();
+    pg_am_btree::page::BtreePage::init(page, 0, flags);
+    for (slot, entry_tid) in [tid(1), tid(0)].into_iter().enumerate() {
+        let entry = pg_am_btree::page::encode_leaf_entry(&k, entry_tid);
+        pg_am_btree::page::BtreePage::insert_entry_at(page, slot as u16, &entry).unwrap();
+    }
+    drop(guard);
+
+    let err = index.validate().unwrap_err();
+    assert!(
+        matches!(err, BTreeError::Corrupted(ref message) if message.contains("entries out of order")),
+        "unexpected validation result: {err:?}"
+    );
+}
+
+/// Likewise, equal separator keys do not make descending child PageIds a
+/// valid internal page: `internal_lower_bound` orders by `(key, child)`.
+#[test]
+fn validate_rejects_internal_child_inversion() {
+    let (_tmp, engine, mut index) = setup();
+    for i in 0..500 {
+        index.insert(&key(i), tid(i as u64)).unwrap();
+    }
+    assert!(index.tree_level() > 0);
+
+    let root = index.root_page();
+    let mut guard = engine.buffer_pool().pin_mut(root).unwrap();
+    let page: &mut [u8; pg_storage::types::PAGE_SIZE] = guard.page_mut().try_into().unwrap();
+    let level = pg_am_btree::page::BtreePage::level(page).unwrap();
+    let flags = pg_am_btree::page::BtreePage::flags(page).unwrap();
+    let first = pg_am_heap::slotted_page::SlottedPage::tuple(page, 0)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let second = pg_am_heap::slotted_page::SlottedPage::tuple(page, 1)
+        .unwrap()
+        .unwrap()
+        .to_vec();
+    let (_, child0) = pg_am_btree::page::decode_internal_entry(&first).unwrap();
+    let (separator, child1) = pg_am_btree::page::decode_internal_entry(&second).unwrap();
+    let separator = separator.to_vec();
+    let (low, high) = if child0 < child1 {
+        (child0, child1)
+    } else {
+        (child1, child0)
+    };
+    pg_am_btree::page::BtreePage::init(page, level, flags);
+    for (slot, child) in [high, low].into_iter().enumerate() {
+        let entry = pg_am_btree::page::encode_internal_entry(&separator, child);
+        pg_am_btree::page::BtreePage::insert_entry_at(page, slot as u16, &entry).unwrap();
+    }
+    drop(guard);
+
+    let err = index.validate().unwrap_err();
+    assert!(
+        matches!(err, BTreeError::Corrupted(ref message) if message.contains("entries out of order")),
+        "unexpected validation result: {err:?}"
+    );
 }

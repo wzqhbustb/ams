@@ -43,9 +43,9 @@ pub struct GcRequest<'a> {
     /// Relation generation captured before collection starts. This advances
     /// only for DROP and page-chain structure changes, never for ordinary DML.
     pub base_generation: u64,
-    /// Maximum number of pages admitted to this batch.
+    /// Maximum number of pages inspected in this batch, including clean pages.
     pub max_pages: usize,
-    /// Maximum estimated bytes admitted to this batch.
+    /// Maximum estimated page/dead-work bytes admitted to this batch.
     pub max_estimated_bytes: u64,
     /// Collect only pages strictly after this cursor; `None` starts at the
     /// relation's first page.
@@ -207,6 +207,8 @@ pub struct GcStats {
     pub dead_tuples: u64,
     /// Index entries removed before TID invalidation.
     pub index_entries_removed: u64,
+    /// Index entries already absent at reclaim time (idempotency evidence).
+    pub index_entries_already_gone: u64,
     /// Heap pages compacted in place.
     pub heap_pages_compacted: u64,
     /// Empty heap/B+Tree pages unlinked by a merge.
