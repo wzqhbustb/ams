@@ -3,7 +3,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use pg_am_heap::access_method::RelationDesc;
+use pg_am_heap::ColumnType;
 use pg_engine::{Datum, Engine, EngineConfig, EngineError, QueryResult};
+use pg_storage::types::PageId;
 use tempfile::TempDir;
 
 fn open(dir: &Path, max_pages: usize, max_estimated_bytes: u64) -> Engine {
@@ -682,6 +685,453 @@ fn duplicate_key_lookup_after_range_delete_sees_surviving_rows() {
 }
 
 #[test]
+fn gc_merges_empty_btree_leaves_and_recovers() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    let payload = "x".repeat(200);
+    for start in (0..3_000).step_by(100) {
+        let values = (start..start + 100)
+            .map(|id| format!("({id}, '{payload}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        engine
+            .exec(None, &format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+    }
+    engine.create_index("t", "payload").unwrap();
+    assert_eq!(
+        engine.exec(None, "DELETE FROM t WHERE id >= 2250").unwrap(),
+        QueryResult::Affected(750)
+    );
+
+    let stats = engine.gc_once().unwrap();
+    assert!(
+        stats.btree_pages_merged > 0,
+        "GC must merge an empty leaf: {stats:?}"
+    );
+    assert!(stats.btree_pages_freed >= stats.btree_pages_merged);
+    engine.validate_index("t", "payload").unwrap();
+    assert_eq!(
+        ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+        2_250
+    );
+    engine.gc_once().unwrap();
+    engine.validate_index("t", "payload").unwrap();
+    engine.shutdown();
+
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine.validate_index("t", "payload").unwrap();
+    assert_eq!(
+        ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+        2_250
+    );
+    engine.shutdown();
+}
+
+/// Only the index has empty pages here. Every fourth row carries a key from
+/// the low end of the key space, so deleting those rows drains whole leaves
+/// while no heap page loses more than a quarter of its rows: the merges
+/// must be reported as B+Tree merges alone, not folded into the heap
+/// counters.
+#[test]
+fn gc_stats_report_index_merges_apart_from_heap_merges() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, k INT8, payload TEXT)")
+        .unwrap();
+    let payload = "x".repeat(200);
+    let values = (0..3_200)
+        .map(|id| {
+            let key = if id % 4 == 0 { id } else { 10_000 + id };
+            format!("({id}, {key}, '{payload}')")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    engine
+        .exec(None, &format!("INSERT INTO t VALUES {values}"))
+        .unwrap();
+    engine.create_index("t", "k").unwrap();
+    assert_eq!(
+        engine.exec(None, "DELETE FROM t WHERE k < 10000").unwrap(),
+        QueryResult::Affected(800)
+    );
+
+    let stats = engine.gc_once().unwrap();
+    assert!(stats.btree_pages_merged > 0, "{stats:?}");
+    assert!(stats.btree_pages_freed >= stats.btree_pages_merged);
+    assert_eq!(stats.heap_pages_merged, 0, "{stats:?}");
+    assert_eq!(stats.heap_pages_freed, 0, "{stats:?}");
+    engine.validate_index("t", "k").unwrap();
+    assert_eq!(
+        ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+        2_400
+    );
+    assert_eq!(
+        ids(engine
+            .exec(None, "SELECT id FROM t WHERE k >= 10000")
+            .unwrap())
+        .len(),
+        2_400
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn drop_forgets_the_relation_gc_state() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    engine.exec(None, "INSERT INTO t VALUES (1, 'x')").unwrap();
+    engine.create_index("t", "payload").unwrap();
+    let entry = engine.describe_table("t").unwrap();
+    engine.queue_gc("t").unwrap();
+    engine.drop_table("t").unwrap();
+    assert!(matches!(
+        engine.queue_gc("t"),
+        Err(EngineError::TableNotFound(_))
+    ));
+    // The DROP ran to the end of its cleanup: the coordinator holds nothing
+    // of the relation any more — neither its queued work nor a quarantine
+    // entry that would outlive the relation for the life of the engine.
+    assert!(engine.gc_failed_relations().is_empty());
+    assert!(engine.gc_is_idle());
+    assert!(matches!(
+        engine.scan("t", None),
+        Err(EngineError::TableNotFound(_))
+    ));
+    assert!(engine.indexes().is_empty());
+    engine.gc_once().unwrap();
+    assert!(engine.gc_failed_relations().is_empty());
+    engine.shutdown();
+
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    assert!(matches!(
+        engine.scan("t", None),
+        Err(EngineError::TableNotFound(_))
+    ));
+    engine.gc_once().unwrap();
+    assert!(engine.indexes().is_empty());
+    // The name is free again. The new table has a new OID and starts with
+    // clean GC state.
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    assert_ne!(engine.describe_table("t").unwrap().oid, entry.oid);
+    engine.queue_gc("t").unwrap();
+    engine.gc_once().unwrap();
+    assert!(engine.gc_failed_relations().is_empty());
+    engine.shutdown();
+}
+
+#[test]
+fn heap_generation_survives_reopen_and_tracks_structural_changes() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    let oid = engine.describe_table("t").unwrap().oid;
+    let created = engine.heap().relation_generation(oid);
+    assert!(created > 0, "create must publish a generation");
+
+    engine
+        .exec(None, "INSERT INTO t VALUES (1, 'small')")
+        .unwrap();
+    assert_eq!(engine.heap().relation_generation(oid), created);
+    for start in (0..2_000).step_by(100) {
+        let values = (start..start + 100)
+            .map(|id| format!("({id}, '{}')", "x".repeat(200)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        engine
+            .exec(None, &format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+    }
+    let extended = engine.heap().relation_generation(oid);
+    assert!(extended > created, "chain extension must advance it");
+
+    engine
+        .exec(None, "UPDATE t SET payload = 'updated' WHERE id = 1")
+        .unwrap();
+    assert_eq!(engine.heap().relation_generation(oid), extended);
+    assert_eq!(
+        engine.exec(None, "DELETE FROM t WHERE id >= 0").unwrap(),
+        QueryResult::Affected(2_001)
+    );
+    assert_eq!(engine.heap().relation_generation(oid), extended);
+    let stats = engine.gc_once().unwrap();
+    assert!(stats.heap_pages_freed > 0, "{stats:?}");
+    let reclaimed = engine.heap().relation_generation(oid);
+    assert!(reclaimed > extended, "unlink/free must advance it");
+    engine.shutdown();
+
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    assert_eq!(engine.heap().relation_generation(oid), reclaimed);
+    engine
+        .exec(None, "INSERT INTO t VALUES (2001, 'after-reopen')")
+        .unwrap();
+    assert_eq!(engine.heap().relation_generation(oid), reclaimed);
+    assert_eq!(ids(engine.exec(None, "SELECT id FROM t").unwrap()), [2001]);
+    engine.shutdown();
+}
+
+/// Where a test stops the heap page unlink a GC pass runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlinkStop {
+    /// Before the relation generation moves on: nothing of the unlink is
+    /// logged.
+    BeforeGeneration,
+    /// Between the two relation generation advances.
+    BetweenGenerations,
+    /// Registered, neither WAL record written yet.
+    BeforeRecords,
+    /// Between the `HeapCleanup` and the `PageFree`.
+    BetweenRecords,
+    /// Both records durable, neither applied to the pages in memory.
+    AfterRecords,
+    /// The page is with the allocator, the registration still stands.
+    AfterFree,
+}
+
+const UNLINK_STOPS: [UnlinkStop; 6] = [
+    UnlinkStop::BeforeGeneration,
+    UnlinkStop::BetweenGenerations,
+    UnlinkStop::BeforeRecords,
+    UnlinkStop::BetweenRecords,
+    UnlinkStop::AfterRecords,
+    UnlinkStop::AfterFree,
+];
+
+fn arm_unlink_stop(stop: UnlinkStop) {
+    use pg_am_heap::heap_am::{
+        UNLINK_AFTER_FREE_HOOK, UNLINK_AFTER_RECORDS_HOOK, UNLINK_BEFORE_GENERATION_HOOK,
+        UNLINK_BEFORE_RECORDS_HOOK, UNLINK_BETWEEN_GENERATIONS_HOOK, UNLINK_BETWEEN_RECORDS_HOOK,
+    };
+    UNLINK_BEFORE_GENERATION_HOOK.with(|hook| hook.set(stop == UnlinkStop::BeforeGeneration));
+    UNLINK_BETWEEN_GENERATIONS_HOOK.with(|hook| hook.set(stop == UnlinkStop::BetweenGenerations));
+    UNLINK_BEFORE_RECORDS_HOOK.with(|hook| hook.set(stop == UnlinkStop::BeforeRecords));
+    UNLINK_BETWEEN_RECORDS_HOOK.with(|hook| hook.set(stop == UnlinkStop::BetweenRecords));
+    UNLINK_AFTER_RECORDS_HOOK.with(|hook| hook.set(stop == UnlinkStop::AfterRecords));
+    UNLINK_AFTER_FREE_HOOK.with(|hook| hook.set(stop == UnlinkStop::AfterFree));
+}
+
+/// The relation generation of table `t`'s heap.
+fn heap_generation(engine: &Engine) -> u64 {
+    engine
+        .heap()
+        .relation_generation(engine.describe_table("t").unwrap().oid)
+}
+
+/// How far the generation of the stopped page's relation had moved on when
+/// the process was lost: both advances precede the pair, so every stop from
+/// `BeforeRecords` on carries them.
+fn advances_logged_at(stop: UnlinkStop) -> u64 {
+    match stop {
+        UnlinkStop::BeforeGeneration => 0,
+        UnlinkStop::BetweenGenerations => 1,
+        _ => 2,
+    }
+}
+
+/// The pages of table `t`'s heap chain, in chain order.
+fn heap_chain(engine: &Engine) -> Vec<PageId> {
+    let entry = engine.describe_table("t").unwrap();
+    let columns = [ColumnType::Int8, ColumnType::Text];
+    engine
+        .heap()
+        .relation_pages(&RelationDesc {
+            rel_oid: entry.oid,
+            first_page: entry.first_page,
+            columns: &columns,
+        })
+        .unwrap()
+}
+
+fn freelist_entries(engine: &Engine, page: PageId) -> usize {
+    engine
+        .storage()
+        .page_allocator()
+        .lock()
+        .freelist()
+        .iter()
+        .filter(|free| **free == page)
+        .count()
+}
+
+/// A GC pass splices each empty heap page out as one logged operation.
+/// Losing the process at any stop of the first one — with and without a
+/// checkpoint in between — must reopen on the same state: a page nothing has
+/// released still in its chain, a page that was released back with the
+/// allocator exactly once AND on the generation its release owes (the
+/// relation moved on twice for it), and no row lost either way. The pass then
+/// goes on as if nothing had happened, each further page costing exactly two
+/// advances, and a clean reopen after it changes nothing.
+#[test]
+fn gc_heap_unlink_survives_a_crash_at_every_stop() {
+    for stop in UNLINK_STOPS {
+        for checkpoint in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let label = format!("stop={stop:?} checkpoint={checkpoint}");
+            let rows: Vec<i64> = (0..300).collect();
+            let (pages_before, generation_before) = {
+                let engine = open(tmp.path(), 64, 1024 * 1024);
+                engine
+                    .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+                    .unwrap();
+                let values = (0..600)
+                    .map(|id| format!("({id}, '{}')", "x".repeat(200)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                engine
+                    .exec(None, &format!("INSERT INTO t VALUES {values}"))
+                    .unwrap();
+                let pages_before = heap_chain(&engine);
+                assert!(pages_before.len() > 20, "{}", pages_before.len());
+                // The tail of the chain is emptied; the pass splices those
+                // pages out one by one.
+                assert_eq!(
+                    engine.exec(None, "DELETE FROM t WHERE id >= 300").unwrap(),
+                    QueryResult::Affected(300)
+                );
+                let generation_before = heap_generation(&engine);
+
+                // The process is lost at `stop`: the pass reports it, and a
+                // registration it had taken stays up.
+                arm_unlink_stop(stop);
+                engine.gc_once().unwrap();
+                let errors = engine
+                    .gc_failed_errors()
+                    .into_iter()
+                    .map(|(_, error)| error)
+                    .chain(engine.gc_last_cycle_errors())
+                    .collect::<Vec<_>>();
+                assert!(
+                    errors.iter().any(|error| error.contains("injected crash")),
+                    "{label}: {errors:?}"
+                );
+                if checkpoint {
+                    engine.storage().trigger_checkpoint().unwrap();
+                }
+                std::mem::forget(engine);
+                (pages_before, generation_before)
+            };
+
+            let engine = open(tmp.path(), 64, 1024 * 1024);
+            // Nothing has logged the release of the stopped page: only a
+            // checkpoint's copy of a registered pair can.
+            let waiting = matches!(
+                stop,
+                UnlinkStop::BeforeGeneration | UnlinkStop::BetweenGenerations
+            ) || (stop == UnlinkStop::BeforeRecords && !checkpoint);
+            let advances = advances_logged_at(stop);
+            let pages = heap_chain(&engine);
+            let spliced: Vec<PageId> = pages_before
+                .iter()
+                .copied()
+                .filter(|page| !pages.contains(page))
+                .collect();
+            if waiting {
+                // Nothing records the unlink: nothing is completed, and
+                // nothing is lost — the page waits for the next pass.
+                assert!(spliced.is_empty(), "{label}: {spliced:?}");
+            } else {
+                assert_eq!(
+                    spliced.len(),
+                    1,
+                    "{label}: exactly the page the stopped operation names"
+                );
+                assert_eq!(
+                    freelist_entries(&engine, spliced[0]),
+                    1,
+                    "{label}: back with the allocator exactly once"
+                );
+            }
+            // A released page always comes back on the generation its release
+            // owes; a waiting one on whatever the stop advanced.
+            assert_eq!(
+                heap_generation(&engine),
+                generation_before + advances,
+                "{label}: the relation generation recovered"
+            );
+            for page in &pages_before {
+                if !spliced.contains(page) {
+                    assert_eq!(
+                        freelist_entries(&engine, *page),
+                        0,
+                        "{label}: {page} is still in use"
+                    );
+                }
+            }
+            assert_eq!(
+                ids(engine.exec(None, "SELECT id FROM t").unwrap()),
+                rows,
+                "{label}"
+            );
+            assert!(engine.gc_failed_relations().is_empty(), "{label}");
+
+            // The pass goes on from there and finishes the job.
+            let stats = engine.gc_once().unwrap();
+            assert!(stats.heap_pages_freed > 0, "{label}: {stats:?}");
+            let pages = heap_chain(&engine);
+            assert!(
+                pages.len() < pages_before.len() - 1,
+                "{label}: the emptied tail is gone: {}",
+                pages.len()
+            );
+            assert_eq!(
+                ids(engine.exec(None, "SELECT id FROM t").unwrap()),
+                rows,
+                "{label}"
+            );
+            // Every released page moved the relation on exactly twice. The
+            // stopped page's two are the stopped attempt's own when it still
+            // waited for this pass, and recovery's otherwise.
+            let released_by_pass =
+                (pages_before.len() - pages.len() - usize::from(!waiting)) as u64;
+            let after_pass = generation_before + advances + 2 * released_by_pass;
+            assert_eq!(
+                heap_generation(&engine),
+                after_pass,
+                "{label}: each released page costs exactly two advances"
+            );
+            engine.shutdown();
+
+            let engine = open(tmp.path(), 64, 1024 * 1024);
+            assert_eq!(
+                heap_chain(&engine),
+                pages,
+                "{label}: a clean reopen changes nothing"
+            );
+            assert_eq!(
+                heap_generation(&engine),
+                after_pass,
+                "{label}: the generation survives a clean reopen"
+            );
+            assert_eq!(
+                ids(engine.exec(None, "SELECT id FROM t").unwrap()),
+                rows,
+                "{label}"
+            );
+            for page in &pages_before {
+                let expected = usize::from(!pages.contains(page));
+                assert_eq!(
+                    freelist_entries(&engine, *page),
+                    expected,
+                    "{label}: {page}"
+                );
+            }
+            engine.shutdown();
+        }
+    }
+}
+
+#[test]
 fn gc_budget_zero_is_rejected_at_open() {
     let tmp = TempDir::new().unwrap();
     let mut config = EngineConfig::new(tmp.path());
@@ -696,4 +1146,309 @@ fn gc_budget_zero_is_rejected_at_open() {
         Engine::open(tmp.path(), config),
         Err(EngineError::InvalidArgument(_))
     ));
+}
+
+fn freelist_len(engine: &Engine) -> usize {
+    engine.storage().page_allocator().lock().freelist().len()
+}
+
+/// Stage D review P0: merging every empty leaf under an internal page removed
+/// its last downlink. The tree then failed `validate` and every search through
+/// that page returned `Corrupted("internal page with no entries")`.
+#[test]
+fn gc_merges_keep_the_index_searchable_when_whole_internal_pages_drain() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, k TEXT)")
+        .unwrap();
+    // ~1500-byte keys: a handful of entries per leaf and per internal page.
+    // Draining a range four times wider than one internal page's key span
+    // empties every leaf under several internal pages, whatever the fill
+    // alignment of the bulk-built tree.
+    let key = |i: i64| format!("{i:06}{}", "k".repeat(1_494));
+    for start in (0..130).step_by(13) {
+        let values = (start..start + 13)
+            .map(|i| format!("({i}, '{}')", key(i)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        engine
+            .exec(None, &format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+    }
+    engine.create_index("t", "k").unwrap();
+    for i in 25..100 {
+        engine
+            .exec(None, &format!("DELETE FROM t WHERE id = {i}"))
+            .unwrap();
+    }
+
+    let mut merged = 0u64;
+    for _ in 0..64 {
+        engine.queue_gc("t").unwrap();
+        let stats = engine.gc_once().unwrap();
+        engine.validate_index("t", "k").unwrap();
+        if stats.btree_pages_merged == 0 {
+            break;
+        }
+        merged += stats.btree_pages_merged;
+    }
+    assert!(
+        merged >= 6,
+        "the drained leaves must be reclaimed: {merged}"
+    );
+
+    let lookup = |engine: &Engine, i: i64| {
+        ids(engine
+            .exec(None, &format!("SELECT id FROM t WHERE k = '{}'", key(i)))
+            .unwrap())
+    };
+    assert_eq!(
+        ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+        55
+    );
+    for i in (0..25).chain(100..130) {
+        assert_eq!(lookup(&engine, i), [i], "surviving key {i}");
+    }
+    for i in 25..100 {
+        assert!(lookup(&engine, i).is_empty(), "deleted key {i}");
+    }
+    // The drained range takes rows again.
+    let reinserted = [30, 50, 70, 90];
+    for i in reinserted {
+        engine
+            .exec(None, &format!("INSERT INTO t VALUES ({i}, '{}')", key(i)))
+            .unwrap();
+    }
+    engine.validate_index("t", "k").unwrap();
+    let survivors = (0..25).chain(100..130);
+    for i in survivors.clone() {
+        assert_eq!(lookup(&engine, i), [i], "surviving key {i}");
+    }
+    for i in reinserted {
+        assert_eq!(lookup(&engine, i), [i], "reinserted key {i}");
+    }
+    for i in (25..100).filter(|i| !reinserted.contains(i)) {
+        assert!(lookup(&engine, i).is_empty(), "still-deleted key {i}");
+    }
+    assert_eq!(
+        ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+        59
+    );
+
+    engine.shutdown();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine.validate_index("t", "k").unwrap();
+    for i in survivors {
+        assert_eq!(lookup(&engine, i), [i], "surviving key {i} after reopen");
+    }
+    engine.shutdown();
+}
+
+/// Stage D review P1: `DROP GRAPH` released the node and edge heap chains but
+/// never walked their TOAST chains, so every large property page leaked.
+#[test]
+fn drop_graph_frees_toast_pages() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine.exec(None, "CREATE GRAPH memory").unwrap();
+    let large = format!("{{\"pad\":\"{}\"}}", "x".repeat(20_000));
+    for id in 1..=10 {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD NODE memory {id} PROPERTIES '{large}'"),
+            )
+            .unwrap();
+    }
+    let before = freelist_len(&engine);
+    engine.drop_graph("memory").unwrap();
+    let freelist = engine.storage().page_allocator().lock().freelist().to_vec();
+    let mut sorted = freelist.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), freelist.len(), "a page was freed twice");
+    assert!(
+        freelist.len() >= before + 25,
+        "TOAST pages must return to the allocator: {before} -> {}",
+        freelist.len()
+    );
+
+    // The reclaimed pages are reusable, and the frees survive a reopen.
+    engine.exec(None, "CREATE GRAPH notes").unwrap();
+    let after_create = freelist_len(&engine);
+    engine
+        .exec(
+            None,
+            &format!("GRAPH ADD NODE notes 1 PROPERTIES '{large}'"),
+        )
+        .unwrap();
+    let consumed = freelist.len() - freelist_len(&engine);
+    assert!(
+        consumed >= 10,
+        "the new graph must draw its pages from the reclaimed ones: \
+         {after_create} -> {}",
+        freelist_len(&engine)
+    );
+    assert_eq!(
+        ids(engine
+            .exec(None, "GRAPH BFS notes 1 OUT MAX_DEPTH 1")
+            .unwrap()),
+        [1]
+    );
+    let before_shutdown = engine.storage().page_allocator().lock().freelist().to_vec();
+    assert_eq!(
+        before_shutdown.len(),
+        freelist.len() - consumed,
+        "the new graph must draw its pages from the reclaimed ones"
+    );
+    engine.shutdown();
+
+    // Recovery rebuilds exactly the same freelist: no page lost, none twice.
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    let recovered = engine.storage().page_allocator().lock().freelist().to_vec();
+    let mut expected = before_shutdown;
+    expected.sort_unstable();
+    let mut actual = recovered;
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        ids(engine
+            .exec(None, "GRAPH BFS notes 1 OUT MAX_DEPTH 1")
+            .unwrap()),
+        [1]
+    );
+    engine.shutdown();
+}
+
+/// Stage D review P1: the heap generation lived only in `GcGenerationUpdate`
+/// WAL records. A checkpoint moves the recovery start past them, and the
+/// generation came back as 0 — as if the relation had never been reclaimed.
+#[test]
+fn heap_generation_survives_a_checkpoint() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    let oid = engine.describe_table("t").unwrap().oid;
+    for start in (0..2_000).step_by(100) {
+        let values = (start..start + 100)
+            .map(|id| format!("({id}, '{}')", "x".repeat(200)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        engine
+            .exec(None, &format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+    }
+    assert_eq!(
+        engine.exec(None, "DELETE FROM t WHERE id >= 0").unwrap(),
+        QueryResult::Affected(2_000)
+    );
+    let stats = engine.gc_once().unwrap();
+    assert!(stats.heap_pages_freed > 0, "{stats:?}");
+    let reclaimed = engine.heap().relation_generation(oid);
+    assert!(reclaimed > 1, "reclamation must have advanced it");
+    let last_generation_record = engine.storage().wal_writer().current_lsn();
+
+    // Unrelated work after the reclamation, so the checkpoint's redo point is
+    // strictly past every generation record.
+    engine
+        .exec(None, "INSERT INTO t VALUES (1, 'small'), (2, 'small')")
+        .unwrap();
+    assert_eq!(engine.heap().relation_generation(oid), reclaimed);
+    engine.checkpoint().unwrap();
+    engine.shutdown();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    let redo_start = engine.storage().recovered_redo_start();
+    assert!(
+        redo_start > last_generation_record,
+        "the generation records must lie outside the replay window"
+    );
+    assert_eq!(engine.heap().relation_generation(oid), reclaimed);
+
+    // The relation is intact and GC keeps advancing it from the restored value.
+    assert_eq!(ids(engine.exec(None, "SELECT id FROM t").unwrap()), [1, 2]);
+    for start in 0..6 {
+        let values = (start * 100..start * 100 + 100)
+            .map(|id| format!("({id}, '{}')", "y".repeat(200)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        engine
+            .exec(None, &format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+    }
+    assert_eq!(
+        engine.exec(None, "DELETE FROM t WHERE id >= 0").unwrap(),
+        QueryResult::Affected(602)
+    );
+    let stats = engine.gc_once().unwrap();
+    assert!(stats.heap_pages_freed > 0, "{stats:?}");
+    let advanced = engine.heap().relation_generation(oid);
+    assert!(
+        advanced > reclaimed,
+        "GC must continue from the restored value"
+    );
+    assert!(ids(engine.exec(None, "SELECT id FROM t").unwrap()).is_empty());
+    engine.shutdown();
+}
+
+/// Stage D review P1 (found while fixing DROP GRAPH): `DROP TABLE` released
+/// the heap chain but none of the B+Tree index pages.
+#[test]
+fn drop_table_frees_index_pages() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    for start in (0..2_000).step_by(100) {
+        let values = (start..start + 100)
+            .map(|id| format!("({id}, '{}')", "x".repeat(200)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        engine
+            .exec(None, &format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+    }
+    engine.create_index("t", "payload").unwrap();
+    engine.create_index("t", "id").unwrap();
+    let index_meta_pages: Vec<pg_storage::types::PageId> = engine
+        .indexes()
+        .iter()
+        .map(|index| index.meta_page)
+        .collect();
+    assert_eq!(index_meta_pages.len(), 2);
+    let is_free = |page: &pg_storage::types::PageId| {
+        engine
+            .storage()
+            .page_allocator()
+            .lock()
+            .freelist()
+            .contains(page)
+    };
+    assert!(
+        index_meta_pages.iter().all(|page| !is_free(page)),
+        "index meta pages are allocated before the drop"
+    );
+
+    let before = freelist_len(&engine);
+    engine.drop_table("t").unwrap();
+    // Index pages belong to the index alone: the heap chain never contains
+    // them, so each one being on the freelist proves the index was reclaimed.
+    for page in &index_meta_pages {
+        assert!(is_free(page), "index meta page {page} must be freed");
+    }
+    // The payload index alone spans ~50 leaves plus its internal pages.
+    let freed = freelist_len(&engine);
+    assert!(
+        freed >= before + 40,
+        "index pages must return to the allocator: {before} -> {freed}"
+    );
+    engine.shutdown();
+
+    let engine = open(tmp.path(), 64, 1024 * 1024);
+    assert!(freelist_len(&engine) >= freed);
+    assert!(engine.indexes().is_empty());
+    engine.shutdown();
 }

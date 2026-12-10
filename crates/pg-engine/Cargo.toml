@@ -66,6 +66,10 @@ tempfile = "3"
 # plain dependency above on dev builds).
 pg-am-hnsw = { path = "../pg-am-hnsw", features = ["test-harness"] }
 
+# The GC heap-unlink crash tests arm its stop points — enable the test-hooks
+# feature (unified with the plain dependency above on dev builds).
+pg-am-heap = { path = "../pg-am-heap", features = ["test-hooks"] }
+
 # benchmarks
 criterion = "0.5"
 

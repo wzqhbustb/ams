@@ -2795,6 +2795,7 @@ name = "pg-am-heap"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "pg-am-heap",
  "pg-storage",
  "pg-txn",
  "proptest",

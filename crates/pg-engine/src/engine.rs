@@ -11,7 +11,7 @@
 //!    no-op).
 //! 2. `StorageEngine::open_with_redo_and_clog` — storage recovery with the
 //!    heap AM's, the txn layer's, and the B+Tree AM's redo handlers injected
-//!    (`heap_redo_handlers` + `txn_redo_handlers` + `btree_redo_handlers`,
+//!    (`heap_redo_handlers_with_generations` + `txn_redo_handlers` + `btree_redo_handlers`,
 //!    the last from Stage M wave 2) and the shared
 //!    `ClogBuffer` as the `ClogAccessor` that both recovery and
 //!    post-recovery visibility checks read.
@@ -117,6 +117,7 @@
 //! so a `DROP TABLE` racing them can still produce `TableNotFound` —
 //! unchanged from M2b.
 
+pub(crate) mod drop_cleanup;
 pub mod gc;
 pub(crate) mod graph;
 
@@ -140,7 +141,8 @@ use pg_am_heap::line_pointer::LINE_POINTER_SIZE;
 use pg_am_heap::toast::{inline_size, toastable, ToastRelation, TOAST_TUPLE_THRESHOLD};
 use pg_am_heap::tuple::{decode_tuple, encode_tuple, ColumnType, Datum, TupleHeader};
 use pg_am_heap::{
-    heap_redo_handlers, AccessMethod, HeapAM, HeapUndoHandler, SlottedPage, UpdatableAM,
+    heap_redo_handlers_with_generations, AccessMethod, HeapAM, HeapUndoHandler, SlottedPage,
+    UpdatableAM,
 };
 use pg_am_inverted::Analyzer as _;
 use pg_catalog::builtin_types::{
@@ -795,6 +797,8 @@ pub struct Engine {
     graph_traversal_options: pg_am_graph::GraphTraversalOptions,
     /// Incremental multi-AM garbage collector and its optional worker.
     gc: gc::GcCoordinator,
+    /// Durable, generation-checked retry for committed DROP page cleanup.
+    drop_cleanup: drop_cleanup::DropCleanup,
     sequences: SequenceManager,
 }
 
@@ -1304,7 +1308,11 @@ impl Engine {
         //    register through pg_am_hnsw::redo::hnsw_redo_handlers
         //    (tech-selection §2).
         let sequences = SequenceManager::default();
-        let mut redo_handlers = heap_redo_handlers();
+        let heap_generations = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        // Restore the checkpointed generations BEFORE replay: the replayed
+        // `GcGenerationUpdate` records merge on top (higher generation wins).
+        gc::load_heap_generations(data_dir, &heap_generations);
+        let mut redo_handlers = heap_redo_handlers_with_generations(Arc::clone(&heap_generations));
         redo_handlers.extend(txn_redo_handlers());
         redo_handlers.extend(btree_redo_handlers());
         redo_handlers.extend(pg_am_hnsw::redo::hnsw_redo_handlers());
@@ -1361,7 +1369,14 @@ impl Engine {
         let mut heap = HeapAM::new(
             Arc::clone(storage.buffer_pool()),
             Arc::clone(storage.wal_writer()),
-        );
+        )
+        .with_generation_state(heap_generations);
+        // Relation generations live only in `GcGenerationUpdate` records, which
+        // are recycled with their WAL segment. Persist the map with every
+        // checkpoint so a restart cannot reset a relation's generation.
+        storage
+            .checkpoint()
+            .set_heap_generations_source(heap.generation_state());
         // 5b. Row-lock waiter (M2c Stage P): with this installed, the heap
         //     AM runs the full §9.1 5-step protocol (wait on an in-progress
         //     t_xmax, `TupleConcurrentlyUpdated` on a committed one) instead
@@ -1449,8 +1464,18 @@ impl Engine {
                 config.gc_max_pages_per_batch,
                 config.gc_max_estimated_bytes_per_batch,
             ),
+            drop_cleanup: drop_cleanup::DropCleanup::open(data_dir)?,
             sequences,
         };
+        engine
+            .drop_cleanup
+            .resolve(&engine.storage, &|relation_oid| {
+                engine
+                    .registry
+                    .read()
+                    .values()
+                    .any(|entry| entry.oid == relation_oid)
+            });
         engine.initialize_sequences()?;
         let graphs = {
             let tables = engine.registry.read();
@@ -2883,6 +2908,10 @@ impl Engine {
                 "graph relations cannot be dropped as ordinary tables".to_string(),
             ));
         }
+        let heap_undo = self.gc.cancel_relation(entry.oid);
+        let toast_undo = entry
+            .toast
+            .map(|toast| self.gc.cancel_relation(toast.rel_oid));
         let sequence_states = RefCell::new(None);
         let serial_sequences = RefCell::new(Vec::new());
 
@@ -2892,6 +2921,10 @@ impl Engine {
                 // SERIAL INSERT's RowExclusive -> nextval order. The mutex is
                 // then held through commit and pre-unlock in-memory cleanup.
                 self.lock_table(snap.current_xid(), &entry, LockMode::AccessExclusive)?;
+                // Phase one of the page release. The table is locked and the
+                // DROP can still abort: make its page list durable now, so
+                // that a crash right after the commit finds it.
+                self.stage_relation_pages(&entry)?;
                 let states = self.sequences.states.lock();
                 let sequences = entry
                     .defaults
@@ -2924,7 +2957,15 @@ impl Engine {
                 }
                 Ok(())
             },
-            || {},
+            || {
+                // The marker did not commit: the staged list must release
+                // nothing.
+                self.drop_cleanup.unstage(entry.oid);
+                self.gc.restore_relation(entry.oid, heap_undo);
+                if let Some(undo) = toast_undo {
+                    self.gc.restore_relation(entry.toast.unwrap().rel_oid, undo);
+                }
+            },
         )
     }
 
@@ -3025,12 +3066,158 @@ impl Engine {
         Ok(())
     }
 
-    /// Post-commit physical and in-memory cleanup, before the table lock is
+    /// Phase one of dropping `entry`: collect the pages of the relation and
+    /// of everything hanging off it, and make the list durable. The caller
+    /// holds the relation's `AccessExclusive` lock, so nothing of it changes
+    /// between here and the commit.
+    ///
+    /// Collecting is best effort — whatever cannot be walked only leaks — but
+    /// the list itself must be durable: an error here aborts the DROP before
+    /// its marker commits.
+    fn stage_relation_pages(&self, entry: &TableEntry) -> Result<()> {
+        let mut pages = Vec::new();
+        self.collect_relation_pages(entry, &mut pages);
+        let mut seen = HashSet::new();
+        let mut staged = Vec::new();
+        for page in pages {
+            if page == PageId::INVALID || !seen.insert(page) {
+                continue;
+            }
+            let generation = self
+                .storage
+                .buffer_pool()
+                .page_generation(page)
+                .unwrap_or(0);
+            staged.push((page, generation));
+        }
+        self.drop_cleanup.stage(entry.oid, staged)
+    }
+
+    /// Pages of `entry` and of everything hanging off it: its indexes — B+Tree
+    /// meta and tree, HNSW meta, directory and node pages, HNSW sidecar maps —
+    /// its heap chain and its TOAST chain. Best effort: a failure leaks the
+    /// pages it would have named and is only a warning.
+    fn collect_relation_pages(&self, entry: &TableEntry, pages: &mut Vec<PageId>) {
+        let index_entries: Vec<IndexEntry> = self
+            .indexes
+            .read()
+            .iter()
+            .filter(|index| index.table_oid == entry.oid)
+            .cloned()
+            .collect();
+        for index in &index_entries {
+            match index.kind {
+                crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                    match self.open_btree(index) {
+                        Ok(btree) => match btree.relation_pages() {
+                            Ok(index_pages) => pages.extend(index_pages),
+                            Err(error) => {
+                                tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to walk the pages of a dropped index; leaving them leaked")
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to open a dropped index; leaving its pages leaked")
+                        }
+                    }
+                }
+                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                    self.collect_hnsw_index_pages(entry.oid, index, pages);
+                }
+                _ => {}
+            }
+        }
+        for first_page in
+            std::iter::once(entry.first_page).chain(entry.toast.map(|toast| toast.first_page))
+        {
+            match self.walk_chain(first_page) {
+                Ok(chain) => pages.extend(chain),
+                Err(error) => {
+                    tracing::warn!(%error, relation = %entry.oid, "failed to walk the pages of a dropped relation; leaving them leaked")
+                }
+            }
+        }
+    }
+
+    /// Pages of an HNSW index: its meta page, directory chain and node pages,
+    /// plus the sidecar NodeId→ctid map B+Tree (meta and tree). Must run
+    /// while the index is still registered (`open_hnsw_map` looks its map
+    /// page up by index OID).
+    fn collect_hnsw_index_pages(&self, relation: Oid, index: &IndexEntry, pages: &mut Vec<PageId>) {
+        match self.open_hnsw_map(index.index_oid) {
+            Ok(Some(map)) => match map.relation_pages() {
+                Ok(map_pages) => pages.extend(map_pages),
+                Err(error) => {
+                    tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to walk the pages of a dropped HNSW map; leaving them leaked")
+                }
+            },
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to open a dropped HNSW map; leaving its pages leaked")
+            }
+        }
+        match pg_am_hnsw::relation_pages(self.storage.buffer_pool(), index.meta_page) {
+            Ok(index_pages) => pages.extend(index_pages),
+            Err(error) => {
+                tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to walk the pages of a dropped HNSW index; leaving them leaked")
+            }
+        }
+    }
+
+    /// Retire the generations of a dropped relation, of its TOAST relation
+    /// and of its indexes. Each is one WAL record and best effort: a failure
+    /// is a warning. Runs before the indexes leave the registry, because the
+    /// HNSW maps are opened by index OID.
+    fn retire_dropped_generations(&self, entry: &TableEntry, index_entries: &[IndexEntry]) {
+        for index in index_entries {
+            match index.kind {
+                crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                    if let Ok(mut btree) = self.open_btree(index) {
+                        if let Err(error) = btree.advance_relation_generation() {
+                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to advance the generation of a dropped index");
+                        }
+                    }
+                }
+                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                    if let Ok(Some(mut map)) = self.open_hnsw_map(index.index_oid) {
+                        if let Err(error) = map.advance_relation_generation() {
+                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to advance the generation of a dropped HNSW map");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for oid in std::iter::once(entry.oid).chain(entry.toast.map(|toast| toast.rel_oid)) {
+            if let Err(error) = self.heap.advance_relation_generation(oid) {
+                tracing::warn!(%error, relation = %entry.oid, %oid, "failed to advance the generation of a dropped relation");
+            }
+        }
+    }
+
+    /// Let the GC coordinator forget a dropped relation and its TOAST
+    /// relation. Runs at the very end of the physical cleanup, while the
+    /// table lock is still held.
+    fn forget_dropped_relation(&self, entry: &TableEntry) {
+        self.gc.forget_relation(entry.oid);
+        if let Some(toast) = entry.toast {
+            self.gc.forget_relation(toast.rel_oid);
+        }
+    }
+
+    /// Post-commit cleanup of a dropped table, before the table lock is
     /// released. No part of this runs when the commit fails.
+    ///
+    /// Nothing here can fail the DROP. The marker is already durable: an
+    /// error reported now would be a DROP that "failed" while its table is
+    /// gone after the next reopen — still registered and writable until
+    /// then, with rows written in between silently lost, and impossible to
+    /// drop again before the restart.
+    ///
+    /// The pages were staged before the commit ([`Self::stage_relation_pages`])
+    /// and are released here. Every live entry point goes before the first
+    /// page is released: whatever fails below can only leak pages, and no DML
+    /// can observe a live table with reclaimed pages.
     fn drop_table_storage(&self, name: &str, entry: &TableEntry) -> Result<()> {
-        // Remove every live entry point BEFORE freeing any page. If a later
-        // page walk/free fails, the table is already unreachable and pages
-        // merely leak; no DML can observe a live table with reclaimed pages.
         #[cfg(test)]
         Self::run_before_drop_cleanup_hook();
         let index_oids: HashSet<Oid> = self
@@ -3039,6 +3226,13 @@ impl Engine {
             .iter()
             .filter(|index| index.table_oid == entry.oid)
             .map(|index| index.index_oid)
+            .collect();
+        let index_entries: Vec<IndexEntry> = self
+            .indexes
+            .read()
+            .iter()
+            .filter(|index| index.table_oid == entry.oid)
+            .cloned()
             .collect();
         // Wait for in-flight consumers before removing segment files. Lock in
         // OID order, then remove every live registry entry before cleanup.
@@ -3054,11 +3248,9 @@ impl Engine {
             .iter()
             .map(|(_, handle)| handle.lock())
             .collect::<Vec<_>>();
-        self.heap.drop_relation(entry.oid);
-        self.heap.unregister_toast_relation(entry.oid);
-        if let Some(toast) = entry.toast {
-            self.heap.drop_relation(toast.rel_oid);
-        }
+
+        self.retire_dropped_generations(entry, &index_entries);
+
         self.registry.write().remove(name);
         self.indexes
             .write()
@@ -3078,29 +3270,17 @@ impl Engine {
         for index_oid in &index_oids {
             remove_inverted_directory(self.storage.data_dir(), *index_oid);
         }
-        let mut pages = match self.walk_chain(entry.first_page) {
-            Ok(pages) => pages,
-            Err(error) => {
-                tracing::warn!(%error, table = %name, "post-commit DROP page walk failed; leaving pages leaked");
-                Vec::new()
-            }
-        };
+        self.heap.drop_relation(entry.oid);
+        self.heap.unregister_toast_relation(entry.oid);
         if let Some(toast) = entry.toast {
-            match self.walk_chain(toast.first_page) {
-                Ok(toast_pages) => pages.extend(toast_pages),
-                Err(error) => {
-                    tracing::warn!(%error, table = %name, "post-commit DROP TOAST page walk failed; leaving pages leaked");
-                }
-            }
+            self.heap.drop_relation(toast.rel_oid);
         }
-        for page_id in pages {
-            if let Err(error) = self.storage.page_allocator().lock().free_page(page_id) {
-                tracing::warn!(%error, table = %name, ?page_id, "post-commit DROP page free failed; leaving page leaked");
-            }
-        }
-        // The marker is already durable and every live entry is gone. These
-        // cleanup failures are warnings, not a DROP failure: the table is
-        // dropped, and any unfreed pages are leaks by design.
+
+        // Phase two of the page release, then the coordinator lets go of the
+        // relation. Pages that cannot be released now stay listed and retry
+        // after the next reopen, guarded by their page generation.
+        self.drop_cleanup.release(&self.storage, "table DROP");
+        self.forget_dropped_relation(entry);
         Ok(())
     }
 
@@ -9595,6 +9775,451 @@ mod tests {
     }
 
     #[test]
+    fn drop_cleanup_failure_after_commit_never_reports_a_failed_drop() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        create_l2_table(&engine);
+        let map_page = engine
+            .indexes()
+            .iter()
+            .find_map(|index| index.map_page)
+            .expect("the HNSW index has a sidecar map");
+        // The sidecar map's meta page cannot be opened while the committed
+        // marker is cleaned up.
+        {
+            let mut guard = engine.storage.buffer_pool().pin_mut(map_page).unwrap();
+            guard.page_mut().fill(0);
+        }
+        // The marker is durable whatever the cleanup runs into. Reporting an
+        // error here handed back a DROP that "failed" while its table stayed
+        // registered and writable — gone, with everything written meanwhile,
+        // at the next reopen, and impossible to drop again before that.
+        engine
+            .drop_table("t")
+            .expect("a cleanup failure after the commit is only a warning");
+        assert!(matches!(
+            engine.scan("t", None),
+            Err(EngineError::TableNotFound(_))
+        ));
+        assert!(engine.indexes().is_empty());
+        assert!(engine.hnsw_handles.lock().is_empty());
+        engine.shutdown();
+
+        let engine = open(tmp.path());
+        assert!(matches!(
+            engine.scan("t", None),
+            Err(EngineError::TableNotFound(_))
+        ));
+        assert!(engine.indexes().is_empty());
+        assert!(engine.hnsw_handles.lock().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn drop_table_reclaims_the_hnsw_index_and_its_sidecar_map() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        let first = engine.storage.page_allocator().lock().next_page_id().0;
+        create_l2_table(&engine);
+        for i in 0..500 {
+            engine
+                .exec(
+                    None,
+                    &format!(
+                        "INSERT INTO t VALUES ({i}, [{}, {}])",
+                        i as f32,
+                        (i % 7) as f32
+                    ),
+                )
+                .unwrap();
+        }
+        let allocated = {
+            let allocator = engine.storage.page_allocator().lock();
+            allocator.next_page_id().0 - first
+        };
+        // Heap, TOAST, the HNSW meta page, a directory page, node pages and a
+        // sidecar map that no longer fits one leaf.
+        assert!(allocated > 10, "{allocated} pages");
+        let leaked = |engine: &Engine| -> Vec<PageId> {
+            let free: HashSet<PageId> = engine
+                .storage
+                .page_allocator()
+                .lock()
+                .freelist()
+                .iter()
+                .copied()
+                .collect();
+            (first..first + allocated)
+                .map(PageId)
+                .filter(|page| !free.contains(page))
+                .collect()
+        };
+        engine.drop_table("t").unwrap();
+        assert!(
+            leaked(&engine).is_empty(),
+            "DROP TABLE leaked pages {:?}",
+            leaked(&engine)
+        );
+        engine.shutdown();
+
+        let engine = open(tmp.path());
+        assert!(
+            leaked(&engine).is_empty(),
+            "DROP TABLE leaked pages {:?}",
+            leaked(&engine)
+        );
+        engine.shutdown();
+    }
+
+    /// What the commit hook observed: the durable page lists and the pages
+    /// the allocator had taken back at that moment.
+    type DropListsAtCommit = (Vec<(Oid, Vec<(PageId, u64)>)>, HashSet<PageId>);
+
+    thread_local! {
+        static DROP_LISTS_DIR: RefCell<Option<std::path::PathBuf>> =
+            const { RefCell::new(None) };
+        static ALLOCATOR_AT_COMMIT: RefCell<
+            Option<Arc<pg_storage::sync::Mutex<pg_storage::page_allocator::PageAllocator>>>,
+        > = const { RefCell::new(None) };
+        static DROP_LISTS_AT_COMMIT: RefCell<Option<DropListsAtCommit>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Runs on the DROP's thread, right before its commit: what is on disk
+    /// by then, and what the allocator has taken back.
+    fn read_drop_lists_at_commit() {
+        let Some(dir) = DROP_LISTS_DIR.with(|dir| dir.borrow().clone()) else {
+            return;
+        };
+        let free = ALLOCATOR_AT_COMMIT.with(|allocator| {
+            allocator
+                .borrow()
+                .as_ref()
+                .map(|allocator| allocator.lock().freelist().iter().copied().collect())
+        });
+        DROP_LISTS_AT_COMMIT.with(|lists| {
+            *lists.borrow_mut() = Some((
+                drop_cleanup::DropCleanup::stored(&dir),
+                free.unwrap_or_default(),
+            ));
+        });
+    }
+
+    fn freelist(engine: &Engine) -> HashSet<PageId> {
+        engine
+            .storage
+            .page_allocator()
+            .lock()
+            .freelist()
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// The DROP's page list is durable while the DROP can still abort, and
+    /// nothing is released before the commit. Persisting it only after the
+    /// commit left a window, as long as the page walk, in which a crash
+    /// orphaned every page of the table.
+    #[test]
+    fn drop_page_list_is_durable_before_the_drop_commits() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 2.0])")
+            .unwrap();
+        let entry = engine.describe_table("t").unwrap();
+        let index_pages: Vec<PageId> = engine
+            .indexes()
+            .iter()
+            .flat_map(|index| [Some(index.meta_page), index.map_page])
+            .flatten()
+            .collect();
+
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                BEFORE_AUTO_COMMIT_HOOK.with(|hook| hook.set(None));
+            }
+        }
+        let _reset = ResetHook;
+        DROP_LISTS_DIR.with(|dir| *dir.borrow_mut() = Some(tmp.path().to_path_buf()));
+        ALLOCATOR_AT_COMMIT.with(|allocator| {
+            *allocator.borrow_mut() = Some(Arc::clone(engine.storage().page_allocator()))
+        });
+        DROP_LISTS_AT_COMMIT.with(|lists| *lists.borrow_mut() = None);
+        BEFORE_AUTO_COMMIT_HOOK.with(|hook| hook.set(Some(read_drop_lists_at_commit)));
+        engine.drop_table("t").unwrap();
+
+        let (lists, free_at_commit) = DROP_LISTS_AT_COMMIT
+            .with(|lists| lists.borrow_mut().take())
+            .expect("the DROP reached its commit");
+        let (_, staged): (Oid, Vec<PageId>) = lists
+            .into_iter()
+            .map(|(oid, pages)| (oid, pages.into_iter().map(|(page, _)| page).collect()))
+            .find(|(oid, _)| *oid == entry.oid)
+            .expect("the table's page list was durable before the commit");
+        assert!(staged.contains(&entry.first_page));
+        for page in &index_pages {
+            assert!(
+                staged.contains(page),
+                "index page {page} is not on the list"
+            );
+        }
+        // Nothing had been released while the DROP could still abort ...
+        assert!(
+            free_at_commit.is_empty(),
+            "pages released before the commit: {free_at_commit:?}"
+        );
+        // ... and everything on the list is released once it committed.
+        for page in &staged {
+            assert!(
+                freelist(&engine).contains(page),
+                "page {page} was not released after the commit"
+            );
+        }
+        engine.shutdown();
+    }
+
+    struct SimulatedProcessLoss;
+    thread_local! {
+        static ABANDON_AT_DROP_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn abandon_at_drop_cleanup() {
+        if ABANDON_AT_DROP_CLEANUP.with(std::cell::Cell::get) {
+            std::panic::resume_unwind(Box::new(SimulatedProcessLoss));
+        }
+    }
+
+    /// The process is lost right after the DROP committed and before its
+    /// cleanup released a single page. The list staged before the commit is
+    /// what recovery then has to go by: it sees the relation is gone and
+    /// releases every page. With the list written only after the commit,
+    /// this crash orphaned the whole relation.
+    #[test]
+    fn crash_right_after_the_drop_commit_leaves_no_orphaned_pages() {
+        fn create(engine: &Engine) {
+            create_l2_table(engine);
+            engine
+                .exec(None, "INSERT INTO t VALUES (1, [1.0, 2.0])")
+                .unwrap();
+        }
+        fn is_gone(engine: &Engine) -> bool {
+            matches!(engine.scan("t", None), Err(EngineError::TableNotFound(_)))
+        }
+        assert_crash_right_after_drop_leaves_no_orphaned_pages(
+            create,
+            |engine| engine.drop_table("t"),
+            is_gone,
+        );
+    }
+
+    /// Same crash for a graph: its heap, TOAST and three B+Tree indexes are
+    /// on the staged list, and recovery must also see the graph's catalog
+    /// marker — without it the graph comes back as live with no side file.
+    #[test]
+    fn crash_right_after_the_graph_drop_commit_leaves_no_orphaned_pages() {
+        fn create(engine: &Engine) {
+            engine.exec(None, "CREATE GRAPH memory").unwrap();
+            let large = format!("{{\"pad\":\"{}\"}}", "x".repeat(20_000));
+            for id in 1..=3 {
+                engine
+                    .exec(
+                        None,
+                        &format!("GRAPH ADD NODE memory {id} PROPERTIES '{large}'"),
+                    )
+                    .unwrap();
+            }
+        }
+        fn is_gone(engine: &Engine) -> bool {
+            matches!(
+                engine.graph_entry("memory"),
+                Err(EngineError::GraphNotFound(_))
+            )
+        }
+        assert_crash_right_after_drop_leaves_no_orphaned_pages(
+            create,
+            |engine| engine.drop_graph("memory"),
+            is_gone,
+        );
+    }
+
+    fn assert_crash_right_after_drop_leaves_no_orphaned_pages(
+        create: fn(&Engine),
+        drop: fn(&Engine) -> Result<()>,
+        is_gone: fn(&Engine) -> bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        let first = engine.storage().page_allocator().lock().next_page_id().0;
+        create(&engine);
+        let last = engine.storage().page_allocator().lock().next_page_id().0;
+        assert!(last - first >= 5, "the relation owns a few pages");
+
+        ABANDON_AT_DROP_CLEANUP.with(|flag| flag.set(true));
+        BEFORE_DROP_CLEANUP_HOOK.with(|hook| hook.set(Some(abandon_at_drop_cleanup)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(&engine)));
+        ABANDON_AT_DROP_CLEANUP.with(|flag| flag.set(false));
+        BEFORE_DROP_CLEANUP_HOOK.with(|hook| hook.set(None));
+        let payload = outcome.expect_err("the DROP must be abandoned at its cleanup");
+        assert!(
+            payload.downcast_ref::<SimulatedProcessLoss>().is_some(),
+            "unexpected panic payload"
+        );
+        // On disk: the marker is committed, the page list is there, and no
+        // page has been released. The engine is leaked like a lost process.
+        assert_eq!(
+            drop_cleanup::DropCleanup::stored(tmp.path()).len(),
+            1,
+            "the page list must be durable by the time the commit returns"
+        );
+        assert!(freelist(&engine).is_empty());
+        std::mem::forget(engine);
+
+        let engine = open(tmp.path());
+        assert!(is_gone(&engine));
+        assert!(engine.indexes().is_empty());
+        let free = freelist(&engine);
+        let orphaned: Vec<PageId> = (first..last)
+            .map(PageId)
+            .filter(|page| !free.contains(page))
+            .collect();
+        assert!(
+            orphaned.is_empty(),
+            "pages orphaned by the crash: {orphaned:?}"
+        );
+        assert!(drop_cleanup::DropCleanup::stored(tmp.path()).is_empty());
+        engine.shutdown();
+    }
+
+    static GC_BATCH_PAST_LOCK: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static GC_BATCH_RELEASE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn pause_first_gc_batch_past_its_lock() {
+        if GC_BATCH_PAST_LOCK.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        while !GC_BATCH_RELEASE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A GC batch of a table is dequeued, releases the table lock, and is
+    /// paused before it settles — with a cursor for the next page in hand.
+    /// The DROP of that table completes in the meantime. The relation's
+    /// quarantine has to outlast the batch, or the batch requeues its cursor
+    /// under a name that may be live again; once the batch settles, nothing
+    /// of the dropped relation may remain.
+    #[test]
+    fn dropped_relation_is_forgotten_once_its_in_flight_gc_batch_settles() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = EngineConfig::new(tmp.path());
+        config.inverted_seal_batch_size = 1;
+        // One page per batch, so the paused batch leaves a cursor behind.
+        config.gc_max_pages_per_batch = 1;
+        let engine = Arc::new(Engine::open(tmp.path(), config).unwrap());
+        create_l2_table(&engine);
+        for start in (0..600).step_by(100) {
+            let values = (start..start + 100)
+                .map(|id| format!("({id}, [{}, {}])", id as f32, (id % 7) as f32))
+                .collect::<Vec<_>>()
+                .join(", ");
+            engine
+                .exec(None, &format!("INSERT INTO t VALUES {values}"))
+                .unwrap();
+        }
+        engine.exec(None, "DELETE FROM t WHERE id >= 300").unwrap();
+        let entry = engine.describe_table("t").unwrap();
+        let (oid, toast) = (entry.oid, entry.toast.unwrap().rel_oid);
+        assert!(entry.first_page.0 + 1 < engine.storage().page_allocator().lock().next_page_id().0);
+
+        GC_BATCH_PAST_LOCK.store(false, Ordering::SeqCst);
+        GC_BATCH_RELEASE.store(false, Ordering::SeqCst);
+        let gc_engine = Arc::clone(&engine);
+        let cycle = std::thread::spawn(move || {
+            gc::AFTER_GC_BATCH_HOOK.with(|hook| hook.set(Some(pause_first_gc_batch_past_its_lock)));
+            gc_engine.gc_once()
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !GC_BATCH_PAST_LOCK.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "GC never released its first batch's table lock"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        engine.drop_table("t").unwrap();
+        // The table's own batch is still in flight: its quarantine stays,
+        // because that is what keeps the batch from requeueing itself.
+        assert!(
+            engine.gc_failed_relations().contains(&oid),
+            "quarantine removed while a batch of the relation is in flight"
+        );
+        // The TOAST relation has no batch in flight and is forgotten at once.
+        assert!(!engine.gc_failed_relations().contains(&toast));
+
+        GC_BATCH_RELEASE.store(true, Ordering::SeqCst);
+        let first_cycle = cycle.join().unwrap().unwrap();
+        // The settled batch was neither requeued nor recorded as a failure.
+        assert_eq!(first_cycle.work_items, 1, "{first_cycle:?}");
+        assert!(engine.gc_failed_relations().is_empty());
+        assert!(engine.gc_last_cycle_errors().is_empty());
+        assert!(engine.gc_is_idle());
+
+        // A new relation under the same name is collected on its own terms.
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 0.0])")
+            .unwrap();
+        engine.exec(None, "DELETE FROM t WHERE id = 1").unwrap();
+        let stats = engine.gc_once().unwrap();
+        assert_eq!(stats.dead_tuples, 1, "{stats:?}");
+        assert!(engine.gc_failed_relations().is_empty());
+        engine.shutdown();
+    }
+
+    /// Work is keyed by relation OID but locked by name. A stale item that is
+    /// dequeued only after a new relation took the dropped one's name must be
+    /// discarded as gone — not run, and not quarantined as corrupted.
+    #[test]
+    fn stale_gc_work_naming_a_reused_table_is_discarded() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 0.0])")
+            .unwrap();
+        let old = engine.describe_table("t").unwrap();
+        engine.drop_table("t").unwrap();
+
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 0.0])")
+            .unwrap();
+        engine.exec(None, "DELETE FROM t WHERE id = 1").unwrap();
+        assert_ne!(engine.describe_table("t").unwrap().oid, old.oid);
+        engine.queue_gc_for_test(old.oid, old.first_page, "t");
+        let stats = engine.gc_once().unwrap();
+
+        // Only the new relation's own batch ran — the stale item was
+        // discarded, not run a second time over the new table under its old
+        // OID — and nothing was quarantined.
+        assert_eq!(stats.dead_tuples, 1, "{stats:?}");
+        assert_eq!(stats.work_items, 1, "{stats:?}");
+        assert!(
+            engine.gc_failed_relations().is_empty(),
+            "a stale item was quarantined: {:?}",
+            engine.gc_failed_errors()
+        );
+        assert!(engine.gc_last_cycle_errors().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
     fn drop_page_walk_error_after_commit_is_only_a_warning() {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
@@ -9639,11 +10264,23 @@ mod tests {
         engine
             .exec(None, "INSERT INTO t VALUES (1, [1,0])")
             .unwrap();
+        let entry = engine.describe_table("t").unwrap();
+        let oid = entry.oid;
         let hook = CommitFailGuard::arm();
         let result = engine.drop_table("t");
         drop(hook);
         assert!(result.is_err());
         assert_eq!(engine.scan("t", None).unwrap().len(), 1);
+        assert!(!engine.gc_failed_relations().contains(&oid));
+        // The page list staged before the commit is gone again, and no page
+        // of the table was released.
+        assert!(drop_cleanup::DropCleanup::stored(tmp.path()).is_empty());
+        assert!(!engine
+            .storage
+            .page_allocator()
+            .lock()
+            .freelist()
+            .contains(&entry.first_page));
         assert!(matches!(
             engine.exec(None, "CREATE TABLE t (id INT4)"),
             Err(EngineError::TableExists(_))
@@ -9671,6 +10308,71 @@ mod tests {
         assert!(engine.hnsw_handles.lock().is_empty());
         create_l2_table(&engine);
         assert_eq!(engine.indexes().len(), 1);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn drop_graph_commit_failure_restores_gc_and_allows_retry() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine.exec(None, "CREATE GRAPH memory").unwrap();
+        let graph = engine.graph_entry("memory").unwrap();
+        let toast = graph.table.toast.unwrap().rel_oid;
+        let hook = CommitFailGuard::arm();
+        let result = engine.drop_graph("memory");
+        drop(hook);
+        assert!(result.is_err());
+        assert!(engine.graph_entry("memory").is_ok());
+        assert!(!engine.gc_failed_relations().contains(&graph.metadata.oid));
+        assert!(!engine.gc_failed_relations().contains(&toast));
+        // The list staged before the commit is gone again, and no page of
+        // the graph was released.
+        assert!(drop_cleanup::DropCleanup::stored(tmp.path()).is_empty());
+        assert!(!engine
+            .storage
+            .page_allocator()
+            .lock()
+            .freelist()
+            .contains(&graph.table.first_page));
+
+        engine.drop_graph("memory").unwrap();
+        assert!(matches!(
+            engine.graph_entry("memory"),
+            Err(EngineError::GraphNotFound(_))
+        ));
+        engine.shutdown();
+
+        // The committed DROP survives the reopen: only with its catalog
+        // marker would the graph be gone here rather than back as a live
+        // relation without its side file.
+        let engine = open(tmp.path());
+        assert!(matches!(
+            engine.graph_entry("memory"),
+            Err(EngineError::GraphNotFound(_))
+        ));
+        assert!(engine.table_entries().is_empty());
+        assert!(engine.indexes().is_empty());
+        let free = freelist(&engine);
+        assert!(
+            free.contains(&graph.table.first_page),
+            "the graph heap page was not released"
+        );
+        engine.exec(None, "CREATE GRAPH memory").unwrap();
+        assert_ne!(
+            engine.graph_entry("memory").unwrap().metadata.oid,
+            graph.metadata.oid
+        );
+        for entry in engine.indexes() {
+            let index = pg_am_btree::BTreeIndex::open(
+                Arc::clone(engine.storage().buffer_pool()),
+                Arc::clone(engine.storage().wal_writer()),
+                entry.index_oid,
+                entry.meta_page,
+                ColumnType::Bytea,
+            )
+            .unwrap();
+            index.validate().unwrap();
+        }
         engine.shutdown();
     }
 

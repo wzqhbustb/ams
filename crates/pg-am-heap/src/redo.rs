@@ -38,7 +38,11 @@
 //! restores those links unconditionally during the same replay, so the chain
 //! `HeapAM::seed_from_chain` walks after open is complete.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use crate::error::HeapError;
+use crate::line_pointer::LpFlags;
 use crate::slotted_page::{SlottedPage, HEAP_SPECIAL_SIZE};
 use crate::tuple::{
     TupleHeader, HEAP_HOT_UPDATED, HEAP_UPDATED, HEAP_XMAX_IS_SHARE, HEAP_XMAX_LOCK_ONLY,
@@ -50,8 +54,8 @@ use pg_storage::page::{page_pd_lsn, set_page_pd_lsn};
 use pg_storage::recovery::{RedoContext, RedoHandler};
 use pg_storage::types::{Lsn, PageId, Tid, PAGE_SIZE};
 use pg_storage::wal::record::{
-    HeapCleanupRecord, HeapDeleteRecord, HeapHotUpdateRecord, HeapInsertRecord, HeapUpdateRecord,
-    WalRecord,
+    GcGenerationUpdateRecord, HeapCleanupRecord, HeapDeleteRecord, HeapHotUpdateRecord,
+    HeapInsertRecord, HeapUpdateRecord, WalRecord,
 };
 use pg_storage::wal::WalRecordType;
 
@@ -65,13 +69,53 @@ use pg_storage::wal::WalRecordType;
 /// hard-fail convention: recovery errors out on an unregistered type) —
 /// record and handler ship in the same stage (§4.5).
 pub fn heap_redo_handlers() -> Vec<Box<dyn RedoHandler>> {
+    heap_redo_handlers_with_generations(Arc::new(Mutex::new(HashMap::new())))
+}
+
+/// Build heap redo handlers sharing the owning AM's recovered generation map.
+pub fn heap_redo_handlers_with_generations(
+    generations: Arc<Mutex<HashMap<pg_storage::types::Oid, u64>>>,
+) -> Vec<Box<dyn RedoHandler>> {
     vec![
         Box::new(HeapInsertHandler),
         Box::new(HeapUpdateHandler),
         Box::new(HeapDeleteHandler),
         Box::new(HeapHotUpdateHandler),
+        Box::new(HeapGenerationUpdateHandler::new(Arc::clone(&generations))),
         Box::new(HeapCleanupRedoHandler),
     ]
+}
+
+/// Recover relation generations produced by heap and GC structural changes.
+pub struct HeapGenerationUpdateHandler {
+    generations: Arc<Mutex<HashMap<pg_storage::types::Oid, u64>>>,
+}
+
+impl HeapGenerationUpdateHandler {
+    /// Share the map with the owning HeapAM so post-recovery GC reads the same
+    /// structural generations the online path publishes.
+    pub fn new(generations: Arc<Mutex<HashMap<pg_storage::types::Oid, u64>>>) -> Self {
+        Self { generations }
+    }
+}
+
+impl RedoHandler for HeapGenerationUpdateHandler {
+    fn kind(&self) -> WalRecordType {
+        WalRecordType::GcGenerationUpdate
+    }
+
+    fn apply(&self, record: &WalRecord, _ctx: &mut RedoContext<'_>) -> Result<()> {
+        let rec = GcGenerationUpdateRecord::decode(&record.payload)?;
+        let mut generations = self
+            .generations
+            .lock()
+            .expect("heap generation map poisoned");
+        generations
+            .entry(rec.relation_oid)
+            .and_modify(|current| *current = (*current).max(rec.generation))
+            .or_insert(rec.generation);
+        Ok(())
+    }
 }
 
 /// Redo handler for `HeapInsert` records.
@@ -229,8 +273,8 @@ impl RedoHandler for HeapHotUpdateHandler {
 
 /// Redo handler for `HeapCleanup` records (M3 Stage B, tech-selection §4.5):
 /// replay vacuum's page compaction — and, when the record carries one, the
-/// page-chain unlink — by re-executing the SAME physical operation the
-/// online path ran.
+/// page-chain unlink and the page's return to the allocator — by
+/// re-executing the SAME physical operation the online path ran.
 pub struct HeapCleanupRedoHandler;
 
 impl RedoHandler for HeapCleanupRedoHandler {
@@ -249,16 +293,40 @@ impl RedoHandler for HeapCleanupRedoHandler {
         // cannot hold the listed slots, so compact hard-fails on it — the
         // correct response to a WAL stream whose page-content records were
         // lost.
-        {
+        //
+        // A checkpoint re-appends the pair of an unlink that is still in
+        // flight, so a record can meet the page its first copy already
+        // compacted, stamped below this record's LSN. Every listed slot
+        // Unused is that state; left to `compact`, it would reject the kill
+        // list for naming dead space.
+        //
+        // `release` says the page this unlink record names is the record's
+        // own: its image is not newer than the record. A newer image belongs
+        // to a later tenant — its `PageAlloc` follows this record in the WAL
+        // — and is neither judged nor released.
+        let release = {
             let mut guard = pool.pin_mut(rec.page_id)?;
             let page: &mut [u8; PAGE_SIZE] =
                 guard.page_mut().try_into().expect("frame is PAGE_SIZE");
             if page_pd_lsn(page) < record.lsn {
                 SlottedPage::init_if_fresh_with_special(page, HEAP_SPECIAL_SIZE);
-                SlottedPage::compact(page, &rec.dead_slots).map_err(heap_to_storage)?;
+                let already_compacted = rec.dead_slots.iter().all(|&slot| {
+                    SlottedPage::line_pointer(page, slot)
+                        .map(|lp| lp.flags() == LpFlags::Unused)
+                        .unwrap_or(false)
+                });
+                if !already_compacted {
+                    SlottedPage::compact(page, &rec.dead_slots).map_err(heap_to_storage)?;
+                }
                 stamp_pd_lsn(page, record.lsn);
             }
-        }
+            if rec.unlink_prev_page != PageId::INVALID && page_pd_lsn(page) <= record.lsn {
+                ensure_unlinked_page_is_empty(page, rec.page_id)?;
+                true
+            } else {
+                false
+            }
+        };
 
         // Chain unlink: relink the predecessor's `next_page` past the
         // spliced-out page. Guarded by the predecessor's OWN pd_lsn — the
@@ -281,8 +349,44 @@ impl RedoHandler for HeapCleanupRedoHandler {
                 SlottedPage::set_next_page(page, next).map_err(heap_to_storage)?;
                 stamp_pd_lsn(page, record.lsn);
             }
+
+            // The unlink is durable with this record: nothing reaches the
+            // page after it, so the page is returned here rather than left
+            // to the `PageFree` that may not have survived — a torn tail
+            // after this record alone, or a record from before the unlink
+            // was logged as a pair, must not leave the page allocated with
+            // nothing naming it. The `PageFree` replay stays idempotent.
+            if release {
+                release_unlinked_page(ctx, rec.page_id);
+            }
         }
         Ok(())
+    }
+}
+
+/// An unlink record empties the page it unlinks: only a fully dead page is
+/// ever spliced out of a chain online. A live slot on a page whose image the
+/// record still owns means the record disagrees with the page it names. That
+/// is corruption, reported before the predecessor is relinked, rather than
+/// answered by making the tuples on it unreachable.
+fn ensure_unlinked_page_is_empty(page: &[u8; PAGE_SIZE], page_id: PageId) -> Result<()> {
+    for slot in 0..SlottedPage::slot_count(page) as u16 {
+        let lp = SlottedPage::line_pointer(page, slot).map_err(heap_to_storage)?;
+        if lp.flags() != LpFlags::Unused {
+            return Err(StorageError::MetadataCorrupted(format!(
+                "HeapCleanup unlinks page {page_id} with slot {slot} still live"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Return a page its `HeapCleanup` record spliced out of a chain to the
+/// allocator, once per page.
+fn release_unlinked_page(ctx: &RedoContext<'_>, page_id: PageId) {
+    let mut allocator = ctx.page_allocator.lock();
+    if !allocator.freelist().contains(&page_id) {
+        allocator.apply_page_free(page_id);
     }
 }
 

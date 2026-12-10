@@ -211,10 +211,15 @@ pub struct GcStats {
     pub index_entries_already_gone: u64,
     /// Heap pages compacted in place.
     pub heap_pages_compacted: u64,
-    /// Empty heap/B+Tree pages unlinked by a merge.
+    /// Empty heap pages unlinked by a merge.
     pub heap_pages_merged: u64,
-    /// Pages returned to the allocator exactly once.
+    /// Heap pages returned to the allocator exactly once.
     pub heap_pages_freed: u64,
+    /// Empty B+Tree pages unlinked by a merge: secondary indexes, graph
+    /// indexes and the HNSW sidecar maps.
+    pub btree_pages_merged: u64,
+    /// B+Tree pages returned to the allocator exactly once.
+    pub btree_pages_freed: u64,
     /// TOAST chunks reclaimed.
     pub toast_chunks_reclaimed: u64,
     /// Retired segment files removed.

@@ -249,16 +249,22 @@ use pg_am_heap::slotted_page::SlottedPage;
 use pg_am_heap::tuple::ColumnType;
 use pg_storage::buffer_pool::{BufferPool, PageGuard, PageGuardMut};
 use pg_storage::error::StorageError;
+use pg_storage::gc::GcOperationId;
 use pg_storage::page::{page_pd_lsn, set_page_pd_lsn};
 use pg_storage::page_allocator::PageAllocator;
 use pg_storage::sync::Mutex;
 use pg_storage::types::{Lsn, Oid, PageId, Tid, PAGE_SIZE};
-use pg_storage::wal::record::{BTreeSplitCLRRecord, WalRecord};
+use pg_storage::wal::record::{
+    BTreePageCleanupRecord, BTreeSplitCLRRecord, PageFreeV2Record, WalRecord,
+};
 use pg_storage::wal::WalWriter;
 
 use crate::error::{BTreeError, Result};
 use crate::key::{is_supported_key_type, MAX_INDEX_KEY_BYTES};
-use crate::page::{self, BtreePage, BTREE_FLAG_LEAF, BTREE_FLAG_ROOT, BTREE_FLAG_SPLIT_INCOMPLETE};
+use crate::page::{
+    self, BtreePage, BTREE_FLAG_DELETED, BTREE_FLAG_LEAF, BTREE_FLAG_ROOT,
+    BTREE_FLAG_SPLIT_INCOMPLETE,
+};
 
 /// Bound on sibling hops per descent / chain walk; a longer chain means a
 /// corrupted `btpo_next` cycle (or a pathological run of incomplete splits),
@@ -272,6 +278,12 @@ const MAX_CHAIN_HOPS: usize = 1 << 16;
 /// carries a *post-crash* incomplete split, and the insert fails
 /// [`BTreeError::Unsupported`] (see the module doc's restart section).
 const MAX_INSERT_RESTARTS: usize = 1 << 8;
+
+/// Bound on leaves whose left neighbour one pessimistic descent resolves
+/// through the tree ([`BTreeIndex::insert_pessimistic`]). A descent moves left
+/// one leaf per resolution; more than a handful in one pass is damage, and the
+/// insert restarts like any other pass that could not place its entry.
+const MAX_UNRESOLVED_LEFTS: usize = 16;
 
 #[cfg(feature = "test-hooks")]
 thread_local! {
@@ -320,6 +332,26 @@ thread_local! {
     /// Never set outside tests.
     #[doc(hidden)]
     pub static SLOT0_WINDOW_PARK: Cell<bool> = const { Cell::new(false) };
+
+    /// Stage D crash injection, fired once per arming: stop after pending
+    /// registration but before the first merge WAL record, so only a
+    /// checkpoint pair can recover the merge.
+    #[doc(hidden)]
+    pub static MERGE_BEFORE_CLEANUP_HOOK: Cell<bool> = const { Cell::new(false) };
+
+    /// Stage D crash injection, fired once per arming: stop immediately after
+    /// the empty-leaf cleanup has been applied (both unlink records are
+    /// durable), before the post-free generation is published.
+    #[doc(hidden)]
+    pub static MERGE_AFTER_CLEANUP_HOOK: Cell<bool> = const { Cell::new(false) };
+
+    /// Stage D crash injection, fired once per arming: stop after the page has
+    /// been returned to the allocator but before the operation is
+    /// unregistered. Production never splits the two (they share one
+    /// page_allocator lock hold), so this exists to exercise the replay of a
+    /// pair that a checkpoint copied for an already freed page.
+    #[doc(hidden)]
+    pub static MERGE_AFTER_FREE_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Cross-thread signals for [`SLOT0_WINDOW_PARK`] (see there): `ENTERED`
@@ -418,6 +450,8 @@ pub struct BTreeIndex {
     meta_page: PageId,
     root_page: PageId,
     tree_level: u8,
+    /// Structural generation persisted in the latest V2 meta record.
+    relation_generation: u64,
     key_type: ColumnType,
 }
 
@@ -441,6 +475,7 @@ impl BTreeIndex {
             meta_page,
             root_page,
             tree_level,
+            relation_generation: 0,
             key_type,
         }
     }
@@ -489,6 +524,7 @@ impl BTreeIndex {
             meta_page,
             root_page,
             tree_level: 0,
+            relation_generation: 0,
             key_type,
         };
         index.write_meta_record()?;
@@ -504,7 +540,7 @@ impl BTreeIndex {
         meta_page: PageId,
         key_type: ColumnType,
     ) -> Result<Self> {
-        let (root_page, tree_level) = root_from_meta(&buffer_pool, meta_page)?;
+        let (root_page, tree_level, relation_generation) = root_from_meta(&buffer_pool, meta_page)?;
         Ok(Self {
             buffer_pool,
             wal_writer,
@@ -512,6 +548,7 @@ impl BTreeIndex {
             meta_page,
             root_page,
             tree_level,
+            relation_generation,
             key_type,
         })
     }
@@ -521,9 +558,11 @@ impl BTreeIndex {
     /// generational check (another handle may have promoted the root since
     /// this handle cached it).
     fn refresh_root_from_meta(&mut self) -> Result<PageId> {
-        let (root_page, tree_level) = root_from_meta(&self.buffer_pool, self.meta_page)?;
+        let (root_page, tree_level, relation_generation) =
+            root_from_meta(&self.buffer_pool, self.meta_page)?;
         self.root_page = root_page;
         self.tree_level = tree_level;
+        self.relation_generation = relation_generation;
         Ok(root_page)
     }
 
@@ -543,6 +582,33 @@ impl BTreeIndex {
         self.tree_level
     }
 
+    /// Return the meta page and every page reachable from the current root.
+    /// DROP uses this quiescent snapshot for physical relation cleanup.
+    pub fn relation_pages(&self) -> Result<Vec<PageId>> {
+        let (root_page, _, _) = root_from_meta(&self.buffer_pool, self.meta_page)?;
+        let mut pages = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![self.meta_page, root_page];
+        while let Some(page_id) = pending.pop() {
+            if !seen.insert(page_id) {
+                continue;
+            }
+            pages.push(page_id);
+            if page_id == self.meta_page {
+                continue;
+            }
+            let guard = self.buffer_pool.pin(page_id)?;
+            let page = as_page(&guard);
+            if BtreePage::level(page)? > 0 {
+                for slot in 0..SlottedPage::slot_count(page) as u16 {
+                    let (_, child) = page::decode_internal_entry(entry_bytes(page, slot)?)?;
+                    pending.push(child);
+                }
+            }
+        }
+        Ok(pages)
+    }
+
     /// The indexed column type.
     pub fn key_type(&self) -> ColumnType {
         self.key_type
@@ -551,6 +617,11 @@ impl BTreeIndex {
     /// The relation OID this index belongs to.
     pub fn rel_oid(&self) -> Oid {
         self.rel_oid
+    }
+
+    /// Structural generation recovered from the latest V2 meta record.
+    pub fn relation_generation(&self) -> u64 {
+        self.relation_generation
     }
 
     /// Free space on a page (test support: crash tests fill a page until its
@@ -562,20 +633,134 @@ impl BTreeIndex {
         Ok(SlottedPage::free_space(page))
     }
 
-    /// Append a meta record `(root_page, tree_level)` as the new
-    /// authoritative root pointer, WAL-logged as `BTreeInsert` (meta tuple =
-    /// 10-byte record, per the `BTreeInsertRecord` payload contract).
+    /// Atomically replace the latest meta record, WAL-logged as
+    /// `BTreeMetaUpdate` so repeated structural changes cannot fill the page.
     pub(crate) fn write_meta_record(&mut self) -> Result<()> {
         let mut guard = self.buffer_pool.pin_mut(self.meta_page)?;
         let page = as_page_mut(&mut guard);
-        let slot = SlottedPage::slot_count(page) as u16;
-        let record_bytes = page::encode_meta_record(self.root_page, self.tree_level as u16);
-        // level/flags 0/0: a fresh meta page initializes with no tree flags.
-        let rec = WalRecord::btree_insert(self.meta_page, slot, 0, 0, record_bytes.clone())?;
+        let record_bytes = page::encode_meta_record_v2(
+            self.root_page,
+            self.tree_level as u16,
+            self.relation_generation,
+            self.rel_oid,
+        );
+        let rec = WalRecord::btree_meta_update(
+            self.rel_oid,
+            self.meta_page,
+            self.root_page,
+            self.tree_level as u16,
+            self.relation_generation,
+        )?;
         let lsn = self.wal_writer.append(rec)?;
-        BtreePage::insert_entry_at(page, slot, &record_bytes)?;
+        Self::replace_latest_meta_record(page, &record_bytes)?;
         stamp_pd_lsn(page, lsn);
         Ok(())
+    }
+
+    /// Advance and durably publish the relation's structural generation while
+    /// preserving the authoritative root/level already stored in the meta page.
+    pub fn advance_relation_generation(&mut self) -> Result<()> {
+        // Read and replace under one meta write latch. Otherwise two handles
+        // can publish the same next generation (losing an advance) or overwrite
+        // a newer root promoted by another handle with this handle's cached root.
+        let mut guard = self.buffer_pool.pin_mut(self.meta_page)?;
+        let page = as_page_mut(&mut guard);
+        let count = SlottedPage::slot_count(page);
+        if count == 0 {
+            return Err(BTreeError::Corrupted("meta page has no record".to_string()));
+        }
+        let bytes = SlottedPage::tuple(page, (count - 1) as u16)?
+            .ok_or_else(|| BTreeError::Corrupted("meta page has no record".to_string()))?;
+        let (current_root, current_level, current_generation) =
+            page::decode_meta_record_with_generation(bytes)?;
+        if current_level > 0x0F {
+            return Err(BTreeError::Corrupted(format!(
+                "meta page {} records tree level {current_level}",
+                self.meta_page
+            )));
+        }
+        let next_generation = current_generation.checked_add(1).ok_or_else(|| {
+            BTreeError::Corrupted(format!(
+                "relation generation overflow for meta page {}",
+                self.meta_page
+            ))
+        })?;
+
+        let record_bytes =
+            page::encode_meta_record_v2(current_root, current_level, next_generation, self.rel_oid);
+        let rec = WalRecord::btree_meta_update(
+            self.rel_oid,
+            self.meta_page,
+            current_root,
+            current_level,
+            next_generation,
+        )?;
+        let lsn = self.wal_writer.append(rec)?;
+        Self::replace_latest_meta_record(page, &record_bytes)?;
+        stamp_pd_lsn(page, lsn);
+        self.root_page = current_root;
+        self.tree_level = current_level as u8;
+        self.relation_generation = next_generation;
+        Ok(())
+    }
+
+    /// Atomically publish a newly promoted root together with the next
+    /// relation generation under a single meta write latch.
+    fn publish_root_and_advance_generation(
+        &mut self,
+        new_root: PageId,
+        new_level: u8,
+    ) -> Result<()> {
+        let mut guard = self.buffer_pool.pin_mut(self.meta_page)?;
+        let page = as_page_mut(&mut guard);
+        let count = SlottedPage::slot_count(page);
+        if count == 0 {
+            return Err(BTreeError::Corrupted("meta page has no record".to_string()));
+        }
+        let bytes = SlottedPage::tuple(page, (count - 1) as u16)?
+            .ok_or_else(|| BTreeError::Corrupted("meta page has no record".to_string()))?;
+        let (_, _, current_generation) = page::decode_meta_record_with_generation(bytes)?;
+        let next_generation = current_generation.checked_add(1).ok_or_else(|| {
+            BTreeError::Corrupted(format!(
+                "relation generation overflow for meta page {}",
+                self.meta_page
+            ))
+        })?;
+
+        let record_bytes =
+            page::encode_meta_record_v2(new_root, new_level as u16, next_generation, self.rel_oid);
+        let rec = WalRecord::btree_meta_update(
+            self.rel_oid,
+            self.meta_page,
+            new_root,
+            new_level as u16,
+            next_generation,
+        )?;
+        let lsn = self.wal_writer.append(rec)?;
+        Self::replace_latest_meta_record(page, &record_bytes)?;
+        stamp_pd_lsn(page, lsn);
+        self.root_page = new_root;
+        self.tree_level = new_level;
+        self.relation_generation = next_generation;
+        Ok(())
+    }
+
+    /// Replace the authoritative meta tuple in place. One WAL record covers
+    /// the remove+insert pair, so recovery never exposes a missing root.
+    pub(crate) fn replace_latest_meta_record(
+        page: &mut [u8; PAGE_SIZE],
+        bytes: &[u8],
+    ) -> Result<()> {
+        let count = SlottedPage::slot_count(page) as u16;
+        if count == 0 {
+            return BtreePage::insert_entry_at(page, 0, bytes);
+        }
+        BtreePage::remove_entry_at(page, count - 1)?;
+        // Removal shrinks only the LP array; reclaim the dead tuple bytes
+        // before inserting the replacement or the meta page will eventually
+        // report PageFull despite holding a single logical record.
+        BtreePage::compact(page)?;
+        BtreePage::insert_entry_at(page, count - 1, bytes)
     }
 
     // ------------------------------------------------------------------
@@ -778,7 +963,7 @@ impl BTreeIndex {
     /// FULL `(key, tid)` chain position, not by the current leaf's first
     /// entry alone. A new entry must land on the page whose chain position
     /// contains the probe: when the candidate leaf is empty (a
-    /// delete-drained split twin — M2b has no page merge) or its first entry
+    /// delete-drained split twin — GC has not merged it yet) or its first entry
     /// sorts above the probe, the nearest non-empty LEFT sibling's LAST
     /// entry decides — only if THAT sorts above the probe does the entry
     /// belong further left. This is the ground truth the separator keys
@@ -1102,7 +1287,7 @@ impl BTreeIndex {
             // Right: if the next NON-EMPTY sibling's first entry sorts at
             // or below the probe, the probe belongs to it or further right.
             // Empty siblings are skipped THROUGH, never landed on: a page is
-            // empty either because deletes drained it (M2b has no page merge
+            // empty either because deletes drained it (GC has not merged it yet
             // — it owns nothing) or because its split Prepare ran but the
             // Copy is in flight — and that Copy's entries all sort below the
             // next non-empty page's first entry (they are the left page's
@@ -1269,7 +1454,7 @@ impl BTreeIndex {
     /// This path is DELETE-only (LOCATE semantics: find an existing entry —
     /// split-boundary duplicates can sit left of their separator, so the
     /// left walk is unrestricted, and an EMPTY leaf — a delete-drained split
-    /// twin; M2b has no page merge — hops left whenever it has a left
+    /// twin; GC has not merged it yet — hops left whenever it has a left
     /// sibling: it owns nothing and the right check can never bounce back
     /// from it). INSERT placement uses [`BTreeIndex::pin_leaf_for_insert`],
     /// which additionally makes a slot-0 landing atomic with the decisive
@@ -1320,7 +1505,7 @@ impl BTreeIndex {
             // separator — so the walk moves left whenever cur's first entry
             // sorts above the probe, and hops left from an EMPTY leaf
             // unconditionally (a delete-drained split twin owns nothing —
-            // M2b has no page merge — and the right edge below can never
+            // GC has not merged it yet — and the right edge below can never
             // bounce back from an empty page, so this cannot cycle). An
             // empty chain head (prev = INVALID) owns the probe.
             let prev_id = {
@@ -1470,22 +1655,83 @@ impl BTreeIndex {
         }
     }
 
-    /// [`BTreeIndex::nearest_nonempty_left_on`] extended past an empty `prev`
-    /// hint. That helper only inspects the pages between `page`'s prev hint
-    /// and `page`. The hint is the EXACT left neighbour on a never-split
-    /// chain (bulk build), so once that neighbour is drained it reports
-    /// `None` although a non-empty page may exist further left — e.g. the
-    /// surviving head of a duplicate-key run whose tail was deleted. This
-    /// walks the hint chain to the chain head and returns the true nearest
-    /// non-empty left sibling.
+    /// The nearest leaf left of `page` that has entries, for the leaf-level
+    /// placement protocol. `prev` is only a hint; see
+    /// [`BTreeIndex::nearest_left_sibling`].
     fn nearest_nonempty_left_chain(&self, page: PageId) -> Result<Option<PageId>> {
-        Self::nearest_nonempty_left_chain_on(&self.buffer_pool, page)
+        Self::nearest_left_sibling(
+            &self.buffer_pool,
+            self.root_page,
+            page,
+            Self::accepts_entries,
+        )
     }
 
-    /// [`BTreeIndex::nearest_nonempty_left_chain`] on an explicit pool (the
-    /// pessimistic write descent holds its path guards through a local
-    /// `Arc` clone rather than `self`).
-    fn nearest_nonempty_left_chain_on(pool: &BufferPool, page: PageId) -> Result<Option<PageId>> {
+    /// The nearest live (not DELETED) leaf left of `page`, for an empty-leaf
+    /// merge. Raw `prev` can name a page already unlinked by an earlier
+    /// merge, so the hint is verified the same way as everywhere else.
+    ///
+    /// The neighbour may itself be empty. Requiring a non-empty one let the
+    /// last empty child of a drained internal page block every empty leaf to
+    /// its right: none of them had an adjacent non-empty left sibling any more.
+    fn nearest_live_left_for_merge(
+        &self,
+        root_page: PageId,
+        page: PageId,
+    ) -> Result<Option<PageId>> {
+        Self::nearest_left_sibling(&self.buffer_pool, root_page, page, Self::accepts_live)
+    }
+
+    /// [`walk_prev_hints`](Self::walk_prev_hints) predicate: pages with entries.
+    fn accepts_entries(count: usize, _flags: u8) -> bool {
+        count > 0
+    }
+
+    /// [`walk_prev_hints`](Self::walk_prev_hints) predicate: pages still linked
+    /// into the tree (a merged page keeps the DELETED mark).
+    fn accepts_live(_count: usize, flags: u8) -> bool {
+        flags & BTREE_FLAG_DELETED == 0
+    }
+
+    /// The nearest leaf left of `page` in sibling-chain order that satisfies
+    /// `accept`, or `None` when no page left of `page` does.
+    ///
+    /// `btpo_prev` is a HINT. It is followed only as far as it can be
+    /// verified against the forward links; otherwise the neighbour is located
+    /// through the tree structure ([`BTreeIndex::trusted_left_leaf`]). A hint
+    /// can name a page that was merged and whose PageId another relation now
+    /// owns — split Prepare writes the twin's `prev` but never the OLD right
+    /// sibling's, so that sibling goes on naming the split's left page after
+    /// the merge of that page handed it to another tenant. Reading such a
+    /// page as a B+Tree leaf used to fail lookups, scans, inserts and merges
+    /// on a tree that `validate` accepts.
+    fn nearest_left_sibling(
+        pool: &BufferPool,
+        root_page: PageId,
+        page: PageId,
+        accept: fn(usize, u8) -> bool,
+    ) -> Result<Option<PageId>> {
+        match Self::walk_prev_hints(pool, page, accept)? {
+            HintWalk::Found(left) => Ok(Some(left)),
+            HintWalk::Head => Ok(None),
+            HintWalk::Stale => Self::trusted_left_leaf(pool, root_page, page, accept),
+        }
+    }
+
+    /// Follow `page`'s `prev` hints leftwards. From each hinted page the
+    /// forward links (the ground-truth direction) are walked back to the
+    /// page they are supposed to precede, tracking the last accepted page.
+    ///
+    /// [`HintWalk::Stale`] — never an error — covers a hint that names a page
+    /// which is not a B+Tree page of this tree any more, a walk that cannot be
+    /// traced back, a cycle, and the hop bound. [`HintWalk::Head`] is final:
+    /// only the chain head's `prev` is `INVALID`, and a split never inserts a
+    /// page left of the head.
+    fn walk_prev_hints(
+        pool: &BufferPool,
+        page: PageId,
+        accept: fn(usize, u8) -> bool,
+    ) -> Result<HintWalk> {
         let mut target = page;
         let mut seen_targets: Option<std::collections::HashSet<PageId>> = None;
         let mut hops = 0usize;
@@ -1495,49 +1741,51 @@ impl BTreeIndex {
                 BtreePage::prev(as_page(&guard))?
             };
             if start == PageId::INVALID {
-                // Chain head: nothing exists to its left.
-                return Ok(None);
+                return Ok(HintWalk::Head);
             }
             if start == target {
-                return Err(BTreeError::Corrupted(format!(
-                    "page {target} lists itself as its left sibling"
-                )));
+                return Ok(HintWalk::Stale);
             }
-            // Walk RIGHT from the (possibly stale) hint back to `target`,
-            // tracking the last non-empty page in between.
+            // Everything on from here follows an unverified hint: a page that
+            // cannot be pinned or parsed is another tenant's, not an error.
+            let Ok(mut guard) = pool.pin(start) else {
+                return Ok(HintWalk::Stale);
+            };
             let mut found = None;
-            let mut guard = pool.pin(start)?;
             loop {
-                let (count, next) = {
+                let parsed = {
                     let p = as_page(&guard);
-                    (SlottedPage::slot_count(p), BtreePage::next(p)?)
+                    BtreePage::next(p).and_then(|next| {
+                        Ok((SlottedPage::slot_count(p), next, BtreePage::flags(p)?))
+                    })
                 };
-                if count > 0 {
+                let (count, next, flags) = match parsed {
+                    Ok(parsed) => parsed,
+                    Err(_) => return Ok(HintWalk::Stale),
+                };
+                if accept(count, flags) {
                     found = Some(guard.page_id());
                 }
                 if next == target {
                     break;
                 }
                 if next == PageId::INVALID {
-                    return Err(BTreeError::Corrupted(format!(
-                        "stale-prev walk from {} never reached {target}",
-                        guard.page_id()
-                    )));
+                    return Ok(HintWalk::Stale);
                 }
-                let next_guard = pool.pin(next)?;
+                let Ok(next_guard) = pool.pin(next) else {
+                    return Ok(HintWalk::Stale);
+                };
                 drop(guard);
                 guard = next_guard;
                 hops += 1;
                 if hops > MAX_CHAIN_HOPS {
-                    return Err(BTreeError::Corrupted(
-                        "leaf sibling chain exceeds hop bound (cycle?)".to_string(),
-                    ));
+                    return Ok(HintWalk::Stale);
                 }
             }
-            if found.is_some() {
-                return Ok(found);
+            if let Some(found) = found {
+                return Ok(HintWalk::Found(found));
             }
-            // Every page in [start, target) is empty: continue left of
+            // Every page in [start, target) was skipped: continue left of
             // `start`, which is strictly left of everything inspected so far.
             let seen = seen_targets.get_or_insert_with(|| {
                 let mut s = std::collections::HashSet::new();
@@ -1545,17 +1793,299 @@ impl BTreeIndex {
                 s
             });
             if !seen.insert(start) {
-                return Err(BTreeError::Corrupted(format!(
-                    "leaf prev hint cycle detected at page {start}"
-                )));
+                return Ok(HintWalk::Stale);
             }
+            hops += 1;
+            if hops > MAX_CHAIN_HOPS {
+                return Ok(HintWalk::Stale);
+            }
+            target = start;
+        }
+    }
+
+    /// [`BTreeIndex::nearest_left_sibling`] without consulting any `prev`
+    /// hint: the leaf left of `page` is found through the downlinks and the
+    /// forward links only. Needs no latch to be held (it re-reads the root).
+    ///
+    /// The level-1 page pointing at `page` is located by walking that level
+    /// from its head. What is needed next is a leaf that provably precedes
+    /// `page` in chain order, to follow `next` from. The downlinks do not
+    /// give one directly — their slots are ordered by `(key, child PageId)`,
+    /// and equal keys (a duplicate run) or stale separators leave that order
+    /// different from the chain order — so the leaf below the previous slot
+    /// is only a candidate, judged by key range against the first entry at
+    /// or right of `page`: in a consistent chain a leaf's last entry is
+    /// strictly below it exactly when the leaf lies left of `page`. A
+    /// candidate on the wrong side is skipped and the search continues with
+    /// the slots further left, ending at the chain head.
+    fn trusted_left_leaf(
+        pool: &BufferPool,
+        root_page: PageId,
+        page: PageId,
+        accept: fn(usize, u8) -> bool,
+    ) -> Result<Option<PageId>> {
+        // Everything left of `page` sorts at or below this.
+        let bound = Self::first_entry_at_or_right(pool, page)?;
+        let head = Self::leftmost_leaf(pool, root_page)?;
+        let anchor = match Self::leaf_downlink(pool, root_page, page)? {
+            Some(downlink) => match Self::anchor_left_of(pool, &downlink, bound.as_ref())? {
+                Some(anchor) => anchor,
+                // No slot left of the downlink ends in a non-empty leaf that
+                // lies left of `page`: the chain head.
+                None => head,
+            },
+            // Nothing points at `page`: the root leaf, a page a merge
+            // unlinked meanwhile (nothing is left of it any more), or a
+            // split twin whose Commit is still pending (linked, so the
+            // forward links still reach it).
+            None => {
+                if head == page {
+                    return Ok(None);
+                }
+                let deleted = {
+                    let guard = pool.pin(page)?;
+                    BtreePage::flags(as_page(&guard))? & BTREE_FLAG_DELETED != 0
+                };
+                if deleted {
+                    return Ok(None);
+                }
+                head
+            }
+        };
+        if anchor == page {
+            return Ok(None);
+        }
+        Self::walk_right_until(pool, anchor, page, accept)
+    }
+
+    /// A non-empty leaf below a slot left of `downlink` whose last entry
+    /// sorts strictly below `bound` (`None`: nothing bounds it), taking the
+    /// slots right to left across the level-1 chain. `None` when there is
+    /// none.
+    fn anchor_left_of(
+        pool: &BufferPool,
+        downlink: &LeafDownlink,
+        bound: Option<&(Vec<u8>, Tid)>,
+    ) -> Result<Option<PageId>> {
+        // `parents[parents.len() - 1]` is the page holding the downlink.
+        let mut parents = downlink.parents.as_slice();
+        let mut slot = downlink.slot;
+        loop {
+            if slot == 0 {
+                if parents.len() <= 1 {
+                    return Ok(None);
+                }
+                parents = &parents[..parents.len() - 1];
+                slot = {
+                    let guard = pool.pin(parents[parents.len() - 1])?;
+                    SlottedPage::slot_count(as_page(&guard)) as u16
+                };
+                continue;
+            }
+            slot -= 1;
+            let child = {
+                let guard = pool.pin(parents[parents.len() - 1])?;
+                page::decode_internal_entry(entry_bytes(as_page(&guard), slot)?)?.1
+            };
+            let leaf = Self::rightmost_leaf(pool, child)?;
+            let Some(last) = Self::leaf_last_entry(pool, leaf)? else {
+                continue;
+            };
+            // Strictly below: the first non-empty leaf at or right of `page`
+            // holds the bound itself, and it is not left of `page`. A true
+            // left neighbour's last entry is strictly below the bound, since
+            // `(key, tid)` entries are unique across the chain.
+            let left_of_page = match bound {
+                None => true,
+                Some((key, tid)) => (last.0.as_slice(), last.1) < (key.as_slice(), *tid),
+            };
+            if left_of_page {
+                return Ok(Some(leaf));
+            }
+        }
+    }
+
+    /// The first entry of the first non-empty leaf at or right of `page`;
+    /// `None` when the chain holds no entry from there on.
+    fn first_entry_at_or_right(pool: &BufferPool, page: PageId) -> Result<Option<(Vec<u8>, Tid)>> {
+        let mut current = page;
+        let mut hops = 0usize;
+        loop {
+            let guard = pool.pin(current)?;
+            let page = as_page(&guard);
+            if SlottedPage::slot_count(page) > 0 {
+                let (key, tid) = page::decode_leaf_entry(entry_bytes(page, 0)?)?;
+                return Ok(Some((key.to_vec(), tid)));
+            }
+            let next = BtreePage::next(page)?;
+            drop(guard);
+            if next == PageId::INVALID {
+                return Ok(None);
+            }
+            current = next;
             hops += 1;
             if hops > MAX_CHAIN_HOPS {
                 return Err(BTreeError::Corrupted(
                     "leaf sibling chain exceeds hop bound (cycle?)".to_string(),
                 ));
             }
-            target = start;
+        }
+    }
+
+    /// The last entry of a non-empty leaf; `None` for an empty one.
+    fn leaf_last_entry(pool: &BufferPool, leaf: PageId) -> Result<Option<(Vec<u8>, Tid)>> {
+        let guard = pool.pin(leaf)?;
+        let page = as_page(&guard);
+        let count = SlottedPage::slot_count(page);
+        if count == 0 {
+            return Ok(None);
+        }
+        let (key, tid) = page::decode_leaf_entry(entry_bytes(page, count as u16 - 1)?)?;
+        Ok(Some((key.to_vec(), tid)))
+    }
+
+    /// Where the tree points at the leaf `target`: the level-1 pages from
+    /// the chain head up to the one holding the downlink (the last of
+    /// `parents`) and the downlink's slot. `None` when no level-1 page holds
+    /// a downlink to `target`.
+    ///
+    /// Only downlinks and internal `next` links are read, so the cost is the
+    /// number of level-1 pages, not the number of allocated pages.
+    fn leaf_downlink(
+        pool: &BufferPool,
+        root_page: PageId,
+        target: PageId,
+    ) -> Result<Option<LeafDownlink>> {
+        let root_level = {
+            let guard = pool.pin(root_page)?;
+            BtreePage::level(as_page(&guard))?
+        };
+        if root_level == 0 {
+            return Ok(None);
+        }
+        let mut current = Self::leftmost_at_level(pool, root_page, 1)?;
+        let mut parents = Vec::new();
+        let mut hops = 0usize;
+        loop {
+            let guard = pool.pin(current)?;
+            let page = as_page(&guard);
+            if let Some(slot) = internal_slot_pointing_at(page, target)? {
+                parents.push(current);
+                return Ok(Some(LeafDownlink { parents, slot }));
+            }
+            let next = BtreePage::next(page)?;
+            drop(guard);
+            if next == PageId::INVALID {
+                return Ok(None);
+            }
+            parents.push(current);
+            current = next;
+            hops += 1;
+            if hops > MAX_CHAIN_HOPS {
+                return Err(BTreeError::Corrupted(
+                    "internal sibling chain exceeds hop bound (cycle?)".to_string(),
+                ));
+            }
+        }
+    }
+
+    /// The leftmost page at `level`, reached by following slot 0 down from
+    /// `root_page`. `root_page` may be a stale (demoted) root: it is still
+    /// the leftmost page of its subtree, so this is still the chain head.
+    fn leftmost_at_level(pool: &BufferPool, root_page: PageId, level: u8) -> Result<PageId> {
+        let mut current = root_page;
+        loop {
+            let guard = pool.pin(current)?;
+            let page = as_page(&guard);
+            let current_level = BtreePage::level(page)?;
+            if current_level == level {
+                return Ok(current);
+            }
+            if current_level == 0 || current_level > 0x0F {
+                return Err(BTreeError::Corrupted(format!(
+                    "page {current} is at level {current_level}, cannot reach level {level}"
+                )));
+            }
+            let (_, child) = page::decode_internal_entry(entry_bytes(page, 0)?)?;
+            drop(guard);
+            current = child;
+        }
+    }
+
+    /// The rightmost leaf below `subtree_root` (last downlink at every level).
+    fn rightmost_leaf(pool: &BufferPool, subtree_root: PageId) -> Result<PageId> {
+        let mut current = subtree_root;
+        loop {
+            let guard = pool.pin(current)?;
+            let page = as_page(&guard);
+            if BtreePage::level(page)? == 0 {
+                return Ok(current);
+            }
+            let count = SlottedPage::slot_count(page);
+            if count == 0 {
+                return Err(BTreeError::Corrupted(format!(
+                    "internal page {current} is empty"
+                )));
+            }
+            let (_, child) = page::decode_internal_entry(entry_bytes(page, (count - 1) as u16)?)?;
+            drop(guard);
+            current = child;
+        }
+    }
+
+    fn leftmost_leaf(pool: &BufferPool, root_page: PageId) -> Result<PageId> {
+        let mut current = root_page;
+        loop {
+            let guard = pool.pin(current)?;
+            let page = as_page(&guard);
+            if BtreePage::level(page)? == 0 {
+                return Ok(current);
+            }
+            let (_, child) = page::decode_internal_entry(entry_bytes(page, 0)?)?;
+            drop(guard);
+            current = child;
+        }
+    }
+
+    /// Walk `next` from `anchor` up to (not including) `target`, returning
+    /// the last page on the way that satisfies `accept`. `anchor` is known to
+    /// precede `target` in the chain, so not reaching it is real damage.
+    fn walk_right_until(
+        pool: &BufferPool,
+        anchor: PageId,
+        target: PageId,
+        accept: fn(usize, u8) -> bool,
+    ) -> Result<Option<PageId>> {
+        let mut best = None;
+        let mut current = anchor;
+        let mut hops = 0usize;
+        loop {
+            if current == target {
+                return Ok(best);
+            }
+            let guard = pool.pin(current)?;
+            let page = as_page(&guard);
+            let (count, next, flags) = (
+                SlottedPage::slot_count(page),
+                BtreePage::next(page)?,
+                BtreePage::flags(page)?,
+            );
+            drop(guard);
+            if accept(count, flags) {
+                best = Some(current);
+            }
+            if next == PageId::INVALID {
+                return Err(BTreeError::Corrupted(format!(
+                    "sibling chain from {anchor} never reached {target}"
+                )));
+            }
+            current = next;
+            hops += 1;
+            if hops > MAX_CHAIN_HOPS {
+                return Err(BTreeError::Corrupted(
+                    "leaf sibling chain exceeds hop bound (cycle?)".to_string(),
+                ));
+            }
         }
     }
 
@@ -1888,7 +2418,46 @@ impl BTreeIndex {
         // so the Commit can take `&mut self` (root promotion, meta record)
         // while the path latches are held.
         let pool = Arc::clone(&self.buffer_pool);
-        let Some(mut stack) = Self::descend_write_path(&pool, self.root_page, key, tid)? else {
+        // A leaf whose `prev` hint cannot be verified needs its left
+        // neighbour located through the tree, which re-reads the root — a
+        // page the latched descent holds. The descent hands such a request
+        // back (`unresolved_left`); resolve it unlatched and re-enter. A walk
+        // that continues left can hand up one further leaf per entry (two
+        // neighbouring leaves can both carry a stale hint), so the
+        // resolutions accumulate: with a single slot every pass would resolve
+        // the landing leaf again and hand up its neighbour again, until the
+        // caller's restart budget fails the insert.
+        let mut resolved_left: Vec<(PageId, Option<PageId>)> = Vec::new();
+        let mut stack = None;
+        for _ in 0..MAX_UNRESOLVED_LEFTS {
+            let mut unresolved_left = None;
+            match Self::descend_write_path(
+                &pool,
+                self.root_page,
+                key,
+                tid,
+                &resolved_left,
+                &mut unresolved_left,
+            )? {
+                Some(path) => {
+                    stack = Some(path);
+                    break;
+                }
+                None => {
+                    let Some(page) = unresolved_left else {
+                        return Ok(Pessimistic::Retry);
+                    };
+                    let left = Self::trusted_left_leaf(
+                        &pool,
+                        self.root_page,
+                        page,
+                        Self::accepts_entries,
+                    )?;
+                    resolved_left.push((page, left));
+                }
+            }
+        }
+        let Some(mut stack) = stack else {
             return Ok(Pessimistic::Retry);
         };
         let mut leaf_guard = stack.pop().expect("the descent path ends at the leaf");
@@ -2017,6 +2586,8 @@ impl BTreeIndex {
         root_page: PageId,
         key: &[u8],
         tid: &Tid,
+        resolved_left: &[(PageId, Option<PageId>)],
+        unresolved_left: &mut Option<PageId>,
     ) -> Result<Option<Vec<PageGuardMut<'a>>>> {
         let mut stack: Vec<PageGuardMut<'_>> = Vec::new();
         // Acquisitions go through `pin_mut_without_fpi`; the cycle FPI is
@@ -2088,8 +2659,8 @@ impl BTreeIndex {
             // cur is a left CANDIDATE when it is empty or its first entry
             // sorts above the probe in full `(key, tid)` order — but the
             // decider is the TRUE nearest non-empty LEFT sibling's LAST
-            // entry (`nearest_nonempty_left_chain_on`: the prev link can skip
-            // freshly split twins or name an already-drained neighbor). Only
+            // entry (`walk_prev_hints`: the prev link can skip freshly split
+            // twins or name an already-drained neighbor). Only
             // if THAT sorts above the probe does
             // the new entry belong further left. The sibling's key alone
             // (or cur's) cannot decide: churn deleting a boundary key's
@@ -2119,7 +2690,21 @@ impl BTreeIndex {
             if candidate {
                 let cur_id = guard.page_id();
                 drop(guard);
-                let left = Self::nearest_nonempty_left_chain_on(pool, cur_id)?;
+                let left = match Self::walk_prev_hints(pool, cur_id, Self::accepts_entries)? {
+                    HintWalk::Found(left) => Some(left),
+                    HintWalk::Head => None,
+                    HintWalk::Stale => match resolved_left.iter().find(|(page, _)| *page == cur_id)
+                    {
+                        Some((_, left)) => *left,
+                        // The trusted lookup re-reads the root, which this
+                        // pass holds write-latched. Hand the request up: the
+                        // caller resolves it unlatched and re-enters with it.
+                        _ => {
+                            *unresolved_left = Some(cur_id);
+                            return Ok(None);
+                        }
+                    },
+                };
                 let (go_left, walk) = match left {
                     None => (false, PageId::INVALID),
                     Some(lid) => {
@@ -2405,6 +2990,10 @@ impl BTreeIndex {
             // fixed; the apply below re-pins with the FPI suppressed. A
             // plain down-acquisition below the held path.
             drop(self.buffer_pool.pin_mut(st.left)?);
+            // Publish the new generation BEFORE the structural Commit. A
+            // crash between them conservatively invalidates older work; the
+            // reverse order could leave a committed split with an old generation.
+            self.advance_relation_generation()?;
             let rec = WalRecord::btree_split_commit(st.left, st.right, parent, separator, slot)?;
             let lsn = self.wal_writer.append(rec)?;
             {
@@ -2419,6 +3008,7 @@ impl BTreeIndex {
             let page = as_page_mut(&mut guard);
             BtreePage::apply_commit_left(page)?;
             stamp_pd_lsn(page, lsn);
+            drop(guard);
             return Ok(());
         }
 
@@ -2458,6 +3048,9 @@ impl BTreeIndex {
         // FPI, if due, BEFORE the Commit record's WAL position is fixed; the
         // apply below re-pins with the FPI suppressed.
         drop(self.buffer_pool.pin_mut(st.left)?);
+        drop(target_guard);
+        self.advance_relation_generation()?;
+        let mut target_guard = self.buffer_pool.pin_mut(target)?;
         let rec = WalRecord::btree_split_commit(st.left, st.right, target, separator, slot)?;
         let lsn = self.wal_writer.append(rec)?;
         {
@@ -2470,6 +3063,7 @@ impl BTreeIndex {
         let page = as_page_mut(&mut guard);
         BtreePage::apply_commit_left(page)?;
         stamp_pd_lsn(page, lsn);
+        drop(guard);
         Ok(())
     }
 
@@ -2813,6 +3407,7 @@ impl BTreeIndex {
         // suppressed.
         drop(self.buffer_pool.pin_mut(parent)?);
         drop(self.buffer_pool.pin_mut(st.left)?);
+        self.advance_relation_generation()?;
         let rec = WalRecord::btree_split_commit(st.left, st.right, parent, separator, slot)?;
         let lsn = self.wal_writer.append(rec)?;
         {
@@ -2883,9 +3478,7 @@ impl BTreeIndex {
             page_id
         };
 
-        self.root_page = new_root;
-        self.tree_level = new_level;
-        self.write_meta_record()?;
+        self.publish_root_and_advance_generation(new_root, new_level)?;
         Ok(new_root)
     }
 
@@ -2975,6 +3568,382 @@ impl BTreeIndex {
         Ok(())
     }
 
+    /// Validate every safety precondition for unlinking `page_id` as an empty
+    /// non-root leaf. Returns `Ok(None)` whenever merging is unsafe or stale
+    /// (empty root, non-empty target, missing page generation, non-exact or
+    /// empty left sibling, missing downlink, parent would become empty, or
+    /// changed generation). Both candidate discovery and execution share this
+    /// check so an unmergeable leaf can never head-of-line block later ones.
+    fn plan_empty_leaf_merge(
+        &self,
+        page_id: PageId,
+        expected_generation: u64,
+    ) -> Result<Option<EmptyLeafMergePlan>> {
+        let (root_page, tree_level, current_generation) =
+            root_from_meta(&self.buffer_pool, self.meta_page)?;
+        if current_generation != expected_generation || root_page == page_id {
+            return Ok(None);
+        }
+        let Some(page_generation) = self.buffer_pool.page_generation(page_id) else {
+            // Historical pages without allocation provenance cannot be
+            // distinguished from a later tenant after a crash.
+            return Ok(None);
+        };
+        let (raw_prev, next, flags, slot_count) = {
+            let guard = self.buffer_pool.pin(page_id)?;
+            let page = as_page(&guard);
+            if BtreePage::level(page)? != 0 {
+                return Ok(None);
+            }
+            (
+                BtreePage::prev(page)?,
+                BtreePage::next(page)?,
+                BtreePage::flags(page)?,
+                SlottedPage::slot_count(page),
+            )
+        };
+        if slot_count != 0
+            || raw_prev == PageId::INVALID
+            || flags & (BTREE_FLAG_SPLIT_INCOMPLETE | BTREE_FLAG_DELETED) != 0
+        {
+            return Ok(None);
+        }
+        if next != PageId::INVALID {
+            let guard = self.buffer_pool.pin(next)?;
+            let page = as_page(&guard);
+            let next_flags = BtreePage::flags(page)?;
+            if BtreePage::level(page)? != 0
+                || next_flags & (BTREE_FLAG_SPLIT_INCOMPLETE | BTREE_FLAG_DELETED) != 0
+            {
+                return Ok(None);
+            }
+        }
+        let Some(prev) = self.nearest_live_left_for_merge(root_page, page_id)? else {
+            return Ok(None);
+        };
+        let (left_level, left_flags, left_next) = {
+            let guard = self.buffer_pool.pin(prev)?;
+            let page = as_page(&guard);
+            (
+                BtreePage::level(page)?,
+                BtreePage::flags(page)?,
+                BtreePage::next(page)?,
+            )
+        };
+        // The forward link is ground truth; raw `prev` can be stale after a
+        // split or an earlier merge and must never unlink a live leaf. The
+        // neighbour may be empty (see `nearest_live_left_for_merge`).
+        if left_level != 0
+            || left_next != page_id
+            || left_flags & (BTREE_FLAG_SPLIT_INCOMPLETE | BTREE_FLAG_DELETED) != 0
+        {
+            return Ok(None);
+        }
+        // Located through the tree, not by scanning every allocated page:
+        // the plan runs for each empty leaf a GC cycle visits.
+        let Some(downlink) = Self::leaf_downlink(&self.buffer_pool, root_page, page_id)? else {
+            // Nothing points at the page any more (unlinked meanwhile).
+            return Ok(None);
+        };
+        let parent_slot = {
+            let guard = self.buffer_pool.pin(downlink.parent())?;
+            let page = as_page(&guard);
+            let parent_flags = BtreePage::flags(page)?;
+            let parent_count = SlottedPage::slot_count(page);
+            // Never empty an internal page (every internal page must keep at
+            // least one downlink for `find_child` and `validate`), and never
+            // touch a split-incomplete parent.
+            if parent_flags & BTREE_FLAG_SPLIT_INCOMPLETE != 0 || parent_count < 2 {
+                return Ok(None);
+            }
+            if downlink.slot >= parent_count as u16 {
+                return Ok(None);
+            }
+            let (key, child) = page::decode_internal_entry(entry_bytes(page, downlink.slot)?)?;
+            if child != page_id {
+                // The downlink moved under us; the next plan sees the new tree.
+                return Ok(None);
+            }
+            // Never drop an internal page's -infinity sentinel slot.
+            if downlink.slot == 0 && key.is_empty() {
+                return Ok(None);
+            }
+            downlink.slot
+        };
+        let parent = downlink.parent();
+        Ok(Some(EmptyLeafMergePlan {
+            root_page,
+            tree_level,
+            current_generation,
+            page_generation,
+            prev,
+            next,
+            parent,
+            parent_slot,
+        }))
+    }
+
+    /// Unlink an empty non-root leaf and return it to the allocator through
+    /// `BTreePageCleanup` + `PageFreeV2`. Returns `Ok(false)` when the safe
+    /// merge preconditions do not hold (empty root, non-empty target, no
+    /// non-empty exact left sibling, missing downlink, parent would become
+    /// empty, or a changed expected generation).
+    ///
+    /// The caller must hold the relation's `AccessExclusive` lock. The
+    /// generation record is published BEFORE the unlink; the free generation
+    /// is published after it, so crash recovery can distinguish both advances.
+    pub fn merge_empty_leaf(&mut self, page_id: PageId, expected_generation: u64) -> Result<bool> {
+        let Some(plan) = self.plan_empty_leaf_merge(page_id, expected_generation)? else {
+            let _ = self.refresh_root_from_meta();
+            return Ok(false);
+        };
+        self.root_page = plan.root_page;
+        self.tree_level = plan.tree_level;
+        self.relation_generation = plan.current_generation;
+
+        let EmptyLeafMergePlan {
+            current_generation,
+            page_generation,
+            prev,
+            next,
+            parent,
+            parent_slot,
+            ..
+        } = plan;
+        let operation_id = GcOperationId {
+            relation_oid: self.rel_oid,
+            base_generation: current_generation,
+            page_id,
+        };
+        let cleanup = BTreePageCleanupRecord {
+            parent_page_id: parent,
+            parent_slot,
+            new_separator_key: Vec::new(),
+            new_child_page_id: PageId::INVALID,
+            sibling_page_id: prev,
+            base_generation: current_generation,
+            post_unlink_generation: current_generation + 1,
+            operation_id,
+        };
+
+        let free = PageFreeV2Record {
+            version: pg_storage::wal::record::PAGE_FREE_V2_VERSION,
+            relation_oid: self.rel_oid,
+            page_id,
+            prev_page_id: prev,
+            next_page_id: next,
+            base_generation: current_generation,
+            post_unlink_generation: current_generation + 1,
+            operation_id,
+        };
+        // A checkpoint replays this pair after its begin for as long as the
+        // operation is registered, so a crash can neither strand an unlinked
+        // page nor lose its free. The guard removes the registration on every
+        // error return; the success path unregisters LAST, after the page has
+        // been handed to the allocator.
+        let pending = self.buffer_pool.register_btree_merge(cleanup.clone(), free);
+        #[cfg(feature = "test-hooks")]
+        if MERGE_BEFORE_CLEANUP_HOOK.with(|c| c.replace(false)) {
+            pending.keep_registered_for_crash();
+            return Err(BTreeError::Unsupported(
+                "injected crash before BTreePageCleanup".to_string(),
+            ));
+        }
+
+        // Publish base+1 before touching the parent/chain. A crash here only
+        // invalidates older work conservatively; it cannot expose an old generation.
+        self.advance_relation_generation()?;
+
+        // Latch every page the merge touches in DOWN/RIGHT order (parent, left
+        // sibling, target, optional right sibling) and re-validate the plan
+        // under the latches BEFORE anything is logged.
+        let mut parent_guard = self.buffer_pool.pin_mut_without_fpi(parent)?;
+        let mut sibling_guard = self.buffer_pool.pin_mut_without_fpi(prev)?;
+        let mut target_guard = self.buffer_pool.pin_mut_without_fpi(page_id)?;
+        let mut right_guard = if next != PageId::INVALID {
+            Some(self.buffer_pool.pin_mut_without_fpi(next)?)
+        } else {
+            None
+        };
+        {
+            let page = as_page_mut(&mut parent_guard);
+            let (_, old_child) = page::decode_internal_entry(entry_bytes(page, parent_slot)?)?;
+            if old_child != page_id {
+                return Err(BTreeError::Corrupted(format!(
+                    "parent {parent} slot {parent_slot} points at {old_child}, not {page_id}"
+                )));
+            }
+            if SlottedPage::slot_count(page) < 2 {
+                return Err(BTreeError::Corrupted(format!(
+                    "removing the downlink would empty parent {parent}"
+                )));
+            }
+        }
+        if BtreePage::next(as_page_mut(&mut sibling_guard))? != page_id {
+            return Err(BTreeError::Corrupted(format!(
+                "left sibling {prev} no longer links merge target {page_id}"
+            )));
+        }
+        if SlottedPage::slot_count(as_page_mut(&mut target_guard)) != 0 {
+            return Err(BTreeError::Corrupted(format!(
+                "merge target {page_id} is not empty"
+            )));
+        }
+
+        // Emit every due cycle FPI BEFORE the unlink records are appended. An
+        // FPI logged after them would restore the pre-unlink image at a higher
+        // LSN and silently revert the unlink on crash recovery — the same rule
+        // the compaction paths follow. The target is skipped: it is about to be
+        // freed, and redo re-applies its DELETED mark under the pd_lsn guard.
+        self.buffer_pool.ensure_fpi(&mut parent_guard)?;
+        self.buffer_pool.ensure_fpi(&mut sibling_guard)?;
+        if let Some(guard) = right_guard.as_mut() {
+            self.buffer_pool.ensure_fpi(guard)?;
+        }
+
+        // Append both records back to back BEFORE modifying any page, so a
+        // crash can never leave a cleanup without its PageFreeV2. Redo of the
+        // pair then takes every sibling link from the payloads and never has to
+        // read them off the target page, which a later tenant may already own.
+        let cleanup_lsn = self
+            .wal_writer
+            .append(WalRecord::btree_page_cleanup(cleanup.clone())?)?;
+        let free_lsn = self.wal_writer.append(WalRecord::page_free_v2(free)?)?;
+        {
+            let page = as_page_mut(&mut parent_guard);
+            remove_downlink(page, parent_slot)?;
+            if cleanup.new_child_page_id != PageId::INVALID {
+                let entry = page::encode_internal_entry(&cleanup.new_separator_key, prev);
+                let slot = internal_lower_bound(page, &cleanup.new_separator_key, prev)? as u16;
+                BtreePage::insert_entry_at(page, slot, &entry)?;
+            }
+            stamp_pd_lsn(page, cleanup_lsn);
+        }
+        {
+            let page = as_page_mut(&mut sibling_guard);
+            BtreePage::set_next(page, next);
+            stamp_pd_lsn(page, cleanup_lsn);
+        }
+        {
+            let page = as_page_mut(&mut target_guard);
+            BtreePage::set_flag(page, BTREE_FLAG_DELETED, true)?;
+            stamp_pd_lsn(page, cleanup_lsn);
+        }
+        if let Some(ref mut right_guard) = right_guard {
+            // The right sibling keeps a `prev` hint at the page being freed.
+            // Repoint it at the new left neighbour: once the PageId is reused
+            // by another relation, a left walk starting at the right sibling
+            // would otherwise pin and parse a foreign page as a B+Tree leaf.
+            let page = as_page_mut(right_guard);
+            BtreePage::set_prev(page, prev);
+            stamp_pd_lsn(page, free_lsn);
+        }
+        drop(right_guard);
+        drop(target_guard);
+        drop(sibling_guard);
+        drop(parent_guard);
+        #[cfg(feature = "test-hooks")]
+        if MERGE_AFTER_CLEANUP_HOOK.with(|c| c.replace(false)) {
+            pending.keep_registered_for_crash();
+            return Err(BTreeError::Unsupported(
+                "injected crash after BTreePageCleanup".to_string(),
+            ));
+        }
+
+        if self.buffer_pool.page_generation(page_id) != Some(page_generation) {
+            return Err(BTreeError::Corrupted(format!(
+                "merge target {page_id} was reallocated during unlink"
+            )));
+        }
+        // Publish base+2, and only then hand the page to the allocator. Until
+        // the post-free generation is durable the replayed pair must still be
+        // able to complete the free; afterwards it is recognised as finished.
+        self.advance_relation_generation()?;
+        // Hand the page over and unregister under ONE allocator lock hold. A
+        // checkpoint takes the same lock to snapshot the freelist, read the
+        // pending pairs and re-append them, so it observes exactly one of:
+        // {page in the snapshot, no registration} or {registration re-appended,
+        // page not yet freed}. Splitting the two would let a page slip between
+        // "not in the snapshot" and "record before the checkpoint begin", or
+        // let a re-appended pair land after the page's next allocation.
+        {
+            let mut allocator = self.buffer_pool.page_allocator().lock();
+            allocator.apply_page_free(page_id);
+            #[cfg(feature = "test-hooks")]
+            if MERGE_AFTER_FREE_HOOK.with(|c| c.replace(false)) {
+                pending.keep_registered_for_crash();
+                return Err(BTreeError::Unsupported(
+                    "injected crash after PageFreeV2".to_string(),
+                ));
+            }
+            pending.complete();
+        }
+        Ok(true)
+    }
+
+    /// Merge at most one empty leaf, preserving the per-batch pause bound.
+    /// The caller must hold the relation's `AccessExclusive` lock and use the
+    /// same expected generation for collect/index cleanup/reclaim.
+    pub fn merge_next_empty_leaf(&mut self, expected_generation: u64) -> Result<bool> {
+        let Some(page_id) = self.next_empty_leaf_candidate(expected_generation)? else {
+            return Ok(false);
+        };
+        self.merge_empty_leaf(page_id, expected_generation)
+    }
+
+    /// Find the first merge-eligible empty leaf in sibling-chain order,
+    /// skipping leaves that fail any merge precondition (e.g. missing
+    /// allocation provenance or a single-entry parent) so they cannot
+    /// head-of-line block later mergeable leaves.
+    fn next_empty_leaf_candidate(&self, expected_generation: u64) -> Result<Option<PageId>> {
+        let (root_page, _, current_generation) = root_from_meta(&self.buffer_pool, self.meta_page)?;
+        if current_generation != expected_generation {
+            return Ok(None);
+        }
+        let leftmost = self
+            .descend_to_leaf_from(
+                root_page,
+                &[],
+                &Tid {
+                    page_id: PageId::INVALID,
+                    slot_id: 0,
+                },
+            )?
+            .0;
+        let mut current = leftmost;
+        let mut hops = 0usize;
+        loop {
+            let (count, next, flags) = {
+                let guard = self.buffer_pool.pin(current)?;
+                let page = as_page(&guard);
+                (
+                    SlottedPage::slot_count(page),
+                    BtreePage::next(page)?,
+                    BtreePage::flags(page)?,
+                )
+            };
+            if count == 0
+                && current != root_page
+                && flags & (BTREE_FLAG_SPLIT_INCOMPLETE | BTREE_FLAG_DELETED) == 0
+                && self
+                    .plan_empty_leaf_merge(current, expected_generation)?
+                    .is_some()
+            {
+                return Ok(Some(current));
+            }
+            if next == PageId::INVALID {
+                return Ok(None);
+            }
+            current = next;
+            hops += 1;
+            if hops > MAX_CHAIN_HOPS {
+                return Err(BTreeError::Corrupted(
+                    "leaf sibling chain exceeds hop bound".to_string(),
+                ));
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // Structural validation (tests / diagnostics)
     // ------------------------------------------------------------------
@@ -3010,7 +3979,7 @@ impl BTreeIndex {
         // the handle's cached root may have been promoted by ANOTHER
         // handle, and validating from a demoted root would check only a
         // subtree and misreport Corrupted on a healthy tree.
-        let (root_page, tree_level) = root_from_meta(&self.buffer_pool, self.meta_page)?;
+        let (root_page, tree_level, _) = root_from_meta(&self.buffer_pool, self.meta_page)?;
         // An empty index (root leaf with no entries, e.g. right after
         // `create` or a bulk load of zero rows) is trivially valid.
         let root_slot_count = {
@@ -3317,6 +4286,46 @@ fn leaf_insert_slot(page: &[u8; PAGE_SIZE], key: &[u8], tid: &Tid) -> Result<u16
     Ok(pos as u16)
 }
 
+/// Outcome of following a leaf's `prev` hints: see
+/// [`BTreeIndex::walk_prev_hints`].
+enum HintWalk {
+    /// A page left of the target satisfied the predicate.
+    Found(PageId),
+    /// The hints led to the chain head: no page left of the target does.
+    Head,
+    /// A hint could not be verified and must not be trusted.
+    Stale,
+}
+
+/// A level-1 page's downlink to a leaf: see
+/// [`BTreeIndex::leaf_downlink`].
+struct LeafDownlink {
+    /// The level-1 pages from the chain head up to the page holding the
+    /// downlink.
+    parents: Vec<PageId>,
+    slot: u16,
+}
+
+impl LeafDownlink {
+    fn parent(&self) -> PageId {
+        *self
+            .parents
+            .last()
+            .expect("the downlink's parent is recorded")
+    }
+}
+
+/// Slot of the internal page whose downlink names `child`, if any.
+fn internal_slot_pointing_at(page: &[u8; PAGE_SIZE], child: PageId) -> Result<Option<u16>> {
+    for slot in 0..SlottedPage::slot_count(page) as u16 {
+        let (_, page_id) = page::decode_internal_entry(entry_bytes(page, slot)?)?;
+        if page_id == child {
+            return Ok(Some(slot));
+        }
+    }
+    Ok(None)
+}
+
 /// Count one whole-insert restart; fail with [`BTreeError::Unsupported`]
 /// once `max_restarts` is exhausted (see `MAX_INSERT_RESTARTS` and the
 /// module doc's restart section).
@@ -3337,7 +4346,11 @@ fn restart_or_fail(restarts: &mut usize, max_restarts: usize) -> Result<()> {
 
 /// Binary search on an internal page: first slot whose entry is
 /// `>= (key, child)` in full `(key, child_page_id)` order.
-fn internal_lower_bound(page: &[u8; PAGE_SIZE], key: &[u8], child: PageId) -> Result<usize> {
+pub(crate) fn internal_lower_bound(
+    page: &[u8; PAGE_SIZE],
+    key: &[u8],
+    child: PageId,
+) -> Result<usize> {
     let count = SlottedPage::slot_count(page);
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
@@ -3534,9 +4547,10 @@ fn as_page<'g>(guard: &'g PageGuard<'_>) -> &'g [u8; PAGE_SIZE] {
     guard.page().try_into().expect("frame is PAGE_SIZE")
 }
 
-/// Read the current `(root_page, tree_level)` from the meta page's last
-/// record (shared by `open`, `refresh_root_from_meta`, and `validate`).
-fn root_from_meta(pool: &BufferPool, meta_page: PageId) -> Result<(PageId, u8)> {
+/// Read the current `(root_page, tree_level, relation_generation)` from the
+/// meta page's last record (shared by `open`, `refresh_root_from_meta`, and
+/// `validate`). Legacy records decode with generation zero.
+fn root_from_meta(pool: &BufferPool, meta_page: PageId) -> Result<(PageId, u8, u64)> {
     let guard = pool.pin(meta_page)?;
     let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
     let slot_count = SlottedPage::slot_count(page);
@@ -3552,13 +4566,142 @@ fn root_from_meta(pool: &BufferPool, meta_page: PageId) -> Result<(PageId, u8)> 
     }
     let bytes = SlottedPage::tuple(page, (slot_count - 1) as u16)?
         .ok_or_else(|| BTreeError::Corrupted(format!("meta page {meta_page} slot unreadable")))?;
-    let (root_page, tree_level) = page::decode_meta_record(bytes)?;
+    let (root_page, tree_level, relation_generation) =
+        page::decode_meta_record_with_generation(bytes)?;
     if tree_level > 0x0F {
         return Err(BTreeError::Corrupted(format!(
             "meta page {meta_page} records tree level {tree_level}"
         )));
     }
-    Ok((root_page, tree_level as u8))
+    Ok((root_page, tree_level as u8, relation_generation))
+}
+
+/// Validated plan for unlinking one empty non-root leaf.
+struct EmptyLeafMergePlan {
+    root_page: PageId,
+    tree_level: u8,
+    current_generation: u64,
+    page_generation: u64,
+    prev: PageId,
+    next: PageId,
+    parent: PageId,
+    parent_slot: u16,
+}
+
+/// Meta state needed by generation-checked GC and redo.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GcRelationMeta {
+    pub(crate) page_id: PageId,
+    pub(crate) root_page: PageId,
+    pub(crate) tree_level: u16,
+    pub(crate) generation: u64,
+}
+
+/// Inspect a single candidate meta page and verify it currently belongs to
+/// `relation_oid` and is not on the allocator's freelist.
+pub(crate) fn read_relation_meta_at(
+    pool: &BufferPool,
+    page_allocator: &Mutex<PageAllocator>,
+    page_id: PageId,
+    relation_oid: Oid,
+) -> Result<Option<GcRelationMeta>> {
+    if page_id == PageId::INVALID || page_allocator.lock().freelist().contains(&page_id) {
+        return Ok(None);
+    }
+    let guard = match pool.pin(page_id) {
+        Ok(guard) => guard,
+        Err(_) => return Ok(None),
+    };
+    let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+    if BtreePage::flags(page).unwrap_or(u8::MAX) != 0 {
+        return Ok(None);
+    }
+    let count = SlottedPage::slot_count(page);
+    if count == 0 {
+        return Ok(None);
+    }
+    let Ok(bytes) = entry_bytes(page, (count - 1) as u16) else {
+        return Ok(None);
+    };
+    let Ok((root_page, tree_level, generation, owner)) = page::decode_meta_record_with_owner(bytes)
+    else {
+        return Ok(None);
+    };
+    if owner != relation_oid {
+        return Ok(None);
+    }
+    Ok(Some(GcRelationMeta {
+        page_id,
+        root_page,
+        tree_level,
+        generation,
+    }))
+}
+
+/// Locate the latest live meta record for `relation_oid` by scanning allocated
+/// non-freelist pages. Owner identity, not PageId order, determines the match.
+pub(crate) fn read_relation_meta_for_gc(
+    pool: &BufferPool,
+    page_allocator: &Mutex<PageAllocator>,
+    relation_oid: Oid,
+) -> Result<Option<GcRelationMeta>> {
+    let (max_pid, free_set): (u64, std::collections::HashSet<PageId>) = {
+        let pa = page_allocator.lock();
+        (pa.next_page_id().0, pa.freelist().iter().copied().collect())
+    };
+    for pid in 1..max_pid {
+        let page_id = PageId(pid);
+        if free_set.contains(&page_id) {
+            continue;
+        }
+        let guard = match pool.pin(page_id) {
+            Ok(guard) => guard,
+            Err(_) => continue,
+        };
+        let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+        if BtreePage::flags(page).unwrap_or(u8::MAX) != 0 {
+            continue;
+        }
+        let count = SlottedPage::slot_count(page);
+        if count == 0 {
+            continue;
+        }
+        let Ok(bytes) = entry_bytes(page, (count - 1) as u16) else {
+            continue;
+        };
+        let Ok((root_page, tree_level, generation, owner)) =
+            page::decode_meta_record_with_owner(bytes)
+        else {
+            continue;
+        };
+        if owner == relation_oid {
+            return Ok(Some(GcRelationMeta {
+                page_id,
+                root_page,
+                tree_level,
+                generation,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Replace a relation's latest meta generation directly at its known meta page
+/// during GC or redo, without rescanning allocated pages.
+pub(crate) fn write_relation_generation_at(
+    pool: &BufferPool,
+    meta: GcRelationMeta,
+    relation_oid: Oid,
+    generation: u64,
+    lsn: Lsn,
+) -> Result<()> {
+    let mut guard = pool.pin_mut(meta.page_id)?;
+    let page = as_page_mut(&mut guard);
+    let bytes =
+        page::encode_meta_record_v2(meta.root_page, meta.tree_level, generation, relation_oid);
+    BTreeIndex::replace_latest_meta_record(page, &bytes)?;
+    stamp_pd_lsn(page, lsn);
+    Ok(())
 }
 
 /// Reinterpret a write guard's page bytes as a fixed-size page array.
@@ -3580,6 +4723,31 @@ pub(crate) fn log_page_init(
     let image = page.to_vec();
     let lsn = wal_writer.append(WalRecord::full_page_image(page_id, image)?)?;
     stamp_pd_lsn(page, lsn);
+    Ok(())
+}
+
+/// Drop the downlink at `slot`. When it was the page's first entry, its
+/// separator is handed to the entry that takes its place: the right sibling
+/// extends its range to the page's low bound.
+///
+/// Without that hand-over the remaining first entry keeps a key above the
+/// removed range, and every probe inside the range looks like a stale
+/// separator gap to the write descent, which refuses it (insert restarts
+/// until its budget is exhausted). The leftmost internal page's slot 0 is the
+/// empty `-infinity` sentinel and is never removed.
+pub(crate) fn remove_downlink(page: &mut [u8; PAGE_SIZE], slot: u16) -> Result<()> {
+    let (removed_key, _) = page::decode_internal_entry(entry_bytes(page, slot)?)?;
+    let removed_key = removed_key.to_vec();
+    BtreePage::remove_entry_at(page, slot)?;
+    BtreePage::compact(page)?;
+    if slot == 0 && !removed_key.is_empty() && SlottedPage::slot_count(page) > 0 {
+        let (_, child) = page::decode_internal_entry(entry_bytes(page, 0)?)?;
+        let entry = page::encode_internal_entry(&removed_key, child);
+        // Remove first so the rewrite always fits (it replaces two entries).
+        BtreePage::remove_entry_at(page, 0)?;
+        BtreePage::insert_entry_at(page, 0, &entry)?;
+        BtreePage::compact(page)?;
+    }
     Ok(())
 }
 
@@ -4196,8 +5364,25 @@ pub(crate) fn apply_split_clr(
         let page: &mut [u8; PAGE_SIZE] = as_page_mut(&mut guard);
         if page_pd_lsn(page) < lsn {
             let slot = SlottedPage::slot_count(page) as u16;
-            let meta_bytes = page::encode_meta_record(rec.new_root_page, (rec.level + 1) as u16);
-            BtreePage::insert_entry_at(page, slot, &meta_bytes)?;
+            let (generation, relation_oid) = if slot == 0 {
+                (0, Oid::INVALID)
+            } else {
+                let bytes = SlottedPage::tuple(page, slot - 1)?.ok_or_else(|| {
+                    BTreeError::Corrupted("meta page slot unreadable during CLR".to_string())
+                })?;
+                let (_, _, generation, relation_oid) = page::decode_meta_record_with_owner(bytes)?;
+                (generation, relation_oid)
+            };
+            let next_generation = generation.checked_add(1).ok_or_else(|| {
+                BTreeError::Corrupted("relation generation overflow during CLR".to_string())
+            })?;
+            let meta_bytes = page::encode_meta_record_v2(
+                rec.new_root_page,
+                (rec.level + 1) as u16,
+                next_generation,
+                relation_oid,
+            );
+            BTreeIndex::replace_latest_meta_record(page, &meta_bytes)?;
             stamp_pd_lsn(page, lsn);
         }
     }

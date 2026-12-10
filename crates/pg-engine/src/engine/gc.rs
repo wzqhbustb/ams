@@ -36,9 +36,15 @@ struct GcWorkItem {
     retry_after: Option<Instant>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct GcFailedWork {
     error: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct GcDropUndo {
+    failed: Option<GcFailedWork>,
+    last_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -88,17 +94,59 @@ impl Drop for WorkerBatchGuard {
         let mut state = self.inner.state.lock();
         state.processing = state.processing.saturating_sub(1);
         let oid = work.relation.rel_oid;
-        state
-            .last_errors
-            .insert(oid, "GC worker exited during a batch".to_string());
-        state.queue.remove(&oid);
-        state.failed.insert(
-            oid,
-            GcFailedWork {
-                error: "GC worker exited during a batch".to_string(),
-            },
-        );
+        if !GcCoordinator::settle(&mut state, oid) {
+            state
+                .last_errors
+                .insert(oid, "GC worker exited during a batch".to_string());
+            state.queue.remove(&oid);
+            state.failed.insert(
+                oid,
+                GcFailedWork {
+                    error: "GC worker exited during a batch".to_string(),
+                },
+            );
+        }
         self.inner.cv.notify_all();
+    }
+}
+
+const GC_DROP_REASON: &str = "relation dropped; GC is permanently quarantined";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_GC_BATCH_HOOK: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Seed the heap relation-generation map from the last checkpoint's snapshot.
+///
+/// Runs before storage recovery, whose `GcGenerationUpdate` replay merges the
+/// same way (higher generation wins), so the snapshot may legitimately be
+/// newer than the replay window's start. A missing file simply means no
+/// checkpoint has run yet. A corrupt file is logged and skipped: WAL replay
+/// still restores every generation inside the window, and no GC work item
+/// survives a restart, so a lower generation is safe — only monotonicity
+/// across the restart is lost.
+pub(crate) fn load_heap_generations(
+    data_dir: &std::path::Path,
+    generations: &Arc<std::sync::Mutex<std::collections::HashMap<Oid, u64>>>,
+) {
+    let path = pg_storage::freelist_meta::HeapGenerationsMeta::path(data_dir);
+    match pg_storage::freelist_meta::HeapGenerationsMeta::read(&path) {
+        Ok(snapshot) => {
+            let mut map = generations.lock().expect("heap generation map poisoned");
+            for (rel_oid, generation) in snapshot.entries {
+                map.entry(rel_oid)
+                    .and_modify(|current| *current = (*current).max(generation))
+                    .or_insert(generation);
+            }
+        }
+        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            %error,
+            path = %path.display(),
+            "heap-generations snapshot is unreadable; restoring generations from WAL only"
+        ),
     }
 }
 
@@ -110,6 +158,11 @@ struct GcState {
     processing: usize,
     manual_active: bool,
     shutting_down: bool,
+    /// Per relation, how many of its dequeued batches have not been settled.
+    in_flight: BTreeMap<Oid, usize>,
+    /// Dropped relations whose state is erased once no batch of theirs is in
+    /// flight any more.
+    forget_when_settled: BTreeSet<Oid>,
 }
 
 #[derive(Debug)]
@@ -142,6 +195,106 @@ impl GcCoordinator {
                 max_estimated_bytes,
             }),
         }
+    }
+
+    /// Quarantine a relation being dropped until its physical cleanup is
+    /// complete ([`Self::forget_relation`]). The table lock acquired by DROP
+    /// then drains the current batch, while no new work can be queued.
+    pub(crate) fn cancel_relation(&self, relation_oid: Oid) -> GcDropUndo {
+        let mut state = self.inner.state.lock();
+        let undo = GcDropUndo {
+            failed: state.failed.get(&relation_oid).cloned(),
+            last_error: state.last_errors.get(&relation_oid).cloned(),
+        };
+        state.queue.remove(&relation_oid);
+        state
+            .last_errors
+            .insert(relation_oid, GC_DROP_REASON.to_string());
+        state.failed.insert(
+            relation_oid,
+            GcFailedWork {
+                error: GC_DROP_REASON.to_string(),
+            },
+        );
+        self.inner.cv.notify_all();
+        undo
+    }
+
+    /// Undo only DROP's own quarantine when its catalog operation fails and
+    /// the relation is still live. Pre-existing permanent failures stay intact.
+    pub(crate) fn restore_relation(&self, relation_oid: Oid, undo: GcDropUndo) {
+        let mut state = self.inner.state.lock();
+        let is_drop = state
+            .failed
+            .get(&relation_oid)
+            .is_some_and(|failed| failed.error == GC_DROP_REASON);
+        if is_drop {
+            match undo.failed {
+                Some(failed) if failed.error != GC_DROP_REASON => {
+                    state.failed.insert(relation_oid, failed);
+                }
+                _ => {
+                    state.failed.remove(&relation_oid);
+                }
+            }
+            match undo.last_error {
+                Some(error) if error != GC_DROP_REASON => {
+                    state.last_errors.insert(relation_oid, error);
+                }
+                _ => {
+                    state.last_errors.remove(&relation_oid);
+                }
+            }
+        }
+        self.inner.cv.notify_all();
+    }
+
+    /// The physical cleanup of a dropped relation is complete. The relation
+    /// is gone from every registry and its OID is never reused, so nothing
+    /// can queue work for it again and its quarantine entry has nothing left
+    /// to block: erase it instead of keeping one entry per dropped relation
+    /// for the life of the engine.
+    ///
+    /// A batch dequeued before [`Self::cancel_relation`] may still be running
+    /// past its table lock. Until it settles the quarantine stays, because it
+    /// is what keeps that batch from requeueing a cursor or re-quarantining
+    /// the relation; the entries go when the batch does.
+    pub(crate) fn forget_relation(&self, relation_oid: Oid) {
+        let mut state = self.inner.state.lock();
+        if state.in_flight.contains_key(&relation_oid) {
+            state.forget_when_settled.insert(relation_oid);
+        } else {
+            Self::erase(&mut state, relation_oid);
+        }
+        self.inner.cv.notify_all();
+    }
+
+    fn erase(state: &mut GcState, relation_oid: Oid) {
+        state.forget_when_settled.remove(&relation_oid);
+        state.queue.remove(&relation_oid);
+        state.failed.remove(&relation_oid);
+        state.last_errors.remove(&relation_oid);
+    }
+
+    /// A dequeued batch of `relation_oid` has been settled. Returns true when
+    /// a DROP of the relation was waiting for exactly that: the relation's
+    /// state is erased here and the batch's outcome must be dropped.
+    fn settle(state: &mut GcState, relation_oid: Oid) -> bool {
+        if let Some(batches) = state.in_flight.get_mut(&relation_oid) {
+            *batches = batches.saturating_sub(1);
+            if *batches == 0 {
+                state.in_flight.remove(&relation_oid);
+            }
+        }
+        // While another batch of the relation is still in flight the
+        // quarantine stays, for the reason in [`Self::forget_relation`].
+        if state.forget_when_settled.contains(&relation_oid)
+            && !state.in_flight.contains_key(&relation_oid)
+        {
+            Self::erase(state, relation_oid);
+            return true;
+        }
+        false
     }
 
     fn queue_relation(&self, relation: GcRelation, table: String, horizon: TxnId, reset: bool) {
@@ -195,8 +348,9 @@ impl GcCoordinator {
             .find(|(_, item)| item.retry_after.is_none_or(|deadline| deadline <= now))
             .map(|(oid, _)| *oid);
         let work = oid.and_then(|oid| state.queue.remove(&oid));
-        if work.is_some() {
+        if let Some(work) = &work {
             state.processing += 1;
+            *state.in_flight.entry(work.relation.rel_oid).or_default() += 1;
         }
         work
     }
@@ -204,6 +358,12 @@ impl GcCoordinator {
     fn finish_work(&self, work: GcWorkItem, next_page: Option<PageId>, error: Option<EngineError>) {
         let mut state = self.inner.state.lock();
         state.processing = state.processing.saturating_sub(1);
+        if Self::settle(&mut state, work.relation.rel_oid) {
+            // The relation was dropped while this batch was in flight. Its
+            // cursor, and any error naming it, belong to nothing now.
+            self.inner.cv.notify_all();
+            return;
+        }
         if let Some(error) = error {
             let oid = work.relation.rel_oid;
             let message = error.to_string();
@@ -237,6 +397,10 @@ impl GcCoordinator {
 
     fn requeue(state: &mut GcState, work: GcWorkItem) {
         let oid = work.relation.rel_oid;
+        if state.failed.contains_key(&oid) {
+            // DROP may quarantine a relation while its last batch is in flight.
+            return;
+        }
         // A request queued while this batch was in flight is newer. Keep its
         // complete horizon, cursor, and retry state: its horizon was captured
         // after the in-flight request and execute_gc_work already clamps it to
@@ -248,9 +412,10 @@ impl GcCoordinator {
         self.finish_work(work, None, Some(error));
     }
 
-    fn discard_work(&self, _work: GcWorkItem) {
+    fn discard_work(&self, work: GcWorkItem) {
         let mut state = self.inner.state.lock();
         state.processing = state.processing.saturating_sub(1);
+        Self::settle(&mut state, work.relation.rel_oid);
         self.inner.cv.notify_all();
     }
 
@@ -455,6 +620,32 @@ impl Engine {
         Ok(())
     }
 
+    /// Runs right after a batch released its table lock and before it is
+    /// settled. Test-only: it is the one moment a DROP can complete in.
+    #[cfg(test)]
+    fn run_after_gc_batch_hook(&self) {
+        AFTER_GC_BATCH_HOOK.with(|hook| {
+            if let Some(hook) = hook.get() {
+                hook();
+            }
+        });
+    }
+
+    /// Queue work for a relation without consulting any registry. Test-only:
+    /// it builds the stale items that a real coordinator never queues.
+    #[cfg(test)]
+    pub(crate) fn queue_gc_for_test(&self, relation_oid: Oid, first_page: PageId, table: &str) {
+        self.gc.queue_relation(
+            GcRelation {
+                rel_oid: relation_oid,
+                first_page,
+            },
+            table.to_string(),
+            self.oldest_snapshot_xmin(),
+            true,
+        );
+    }
+
     /// Run one complete synchronous GC cycle over every live relation.
     pub fn gc_once(&self) -> Result<GcStats> {
         let _execute = self.gc.inner.execute.lock();
@@ -527,20 +718,31 @@ impl Engine {
 
     fn execute_gc_work(&self, item: GcWorkItem, interruptible: bool) -> Result<GcBatchOutcome> {
         let table = item.table.clone();
+        let relation_oid = item.relation.rel_oid;
         let (next_page, mut stats) = self.auto_commit_with_pre(
             |xid| self.lock_gc_table_entry(xid, &table, interruptible),
             |_snap, entry| {
+                // Work is keyed by relation OID but locked by name. A batch
+                // dequeued before its relation was dropped can outlive it
+                // and find a new relation under the same name: it must not
+                // run with that relation's entry and its own stale cursor.
+                if entry.oid != relation_oid {
+                    return Err(EngineError::TableNotFound(table.clone()));
+                }
                 // The lock is now held and the snapshot has only just been
                 // registered. Use this fresh horizon directly; the queue item's
                 // older horizon would hide deletes committed during the wait.
                 let horizon = self.oldest_snapshot_xmin();
-                let participant = EngineGcParticipant {
+                let base_generation = self.heap.relation_generation(entry.oid);
+                let mut participant = EngineGcParticipant {
                     engine: self,
                     entry,
                     horizon,
-                    base_generation: 0,
+                    base_generation,
+                    generations: BTreeMap::new(),
                     next_page: item.next_page,
                 };
+                participant.generations = participant.btree_generations()?;
                 let (work, resume_after) = participant.collect()?;
                 let resume_after = if work.next_page.is_some() {
                     resume_after
@@ -551,6 +753,10 @@ impl Engine {
                 Ok((resume_after, stats))
             },
         )?;
+        // The table lock is gone and the batch is not settled yet: the only
+        // moment at which a DROP can complete while a batch is in flight.
+        #[cfg(test)]
+        self.run_after_gc_batch_hook();
         let error = if next_page.is_some() {
             // Inverted refresh is needed only after the final heap batch;
             // intermediate batches do not pay an extra WAL flush.
@@ -599,6 +805,8 @@ fn add_gc_stats(total: &mut GcStats, stats: GcStats) {
     total.heap_pages_compacted += stats.heap_pages_compacted;
     total.heap_pages_merged += stats.heap_pages_merged;
     total.heap_pages_freed += stats.heap_pages_freed;
+    total.btree_pages_merged += stats.btree_pages_merged;
+    total.btree_pages_freed += stats.btree_pages_freed;
     total.toast_chunks_reclaimed += stats.toast_chunks_reclaimed;
     total.segment_files_removed += stats.segment_files_removed;
     total.work_items += stats.work_items;
@@ -609,6 +817,9 @@ struct EngineGcParticipant<'a> {
     entry: TableEntry,
     horizon: TxnId,
     base_generation: u64,
+    /// Collect-time structural generation of each B+Tree relation. These are
+    /// independent of the table's heap horizon and must not be conflated.
+    generations: BTreeMap<Oid, u64>,
     next_page: Option<PageId>,
 }
 
@@ -727,6 +938,7 @@ impl EngineGcParticipant<'_> {
         stats.heap_pages_compacted = reclaim_stats.compacted_pages as u64;
         stats.heap_pages_freed = reclaim_stats.freed_pages as u64;
         stats.heap_pages_merged = reclaim_stats.freed_pages as u64;
+        self.merge_btree_pages(&mut stats)?;
 
         if work.next_page.is_none() && (self.next_page.is_some() || !dead.is_empty()) {
             // The final batch can contain only clean pages after earlier
@@ -852,6 +1064,53 @@ impl EngineGcParticipant<'_> {
                         btree.compact_page(page_id)?;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn btree_generations(&self) -> Result<BTreeMap<Oid, u64>> {
+        let mut generations = BTreeMap::new();
+        for (index, _) in self.engine.indexes_of(&self.entry) {
+            match index.kind {
+                AmKind::BTree | AmKind::Graph => {
+                    let btree = self.engine.open_btree(&index)?;
+                    generations.insert(index.index_oid, btree.relation_generation());
+                }
+                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                    if let Some(map) = self.engine.open_hnsw_map(index.index_oid)? {
+                        generations.insert(index.index_oid, map.relation_generation());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(generations)
+    }
+
+    /// Merge at most one empty leaf per B+Tree relation and account for the
+    /// corresponding PageFreeV2. A generation mismatch simply skips this round.
+    fn merge_btree_pages(&self, stats: &mut GcStats) -> Result<()> {
+        for (index, _) in self.engine.indexes_of(&self.entry) {
+            let Some(expected) = self.generations.get(&index.index_oid).copied() else {
+                continue;
+            };
+            let merged = match index.kind {
+                AmKind::BTree | AmKind::Graph => {
+                    let mut btree = self.engine.open_btree(&index)?;
+                    btree.merge_next_empty_leaf(expected)?
+                }
+                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                    let Some(mut map) = self.engine.open_hnsw_map(index.index_oid)? else {
+                        continue;
+                    };
+                    map.merge_next_empty_leaf(expected)?
+                }
+                _ => false,
+            };
+            if merged {
+                stats.btree_pages_merged += 1;
+                stats.btree_pages_freed += 1;
             }
         }
         Ok(())
@@ -994,6 +1253,122 @@ mod tests {
         assert_eq!(state.last_errors.len(), 1);
         drop(state);
         assert!(coordinator.is_idle());
+    }
+
+    #[test]
+    fn drop_quarantine_discards_in_flight_requeue() {
+        let coordinator = GcCoordinator::new(1, 1);
+        let item = work();
+        coordinator.queue_relation(item.relation, item.table.clone(), TxnId(9), true);
+        let in_flight = coordinator.next_work(true).unwrap();
+        coordinator.cancel_relation(Oid(42));
+        coordinator.finish_work(in_flight, Some(PageId(8)), None);
+
+        let state = coordinator.inner.state.lock();
+        assert!(state.queue.is_empty());
+        assert!(state.failed.contains_key(&Oid(42)));
+        assert_eq!(state.processing, 0);
+        drop(state);
+        assert!(coordinator.is_idle());
+    }
+
+    /// A DROP that completes while a batch of its relation is in flight
+    /// erases nothing yet: the quarantine is what makes that batch settle
+    /// without requeueing its cursor. Everything goes when the batch settles.
+    #[test]
+    fn forget_waits_for_the_in_flight_batch_and_erases_on_settle() {
+        let coordinator = GcCoordinator::new(1, 1);
+        let item = work();
+        coordinator.queue_relation(item.relation, item.table.clone(), TxnId(9), true);
+        let in_flight = coordinator.next_work(true).unwrap();
+        coordinator.cancel_relation(Oid(42));
+        coordinator.forget_relation(Oid(42));
+        {
+            let state = coordinator.inner.state.lock();
+            assert!(
+                state.failed.contains_key(&Oid(42)),
+                "the quarantine must outlast the batch"
+            );
+            assert!(state.forget_when_settled.contains(&Oid(42)));
+        }
+        coordinator.finish_work(in_flight, Some(PageId(8)), None);
+        {
+            let state = coordinator.inner.state.lock();
+            assert!(state.queue.is_empty(), "the stale cursor was requeued");
+            assert!(state.failed.is_empty());
+            assert!(state.last_errors.is_empty());
+            assert!(state.forget_when_settled.is_empty());
+            assert!(!state.in_flight.contains_key(&Oid(42)));
+        }
+        assert!(coordinator.is_idle());
+    }
+
+    /// The batch a DROP waited for settles with an error: that error must
+    /// not bring the forgotten relation back as quarantined.
+    #[test]
+    fn settled_batch_error_cannot_resurrect_a_forgotten_relation() {
+        let coordinator = GcCoordinator::new(1, 1);
+        let item = work();
+        coordinator.queue_relation(item.relation, item.table.clone(), TxnId(9), true);
+        let in_flight = coordinator.next_work(true).unwrap();
+        coordinator.cancel_relation(Oid(42));
+        coordinator.forget_relation(Oid(42));
+        coordinator.finish_work(
+            in_flight,
+            None,
+            Some(EngineError::BTree(BTreeError::Corrupted(
+                "late error".to_string(),
+            ))),
+        );
+        let state = coordinator.inner.state.lock();
+        assert!(state.failed.is_empty(), "{:?}", state.failed);
+        assert!(state.last_errors.is_empty());
+        assert!(state.queue.is_empty());
+        drop(state);
+        assert!(coordinator.is_idle());
+    }
+
+    /// With no batch of the relation in flight there is nothing to wait for:
+    /// the DROP's quarantine and its queued work go at once.
+    #[test]
+    fn forget_erases_at_once_without_an_in_flight_batch() {
+        let coordinator = GcCoordinator::new(1, 1);
+        coordinator.cancel_relation(Oid(42));
+        coordinator.forget_relation(Oid(42));
+        {
+            let state = coordinator.inner.state.lock();
+            assert!(state.failed.is_empty());
+            assert!(state.last_errors.is_empty());
+            assert!(state.forget_when_settled.is_empty());
+            assert!(state.in_flight.is_empty());
+        }
+        // Nothing of the relation is left to refuse or revive later work.
+        let item = work();
+        coordinator.queue_relation(item.relation, item.table.clone(), TxnId(9), true);
+        assert!(!coordinator.is_idle());
+    }
+
+    #[test]
+    fn failed_drop_restores_preexisting_gc_failure() {
+        let coordinator = GcCoordinator::new(1, 1);
+        coordinator.fail_work(
+            work(),
+            EngineError::BTree(BTreeError::Corrupted("original corruption".to_string())),
+        );
+        let undo = coordinator.cancel_relation(Oid(42));
+        coordinator.restore_relation(Oid(42), undo);
+        {
+            let state = coordinator.inner.state.lock();
+            assert!(state.failed[&Oid(42)].error.contains("original corruption"));
+            assert!(state.last_errors[&Oid(42)].contains("original corruption"));
+        }
+
+        let coordinator = GcCoordinator::new(1, 1);
+        let undo = coordinator.cancel_relation(Oid(42));
+        coordinator.restore_relation(Oid(42), undo);
+        let state = coordinator.inner.state.lock();
+        assert!(!state.failed.contains_key(&Oid(42)));
+        assert!(!state.last_errors.contains_key(&Oid(42)));
     }
 
     #[test]

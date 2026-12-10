@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use crate::config::StorageConfig;
 use crate::error::{Result, StorageError};
-use crate::freelist_meta::FreelistMeta;
+use crate::freelist_meta::{FreelistMeta, PageGenerationsMeta};
 use crate::io::ensure_data_dir;
 use crate::positioned_file::PositionedFile;
 use crate::types::{Lsn, PageId};
@@ -55,6 +55,9 @@ pub struct PageAllocator {
     current_file_len: u64,
     next_page_id: PageId,
     freelist: Vec<PageId>,
+    /// Allocation LSN of the current tenant of each page. Unlike `pd_lsn`,
+    /// this changes only on allocation, never on ordinary DML.
+    allocation_generations: std::collections::HashMap<PageId, u64>,
     page_size: usize,
     /// Set to `true` once WAL replay has been performed. Used by `alloc_page`
     /// to catch callers that forget to replay existing WAL before allocating.
@@ -122,6 +125,7 @@ impl PageAllocator {
             current_file_len,
             next_page_id,
             freelist: Vec::new(),
+            allocation_generations: Default::default(),
             page_size,
             recovery_applied: false,
         })
@@ -174,9 +178,11 @@ impl PageAllocator {
         //      `flush_to` that amortizes every deferred alloc fsync accumulated
         //      during the transaction into one syscall.
         let record = WalRecord::page_alloc(page_id)?;
-        self.wal_writer.append(record)?;
+        let allocation_lsn = self.wal_writer.append(record)?;
 
         // 3. Update allocator state.
+        self.allocation_generations
+            .insert(page_id, allocation_lsn.0);
         if page_id == self.next_page_id {
             self.next_page_id = PageId(self.next_page_id.0 + 1);
         }
@@ -200,6 +206,23 @@ impl PageAllocator {
     /// whatever allocated it. When the free *is* recovered, `apply_page_free`
     /// rebuilds the freelist entry idempotently.
     pub fn free_page(&mut self, page_id: PageId) -> Result<()> {
+        self.check_can_free(page_id)?;
+
+        let record = WalRecord::page_free(page_id)?;
+        self.wal_writer.append(record)?;
+
+        self.allocation_generations.remove(&page_id);
+        self.freelist.push(page_id);
+        Ok(())
+    }
+
+    /// Reject a release the allocator could not honour: the invalid page id,
+    /// a page that was never allocated, or one that is already free.
+    ///
+    /// A caller that logs the `PageFree` record itself and hands the page
+    /// over later through [`Self::apply_page_free`] runs this first, so a
+    /// bad release fails before anything reaches the WAL.
+    pub fn check_can_free(&self, page_id: PageId) -> Result<()> {
         if page_id == PageId::INVALID {
             return Err(StorageError::InvalidOperation(
                 "cannot free PageId::INVALID".to_string(),
@@ -216,11 +239,6 @@ impl PageAllocator {
                 "double-free: page {page_id} is already on the freelist"
             )));
         }
-
-        let record = WalRecord::page_free(page_id)?;
-        self.wal_writer.append(record)?;
-
-        self.freelist.push(page_id);
         Ok(())
     }
 
@@ -257,11 +275,34 @@ impl PageAllocator {
         }
     }
 
+    /// Return a checkpoint-time snapshot of known per-page allocation LSNs.
+    pub fn allocation_generations_snapshot(&self, checkpoint_lsn: Lsn) -> PageGenerationsMeta {
+        let mut entries: Vec<(PageId, u64)> = self
+            .allocation_generations
+            .iter()
+            .map(|(page_id, generation)| (*page_id, *generation))
+            .collect();
+        entries.sort_unstable_by_key(|(page_id, _)| page_id.0);
+        PageGenerationsMeta {
+            checkpoint_lsn,
+            entries,
+        }
+    }
+
     /// Apply a `PageAlloc` record during recovery.
+    ///
+    /// This compatibility wrapper marks the page as having no recoverable
+    /// allocation generation. New recovery callers should use
+    /// [`Self::apply_page_alloc_at`] with the record's actual LSN.
+    pub fn apply_page_alloc(&mut self, page_id: PageId) -> Result<()> {
+        self.apply_page_alloc_at(page_id, 0)
+    }
+
+    /// Apply a `PageAlloc` at `allocation_lsn` during recovery.
     ///
     /// This advances `next_page_id` if necessary and ensures the data file can
     /// hold the allocated page. It does not write a new WAL record.
-    pub fn apply_page_alloc(&mut self, page_id: PageId) -> Result<()> {
+    pub fn apply_page_alloc_at(&mut self, page_id: PageId, allocation_lsn: u64) -> Result<()> {
         debug_assert!(
             page_id.0 > 0,
             "PageAlloc record must not reference PageId::INVALID"
@@ -271,9 +312,22 @@ impl PageAllocator {
         }
         // If the page was previously freed, remove it from the freelist.
         self.freelist.retain(|&id| id != page_id);
+        if allocation_lsn == 0 {
+            self.allocation_generations.remove(&page_id);
+        } else {
+            self.allocation_generations.insert(page_id, allocation_lsn);
+        }
         self.ensure_data_file_capacity(page_id)?;
         self.recovery_applied = true;
         Ok(())
+    }
+
+    /// Return the allocation LSN of the page's current tenant, or `None` when
+    /// no such generation is known. Unknown historical pages must not be
+    /// treated as reusable for structural GC merely because their PageId
+    /// happens to match.
+    pub fn page_generation(&self, page_id: PageId) -> Option<u64> {
+        self.allocation_generations.get(&page_id).copied()
     }
 
     /// Apply a `PageFree` record during recovery.
@@ -285,6 +339,7 @@ impl PageAllocator {
     /// PageFree records) and snapshot/WAL overlap without producing duplicate
     /// freelist entries.
     pub fn apply_page_free(&mut self, page_id: PageId) {
+        self.allocation_generations.remove(&page_id);
         if self.freelist.contains(&page_id) {
             return;
         }
@@ -297,9 +352,31 @@ impl PageAllocator {
     /// Used during recovery to accelerate freelist rebuild: the snapshot
     /// provides the freelist as of `checkpoint_lsn`, and WAL replay from
     /// `checkpoint_lsn` forward applies any subsequent `PageFree` / `PageAlloc`
-    /// records on top.
+    /// records on top. The snapshot has no allocation-generation map, so any
+    /// generations from an earlier baseline are cleared rather than guessed.
     pub fn seed_freelist(&mut self, page_ids: &[PageId]) {
         self.freelist = page_ids.to_vec();
+        self.allocation_generations.clear();
+    }
+
+    /// Seed known allocation generations from a checkpoint snapshot whose
+    /// `checkpoint_lsn` is the superblock's or later. Entries for pages
+    /// currently on the freelist or carrying a zero generation are ignored.
+    ///
+    /// The freelist is copied and sorted once: a linear `contains` per entry
+    /// made a large reopen quadratic in the two sizes.
+    pub fn seed_allocation_generations(&mut self, entries: &[(PageId, u64)]) {
+        self.allocation_generations.clear();
+        let mut free = self.freelist.clone();
+        free.sort_unstable();
+        for &(page_id, generation) in entries {
+            if page_id != PageId::INVALID
+                && generation != 0
+                && free.binary_search(&page_id).is_err()
+            {
+                self.allocation_generations.insert(page_id, generation);
+            }
+        }
     }
 
     /// Return a slice of the current freelist (for tests and diagnostics).
@@ -320,7 +397,7 @@ impl PageAllocator {
                     bincode_config(),
                 )
                 .map_err(|e| StorageError::Serialize(e.to_string()))?;
-                self.apply_page_alloc(rec.page_id)
+                self.apply_page_alloc_at(rec.page_id, record.lsn.0)
             }
             WalRecordType::PageFree => {
                 if crate::wal::record::PageFreeV2Record::decode(&record.payload).is_ok() {
@@ -471,6 +548,38 @@ mod tests {
     }
 
     #[test]
+    fn page_generation_is_allocation_lsn_and_recovers_on_reuse() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp);
+        let wal = Arc::new(WalWriter::open(tmp.path(), &cfg).unwrap());
+        let mut allocator = PageAllocator::open(tmp.path(), &cfg, Arc::clone(&wal)).unwrap();
+
+        let page = allocator.alloc_page().unwrap();
+        assert!(allocator.page_generation(PageId(99)).is_none());
+        let first = allocator.page_generation(page).unwrap();
+        allocator.free_page(page).unwrap();
+        assert!(allocator.page_generation(page).is_none());
+
+        let reused = allocator.alloc_page().unwrap();
+        assert_eq!(reused, page);
+        let second = allocator.page_generation(page).unwrap();
+        assert!(
+            second > first,
+            "reuse must advance the allocation generation"
+        );
+        drop(allocator);
+        drop(wal);
+
+        let wal = Arc::new(WalWriter::open(tmp.path(), &cfg).unwrap());
+        let mut recovered = PageAllocator::open(tmp.path(), &cfg, wal).unwrap();
+        let mut reader = WalReader::open(tmp.path().join("wal"), cfg.wal_segment_size).unwrap();
+        while let Some(record) = reader.next_record().unwrap() {
+            recovered.replay_record(&record).unwrap();
+        }
+        assert_eq!(recovered.page_generation(page), Some(second));
+    }
+
+    #[test]
     fn free_page_rejects_invalid_page_ids() {
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp);
@@ -494,6 +603,7 @@ mod tests {
 
         allocator.apply_page_alloc(PageId(5)).unwrap();
         assert_eq!(allocator.next_page_id(), PageId(6));
+        assert!(allocator.page_generation(PageId(5)).is_none());
 
         let file_len = std::fs::metadata(allocator.data_file_path()).unwrap().len();
         assert!(file_len >= 5 * cfg.page_size() as u64);

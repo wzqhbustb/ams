@@ -37,13 +37,13 @@ use std::process::ExitCode;
 use pg_storage::types::WAL_SEGMENT_SIZE;
 use pg_storage::wal::reader::WalReader;
 use pg_storage::wal::record::{
-    BTreeDeleteRecord, BTreeInsertRecord, BTreePageCleanupRecord, BTreeSplitCLRRecord,
-    BTreeSplitCommitRecord, BTreeSplitCopyRecord, BTreeSplitPrepareRecord, CheckpointEndRecord,
-    FullPageImageRecord, HeapCleanupRecord, HeapDeleteRecord, HeapHotUpdateRecord,
-    HeapInsertRecord, HeapUpdateRecord, HnswDirAppendRecord, HnswDirLinkRecord,
-    HnswMetaUpdateRecord, HnswNodeInitRecord, HnswNodeTombstoneRecord, HnswPublishLiveRecord,
-    HnswSetNeighborsRecord, PageAllocRecord, PageFreeRecord, SequenceAdvanceRecord, TxnAbortRecord,
-    TxnCommitRecord, WalRecord, WalRecordType,
+    BTreeDeleteRecord, BTreeInsertRecord, BTreeMetaUpdateRecord, BTreePageCleanupRecord,
+    BTreeSplitCLRRecord, BTreeSplitCommitRecord, BTreeSplitCopyRecord, BTreeSplitPrepareRecord,
+    CheckpointEndRecord, FullPageImageRecord, GcGenerationUpdateRecord, HeapCleanupRecord,
+    HeapDeleteRecord, HeapHotUpdateRecord, HeapInsertRecord, HeapUpdateRecord, HnswDirAppendRecord,
+    HnswDirLinkRecord, HnswMetaUpdateRecord, HnswNodeInitRecord, HnswNodeTombstoneRecord,
+    HnswPublishLiveRecord, HnswSetNeighborsRecord, PageAllocRecord, PageFreeRecord,
+    SequenceAdvanceRecord, TxnAbortRecord, TxnCommitRecord, WalRecord, WalRecordType,
 };
 
 fn main() -> ExitCode {
@@ -247,6 +247,17 @@ fn payload_fields(record: &WalRecord) -> String {
                 r.base_generation,
                 r.post_unlink_generation
             ),
+            Err(e) => undecodable(p, &e),
+        },
+        WalRecordType::BTreeMetaUpdate => match BTreeMetaUpdateRecord::decode(p) {
+            Ok(r) => format!(
+                "meta={} root={} level={} generation={}",
+                r.meta_page.0, r.root_page_id.0, r.tree_level, r.relation_generation
+            ),
+            Err(e) => undecodable(p, &e),
+        },
+        WalRecordType::GcGenerationUpdate => match GcGenerationUpdateRecord::decode(p) {
+            Ok(r) => format!("relation={} generation={}", r.relation_oid.0, r.generation),
             Err(e) => undecodable(p, &e),
         },
         WalRecordType::FullPageImage => decoded::<FullPageImageRecord>(p, |r| {

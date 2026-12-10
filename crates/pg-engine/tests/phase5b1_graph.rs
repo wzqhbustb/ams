@@ -1017,3 +1017,94 @@ fn graph_concurrent_integrity_failures_leave_no_dangling_items() {
     validate_graph_indexes(&engine);
     engine.shutdown();
 }
+
+#[test]
+fn drop_graph_forgets_gc_and_removes_all_lifecycle_state() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path());
+    engine.exec(None, "CREATE GRAPH memory DIRECTED").unwrap();
+    engine
+        .exec(None, "GRAPH ADD NODE memory 1 PROPERTIES '{}'")
+        .unwrap();
+    engine
+        .exec(None, "GRAPH ADD NODE memory 2 PROPERTIES '{}'")
+        .unwrap();
+    engine
+        .exec(None, "GRAPH ADD EDGE memory 1 2 PROPERTIES '{}'")
+        .unwrap();
+    for id in 3..=256 {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD NODE memory {id} PROPERTIES '{{}}'"),
+            )
+            .unwrap();
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD EDGE memory 1 {id} PROPERTIES '{{}}'"),
+            )
+            .unwrap();
+    }
+    let oid = graph_oid(&engine);
+    let relation = graph_table(&engine);
+    let mut index_pages = std::collections::BTreeSet::new();
+    for entry in engine.indexes() {
+        let index = pg_am_btree::BTreeIndex::open(
+            Arc::clone(engine.storage().buffer_pool()),
+            Arc::clone(engine.storage().wal_writer()),
+            entry.index_oid,
+            entry.meta_page,
+            pg_engine::ColumnType::Bytea,
+        )
+        .unwrap();
+        index_pages.extend(index.relation_pages().unwrap());
+    }
+    assert!(
+        index_pages.len() > 6,
+        "expected split index pages: {index_pages:?}"
+    );
+    engine.drop_graph("memory").unwrap();
+    for page_id in index_pages {
+        assert!(
+            engine
+                .storage()
+                .page_allocator()
+                .lock()
+                .freelist()
+                .contains(&page_id),
+            "dropped graph index page {page_id} was not freed"
+        );
+    }
+    engine
+        .create_sequence(&format!("__graph_{oid}_edges"))
+        .unwrap();
+
+    assert!(matches!(
+        engine.graph_entry("memory"),
+        Err(EngineError::GraphNotFound(_))
+    ));
+    assert!(engine.indexes().is_empty());
+    assert!(matches!(
+        engine.scan(&relation, None),
+        Err(EngineError::TableNotFound(_))
+    ));
+    assert!(!GraphStore::metadata_path(tmp.path(), oid).exists());
+    // The DROP ran to the end of its cleanup: the coordinator holds nothing
+    // of the graph or of its TOAST relation any more.
+    assert!(engine.gc_failed_relations().is_empty());
+    assert!(engine.gc_is_idle());
+
+    engine.shutdown();
+    let engine = open(tmp.path());
+    assert!(matches!(
+        engine.graph_entry("memory"),
+        Err(EngineError::GraphNotFound(_))
+    ));
+    assert!(engine.indexes().is_empty());
+    assert!(!GraphStore::metadata_path(tmp.path(), oid).exists());
+    engine.exec(None, "CREATE GRAPH memory DIRECTED").unwrap();
+    assert_ne!(graph_oid(&engine), oid);
+    validate_graph_indexes(&engine);
+    engine.shutdown();
+}

@@ -285,17 +285,28 @@ fn for_each_touched_page(record: &WalRecord, f: &mut impl FnMut(PageId)) -> Resu
             if off == payload.len() {
                 f(legacy_page);
             } else {
+                // PageFreeV2 redo also relinks the left sibling's `next` and the
+                // right sibling's `prev`, so both belong to the dirty set.
                 let record = crate::wal::record::PageFreeV2Record::decode(payload)?;
                 f(record.page_id);
+                f(record.prev_page_id);
+                if record.next_page_id != PageId::INVALID {
+                    f(record.next_page_id);
+                }
             }
         }
         BTreePageCleanup => {
-            // Parent separator/downlink update and the left sibling whose
-            // next pointer is relinked are both dirty. The payload is small
-            // and bounded, so validation remains inexpensive.
+            // The parent downlink and the target's DELETED marker are modified
+            // by this record. The sibling relink is carried by the PageFreeV2
+            // record that always follows it.
             let record = crate::wal::record::BTreePageCleanupRecord::decode(payload)?;
             f(record.parent_page_id);
             f(record.sibling_page_id);
+            f(record.operation_id.page_id);
+        }
+        BTreeMetaUpdate => {
+            let record = crate::wal::record::BTreeMetaUpdateRecord::decode(payload)?;
+            f(record.meta_page);
         }
         HeapDelete => {
             let mut off = 0;
@@ -852,7 +863,12 @@ mod tests {
                     .encode()
                     .unwrap(),
                 },
-                vec![PageId(22), PageId(19)],
+                vec![PageId(22), PageId(19), PageId(20)],
+            ),
+            (
+                WalRecord::btree_meta_update(crate::types::Oid(42), PageId(25), PageId(26), 2, 9)
+                    .unwrap(),
+                vec![PageId(25)],
             ),
             (
                 WalRecord {
@@ -878,7 +894,7 @@ mod tests {
                     .encode()
                     .unwrap(),
                 },
-                vec![PageId(23)],
+                vec![PageId(23), PageId(22), PageId(24)],
             ),
             // Phase 2 M5 Stage 0: the seven HNSW records. meta_page_id (1) is
             // validation context, never touched; only the node/meta/directory
@@ -976,6 +992,7 @@ mod tests {
             BTreeSplitCopy,
             BTreeSplitCommit,
             BTreePageCleanup,
+            BTreeMetaUpdate,
             HeapHotUpdate,
             BTreeSplitCLR,
             // Phase 2 M5 Stage 0: all seven HNSW records are page-modifying
@@ -1006,6 +1023,7 @@ mod tests {
             SegmentSeal,
             SegmentMerge,
             SequenceAdvance,
+            GcGenerationUpdate,
         ];
 
         let mut all = std::collections::HashSet::new();

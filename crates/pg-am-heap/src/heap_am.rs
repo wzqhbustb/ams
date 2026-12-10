@@ -135,7 +135,8 @@ use pg_storage::page_allocator::PageAllocator;
 use pg_storage::recovery::RedoHandler;
 use pg_storage::sync::Mutex as StorageMutex;
 use pg_storage::types::{Lsn, Oid, PageId, Tid, TxnId, PAGE_SIZE};
-use pg_storage::wal::record::WalRecord;
+use pg_storage::wal::record::{GcGenerationUpdateRecord, HeapCleanupRecord, WalRecord};
+use pg_storage::wal::WalRecordType;
 use pg_storage::wal::WalWriter;
 
 use pg_txn::{is_visible, RowWaiter, Snapshot};
@@ -146,13 +147,106 @@ use crate::access_method::{
 };
 use crate::error::{HeapError, Result};
 use crate::line_pointer::{LpFlags, LINE_POINTER_SIZE};
-use crate::redo::heap_redo_handlers;
+use crate::redo::heap_redo_handlers_with_generations;
 use crate::slotted_page::{SlottedPage, HEAP_SPECIAL_SIZE};
 use crate::toast::ToastRelation;
 use crate::tuple::{
     decode_tuple, Datum, TupleHeader, HEAP_HOT_UPDATED, HEAP_ONLY_TUPLE, HEAP_UPDATED,
     HEAP_XMAX_IS_SHARE, HEAP_XMAX_LOCK_ONLY, TUPLE_HEADER_SIZE,
 };
+
+/// Where an armed test stops the heap page unlink. Compiled only under
+/// `test-hooks`.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlinkStop {
+    BeforeGeneration,
+    BetweenGenerations,
+    BeforeRecords,
+    BetweenRecords,
+    AfterRecords,
+    AfterFree,
+}
+
+// Stage D crash injection for `HeapAM::unlink_and_release_page`, each fired
+// once per arming. Thread-local so parallel tests cannot consume each other's
+// arming; never set outside tests. Compiled only under `test-hooks`.
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// Stop before the relation generation moves on: nothing of the unlink
+    /// is logged.
+    #[doc(hidden)]
+    pub static UNLINK_BEFORE_GENERATION_HOOK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Stop between the two relation generation advances, ahead of the pair:
+    /// the generation moved on once for a release nothing has logged.
+    #[doc(hidden)]
+    pub static UNLINK_BETWEEN_GENERATIONS_HOOK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Stop once the unlink is registered but before either of its WAL
+    /// records: only a checkpoint pair can carry it.
+    #[doc(hidden)]
+    pub static UNLINK_BEFORE_RECORDS_HOOK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Stop between the `HeapCleanup` and the `PageFree`: the page is out of
+    /// its chain and nothing names it but the registration.
+    #[doc(hidden)]
+    pub static UNLINK_BETWEEN_RECORDS_HOOK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Stop once both records are durable but before either takes effect in
+    /// memory.
+    #[doc(hidden)]
+    pub static UNLINK_AFTER_RECORDS_HOOK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+
+    /// Stop after the page reached the allocator but before the operation is
+    /// unregistered. Production never splits the two (they share one
+    /// `page_allocator` lock hold), so this exists to exercise the replay of
+    /// a pair that a checkpoint copied for an already freed page.
+    #[doc(hidden)]
+    pub static UNLINK_AFTER_FREE_HOOK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether this stop of the heap page unlink is armed on the thread, and
+/// disarm it: each fires once per arming. Compiled only under `test-hooks`.
+#[cfg(feature = "test-hooks")]
+fn unlink_stopped_at(stop: UnlinkStop) -> bool {
+    match stop {
+        UnlinkStop::BeforeGeneration => {
+            UNLINK_BEFORE_GENERATION_HOOK.with(|hook| hook.replace(false))
+        }
+        UnlinkStop::BetweenGenerations => {
+            UNLINK_BETWEEN_GENERATIONS_HOOK.with(|hook| hook.replace(false))
+        }
+        UnlinkStop::BeforeRecords => UNLINK_BEFORE_RECORDS_HOOK.with(|hook| hook.replace(false)),
+        UnlinkStop::BetweenRecords => UNLINK_BETWEEN_RECORDS_HOOK.with(|hook| hook.replace(false)),
+        UnlinkStop::AfterRecords => UNLINK_AFTER_RECORDS_HOOK.with(|hook| hook.replace(false)),
+        UnlinkStop::AfterFree => UNLINK_AFTER_FREE_HOOK.with(|hook| hook.replace(false)),
+    }
+}
+
+/// The error an armed [`UnlinkStop`] returns. From `BeforeRecords` on the
+/// registration is kept, so a checkpoint the test runs next copies the pair.
+/// Compiled only under `test-hooks`.
+#[cfg(feature = "test-hooks")]
+fn unlink_injected_crash(stop: UnlinkStop) -> HeapError {
+    let point = match stop {
+        UnlinkStop::BeforeGeneration => "before the relation generation moves on",
+        UnlinkStop::BetweenGenerations => "between the two relation generation advances",
+        UnlinkStop::BeforeRecords => "before the HeapCleanup",
+        UnlinkStop::BetweenRecords => "between the HeapCleanup and the PageFree",
+        UnlinkStop::AfterRecords => "after the PageFree",
+        UnlinkStop::AfterFree => "after the page release",
+    };
+    HeapError::Storage(pg_storage::error::StorageError::InvalidOperation(format!(
+        "injected crash {point} of a heap page unlink"
+    )))
+}
 
 /// Largest tuple that can ever fit on a heap page (page minus special space,
 /// header, and one LP).
@@ -178,6 +272,7 @@ pub struct HeapAM {
     /// from the same tail. Only extenders take this lock, and never while
     /// holding a page latch, so it cannot deadlock with the update path
     /// (which takes page latches but never this lock).
+    generations: Arc<Mutex<HashMap<Oid, u64>>>,
     extend_lock: Mutex<()>,
     /// Row-lock wait capability for the §9.1 5-step protocol (M2c Stage P),
     /// installed by the engine via [`Self::set_row_waiter`]. `None` keeps
@@ -221,6 +316,7 @@ impl HeapAM {
             buffer_pool,
             wal_writer,
             pages: Mutex::new(HashMap::new()),
+            generations: Arc::new(Mutex::new(HashMap::new())),
             extend_lock: Mutex::new(()),
             row_waiter: None,
             share_locks: Mutex::new(HashMap::new()),
@@ -229,6 +325,12 @@ impl HeapAM {
             physical_detoast_scans: AtomicU64::new(0),
             page_allocator: None,
         }
+    }
+
+    /// Use the same recovered generation map as the heap redo handlers.
+    pub fn with_generation_state(mut self, generations: Arc<Mutex<HashMap<Oid, u64>>>) -> Self {
+        self.generations = generations;
+        self
     }
 
     /// Install the row-lock wait capability (M2c Stage P). Called once by
@@ -424,7 +526,71 @@ impl HeapAM {
             .lock()
             .expect("heap page map poisoned")
             .insert(rel_oid, vec![page_id]);
+        self.advance_relation_generation(rel_oid)?;
         Ok(page_id)
+    }
+
+    /// Return the relation's current structural generation, or zero when no
+    /// structural change has been recorded yet.
+    pub fn relation_generation(&self, rel_oid: Oid) -> u64 {
+        self.generations
+            .lock()
+            .expect("heap generation map poisoned")
+            .get(&rel_oid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Share the generation map with the recovery handler so reopen restores
+    /// exactly the same state used by online GC.
+    pub fn generation_state(&self) -> Arc<Mutex<HashMap<Oid, u64>>> {
+        Arc::clone(&self.generations)
+    }
+
+    /// Publish the next relation generation and make it recoverable through
+    /// `GcGenerationUpdate` WAL replay and the checkpoint's generation
+    /// snapshot.
+    ///
+    /// The map lock is held across the WAL append and the publish. A
+    /// checkpoint samples the map under the same lock AFTER reserving its
+    /// begin LSN, so every advance is either fully inside the snapshot or has
+    /// its WAL record after the redo point — it can never fall between the two
+    /// and be lost when the old segment is recycled.
+    pub fn advance_relation_generation(&self, rel_oid: Oid) -> Result<u64> {
+        let mut generations = self
+            .generations
+            .lock()
+            .expect("heap generation map poisoned");
+        let next = generations
+            .get(&rel_oid)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                HeapError::Corrupted(format!("relation generation overflow for {rel_oid}"))
+            })?;
+        self.wal_writer
+            .append(WalRecord::gc_generation_update(rel_oid, next)?)?;
+        generations.insert(rel_oid, next);
+        Ok(next)
+    }
+
+    /// Rebuild one generation mapping during WAL replay. Other record types
+    /// are deliberately ignored, so this is safe to call for every record.
+    pub fn replay_generation_record(&self, record: &WalRecord) -> Result<()> {
+        if record.record_type != WalRecordType::GcGenerationUpdate {
+            return Ok(());
+        }
+        let rec = GcGenerationUpdateRecord::decode(&record.payload)?;
+        let mut generations = self
+            .generations
+            .lock()
+            .expect("heap generation map poisoned");
+        generations
+            .entry(rec.relation_oid)
+            .and_modify(|current| *current = (*current).max(rec.generation))
+            .or_insert(rec.generation);
+        Ok(())
     }
 
     /// Append a post-image `FullPageImage` of a freshly initialized page and
@@ -467,6 +633,16 @@ impl HeapAM {
     /// Read every physically present tuple without applying visibility.
     /// Reserved for TOAST valueid recovery, reference accounting and physical
     /// maintenance; query paths must use `scan` with their own snapshot.
+    /// Resolve the owner of a page from the current relation cache. The cache
+    /// is authoritative for online structure changes, not for historical reuse.
+    fn relation_oid_for_page(&self, page_id: PageId) -> Option<Oid> {
+        self.pages
+            .lock()
+            .expect("heap page map poisoned")
+            .iter()
+            .find_map(|(rel_oid, pages)| pages.contains(&page_id).then_some(*rel_oid))
+    }
+
     pub(crate) fn scan_physical(&self, rel: &RelationDesc<'_>) -> Result<Vec<PhysicalTuple>> {
         let mut out = Vec::new();
         for page_id in self.relation_pages(rel)? {
@@ -567,14 +743,12 @@ impl HeapAM {
         }
     }
 
-    /// The ONE online compaction template (M3 Stage C, tech-selection
-    /// §4.5): kill `dead_slots` on `page_id` via the shared
+    /// Kill `dead_slots` on `page_id` through the shared
     /// [`SlottedPage::compact`] primitive under a `HeapCleanup` WAL record,
-    /// optionally splicing the page out of the chain (`unlink_prev_page` /
-    /// `unlink_next_page`, both `PageId::INVALID` for compaction only).
-    /// Returns the record's LSN. Vacuum's `reclaim` and the Stage B/C crash
-    /// tests both go through here — the ordering below must exist in exactly
-    /// this one place.
+    /// and return the record's LSN. Compaction only: the page stays in the
+    /// chain. A call that names an unlink predecessor is an unlink and goes
+    /// through [`Self::unlink_and_release_page`], so that no caller can
+    /// leave an unlinked page allocated.
     ///
     /// ORDERING (load-bearing, review F1): pin for write FIRST — `pin_mut`
     /// may emit the per-checkpoint-cycle FPI of the PRE-compact image, and
@@ -585,25 +759,10 @@ impl HeapAM {
     /// write latch (WAL-before-data: no flush can slip between mutation and
     /// stamp).
     ///
-    /// The chain unlink (relink the predecessor's `next_page` past the
-    /// spliced page) rides in the SAME record and is applied to the
-    /// predecessor under its own latch, guarded by the predecessor's own
-    /// `pd_lsn` on the redo side — the two pages may reach disk at different
-    /// times before a crash (same policy as a cross-page `HeapUpdate`).
-    ///
-    /// The predecessor is pinned BEFORE the record is appended (post-Stage-C
-    /// review R2): its `pin_mut` may emit the per-checkpoint-cycle FPI of the
-    /// PRE-unlink image (vacuum reclaiming cold, disk-resident pages is the
-    /// typical workload), and that FPI must also sort before the
-    /// `HeapCleanup` record. The reverse order lets the FPI take a larger
-    /// LSN; recovery replays FPIs unconditionally, so it would roll the
-    /// predecessor back past the relink while the `PageFree` for the spliced
-    /// page still replays — the chain then points at a page the allocator
-    /// can rehand to another relation: structural corruption. Holding both
-    /// write latches at once is deadlock-free here: vacuum runs under the
-    /// caller's `AccessExclusive` table lock (no concurrent writers; the
-    /// lock-free readers only block on the latch), and redo is
-    /// single-threaded — no AB/BA pairing exists.
+    /// The kill list is re-derived from the dead set by
+    /// `classify_dead_tuples`, the one implementation of chain grouping, so
+    /// the `compact()` kill-list contract is structural rather than a caller
+    /// discipline (see [`Vacuumable::reclaim`]).
     ///
     /// Vacuum is not transactional: the record carries `txn_id = INVALID`
     /// (`WalRecord::heap_cleanup`), so replay never depends on a transaction
@@ -615,17 +774,19 @@ impl HeapAM {
         unlink_prev_page: PageId,
         unlink_next_page: PageId,
     ) -> Result<Lsn> {
-        // Predecessor FIRST (R2, see the fn docs): its pre-unlink FPI must
-        // reach the WAL before the HeapCleanup record.
-        let mut prev_guard = if unlink_prev_page != PageId::INVALID {
-            debug_assert!(
-                unlink_prev_page != page_id,
-                "a page is never its own chain predecessor"
+        if unlink_prev_page != PageId::INVALID {
+            let rel_oid = self.relation_oid_for_page(page_id).ok_or_else(|| {
+                HeapError::Corrupted(format!("cannot find owner of unlinked page {page_id}"))
+            })?;
+            return self.unlink_and_release_page(
+                rel_oid,
+                page_id,
+                dead_slots,
+                unlink_prev_page,
+                unlink_next_page,
             );
-            Some(self.buffer_pool.pin_mut(unlink_prev_page)?)
-        } else {
-            None
-        };
+        }
+
         let mut guard = self.buffer_pool.pin_mut(page_id)?;
         // The constructor hard-validates the ascending kill list BEFORE the
         // record can reach the WAL (F3): a poison record would brick every
@@ -633,8 +794,8 @@ impl HeapAM {
         let rec = WalRecord::heap_cleanup(
             page_id,
             dead_slots.to_vec(),
-            unlink_prev_page,
-            unlink_next_page,
+            PageId::INVALID,
+            PageId::INVALID,
         )?;
         let lsn = self.wal_writer.append(rec)?;
         {
@@ -642,10 +803,151 @@ impl HeapAM {
             SlottedPage::compact(page, dead_slots)?;
             stamp_pd_lsn(page, lsn);
         }
-        drop(guard);
+        Ok(lsn)
+    }
 
-        if let Some(prev_guard) = prev_guard.as_mut() {
-            let prev = as_page_mut(prev_guard);
+    /// Splice the empty page `page_id` out of the chain of `rel_oid` and
+    /// return it to the allocator. `dead_slots` is the kill list that empties
+    /// it, `unlink_prev_page` the chain predecessor whose `next_page` is
+    /// relinked to `unlink_next_page` (`PageId::INVALID` when the page is the
+    /// chain tail). Returns the LSN of the `HeapCleanup` record. The caller
+    /// holds the relation's `AccessExclusive` lock.
+    ///
+    /// The page leaves its chain with the `HeapCleanup` record, so that
+    /// record and the `PageFree` that returns the page are ONE operation: no
+    /// crash can leave the page unlinked and allocated at once.
+    ///
+    /// - **The relation generation first.** The unlink and the release each
+    ///   move the relation on once (as a B+Tree merge's cleanup and free do),
+    ///   and both advances are logged and published BEFORE the pair. From the
+    ///   `HeapCleanup` on, its redo returns the page with or without the
+    ///   `PageFree`, so the generation the release owes must already be in
+    ///   the WAL. Logged the other way round — pair, hand-over, then the
+    ///   advances — a loss after the `HeapCleanup` alone or before the
+    ///   advances recovers a released page under its old generation, and
+    ///   with the registration gone nothing re-appends them. An advance whose
+    ///   release never lands only moves the relation on once more.
+    /// - **Registration before the pair.** The pair is registered with the
+    ///   buffer pool before either of its records is logged, and a checkpoint
+    ///   re-appends a registered pair after its begin. Without it a
+    ///   checkpoint could begin between the records and the in-memory
+    ///   release, leaving the page in neither the freelist snapshot nor the
+    ///   replay. Both advances are durable by then, so the registration never
+    ///   outlives the generation it owes.
+    /// - **Both records, back to back, before either takes effect in
+    ///   memory.** Nothing that can fail lies between them.
+    /// - **Predecessor pinned first.** Its pre-unlink FPI must reach the WAL
+    ///   before the `HeapCleanup` record, or recovery's unconditional FPI
+    ///   replay rolls the predecessor back to "still linked" while the
+    ///   `PageFree` stands: the chain then points at a page the allocator can
+    ///   rehand (review F1/R2, as in [`Self::compact_page`]). Vacuum holds
+    ///   the relation's `AccessExclusive`, so latching predecessor and page
+    ///   together has no AB/BA pairing.
+    /// - **One lock hold for hand-over and unregister.** The page reaches the
+    ///   freelist and the registration goes under one `page_allocator` lock
+    ///   hold — the lock a checkpoint holds while it snapshots the freelist
+    ///   and reads the registrations. A checkpoint therefore sees exactly one
+    ///   of "page in the snapshot, no registration" and "registration
+    ///   re-appended, page not yet freed".
+    /// - **Nothing fallible before the hand-over.** Past the pair only the
+    ///   page edits come before the hand-over, so an error return never
+    ///   leaves the page out of its chain and still allocated; past the
+    ///   hand-over nothing remains that can fail.
+    ///
+    /// What is left for recovery to finish — a torn tail after the
+    /// `HeapCleanup` alone, or a record written before this rule — the
+    /// `HeapCleanup` redo does itself: it returns an unlinked page, and the
+    /// `PageFree` replay stays idempotent.
+    ///
+    /// Every error return drops the registration.
+    pub fn unlink_and_release_page(
+        &self,
+        rel_oid: Oid,
+        page_id: PageId,
+        dead_slots: &[u16],
+        unlink_prev_page: PageId,
+        unlink_next_page: PageId,
+    ) -> Result<Lsn> {
+        debug_assert!(
+            unlink_prev_page != PageId::INVALID && unlink_prev_page != page_id,
+            "an unlinked page is spliced out by a different chain predecessor"
+        );
+        let allocator = self.page_allocator.clone().ok_or_else(|| {
+            HeapError::InvalidArgument(
+                "unlink: page release requires a page allocator \
+                 (HeapAM::set_page_allocator)"
+                    .to_string(),
+            )
+        })?;
+        // A release the allocator could not honour fails before anything is
+        // registered or logged.
+        allocator.lock().check_can_free(page_id)?;
+
+        // Both records are built before anything is registered or logged.
+        // The constructor hard-validates the ascending kill list BEFORE the
+        // record can be registered or reach the WAL (F3), and with the
+        // `PageFree` built too, nothing is left to construct between the two
+        // appends.
+        let cleanup_record = WalRecord::heap_cleanup(
+            page_id,
+            dead_slots.to_vec(),
+            unlink_prev_page,
+            unlink_next_page,
+        )?;
+        let free_record = WalRecord::page_free(page_id)?;
+
+        // The generation the release owes goes into the WAL ahead of the
+        // pair: see the fn docs. Each advance appends its record and
+        // publishes under the generation map's lock, so a checkpoint either
+        // samples the new value or replays the record after its begin.
+        #[cfg(feature = "test-hooks")]
+        if unlink_stopped_at(UnlinkStop::BeforeGeneration) {
+            return Err(unlink_injected_crash(UnlinkStop::BeforeGeneration));
+        }
+        self.advance_relation_generation(rel_oid)?;
+        #[cfg(feature = "test-hooks")]
+        if unlink_stopped_at(UnlinkStop::BetweenGenerations) {
+            return Err(unlink_injected_crash(UnlinkStop::BetweenGenerations));
+        }
+        self.advance_relation_generation(rel_oid)?;
+
+        let pending = self.buffer_pool.register_heap_unlink(HeapCleanupRecord {
+            page_id,
+            unlink_prev_page,
+            unlink_next_page,
+            dead_slots: dead_slots.to_vec(),
+        });
+        #[cfg(feature = "test-hooks")]
+        if unlink_stopped_at(UnlinkStop::BeforeRecords) {
+            pending.keep_registered_for_crash();
+            return Err(unlink_injected_crash(UnlinkStop::BeforeRecords));
+        }
+
+        // Predecessor FIRST (R2): its pre-unlink FPI must reach the WAL
+        // before the HeapCleanup record.
+        let mut prev_guard = self.buffer_pool.pin_mut(unlink_prev_page)?;
+        let mut guard = self.buffer_pool.pin_mut(page_id)?;
+        // Both records before either takes effect in memory.
+        let lsn = self.wal_writer.append(cleanup_record)?;
+        #[cfg(feature = "test-hooks")]
+        if unlink_stopped_at(UnlinkStop::BetweenRecords) {
+            pending.keep_registered_for_crash();
+            return Err(unlink_injected_crash(UnlinkStop::BetweenRecords));
+        }
+        self.wal_writer.append(free_record)?;
+        #[cfg(feature = "test-hooks")]
+        if unlink_stopped_at(UnlinkStop::AfterRecords) {
+            pending.keep_registered_for_crash();
+            return Err(unlink_injected_crash(UnlinkStop::AfterRecords));
+        }
+        {
+            let page = as_page_mut(&mut guard);
+            SlottedPage::compact(page, dead_slots)?;
+            stamp_pd_lsn(page, lsn);
+        }
+        drop(guard);
+        {
+            let prev = as_page_mut(&mut prev_guard);
             let next = if unlink_next_page == PageId::INVALID {
                 None
             } else {
@@ -653,6 +955,20 @@ impl HeapAM {
             };
             SlottedPage::set_next_page(prev, next)?;
             stamp_pd_lsn(prev, lsn);
+        }
+        drop(prev_guard);
+        self.evict_page(rel_oid, page_id);
+        {
+            // Hand the page over and unregister under ONE allocator lock
+            // hold (see the fn docs).
+            let mut allocator = allocator.lock();
+            allocator.apply_page_free(page_id);
+            #[cfg(feature = "test-hooks")]
+            if unlink_stopped_at(UnlinkStop::AfterFree) {
+                pending.keep_registered_for_crash();
+                return Err(unlink_injected_crash(UnlinkStop::AfterFree));
+            }
+            pending.complete();
         }
         Ok(lsn)
     }
@@ -978,6 +1294,7 @@ impl HeapAM {
             stamp_pd_lsn(page, lsn);
         }
 
+        self.advance_relation_generation(rel.rel_oid)?;
         self.track_page(rel.rel_oid, new_page_id);
         Ok(new_guard)
     }
@@ -1909,7 +2226,7 @@ impl AccessMethod for HeapAM {
         // canonical constructor so the two can never drift apart again (this
         // body previously lagged by two handlers — HeapHotUpdate and
         // HeapCleanup).
-        heap_redo_handlers()
+        heap_redo_handlers_with_generations(Arc::clone(&self.generations))
     }
 }
 
@@ -2253,17 +2570,11 @@ impl HeapAM {
                         ))
                     })?;
                 let unlink_next = next_page.unwrap_or(PageId::INVALID);
-                let allocator = self.page_allocator.as_ref().ok_or_else(|| {
-                    HeapError::InvalidArgument(
-                        "reclaim: page release requires a page allocator \
-                         (HeapAM::set_page_allocator)"
-                            .to_string(),
-                    )
-                })?;
-                self.compact_page(*page_id, kills, prev, unlink_next)?;
+                // One registered operation, logged as a
+                // HeapCleanup/PageFree pair: no crash can leave this page
+                // unlinked and allocated at once.
+                self.unlink_and_release_page(rel.rel_oid, *page_id, kills, prev, unlink_next)?;
                 removed.insert(*page_id);
-                self.evict_page(rel.rel_oid, *page_id);
-                allocator.lock().free_page(*page_id)?;
                 stats.freed_pages += 1;
             } else {
                 self.compact_page(*page_id, kills, PageId::INVALID, PageId::INVALID)?;
@@ -2342,14 +2653,18 @@ impl Vacuumable for HeapAM {
     /// never kill a chain root while any member lives) structural rather
     /// than caller-discipline.
     ///
-    /// ORDER IS IRREVERSIBLE for empty pages: unlink (inside the
-    /// `HeapCleanup` record) THEN `free_page` (PageFree). The reverse —
-    /// free-then-unlink — can leave the page on BOTH the chain and the
+    /// ORDER IS IRREVERSIBLE for empty pages: the unlink (inside the
+    /// `HeapCleanup` record) precedes the `PageFree` in the WAL. The reverse
+    /// — free-then-unlink — can leave the page on BOTH the chain and the
     /// freelist after a crash in the window between the two records; once
     /// the allocator rehands the page and a writer fills it, the chain
-    /// walks into live tuples of another owner: structural corruption. This
-    /// order's worst case is a single-page leak (unlinked but never freed,
-    /// crash window ② of §12.1), the accepted trade-off.
+    /// walks into live tuples of another owner: structural corruption.
+    ///
+    /// This order used to leak the page instead when a crash fell between
+    /// the two records (crash window ② of §12.1). Both are now one
+    /// registered operation — see [`HeapAM::unlink_and_release_page`] — and
+    /// the `HeapCleanup` redo returns an unlinked page itself, so a crash
+    /// leaves neither outcome behind: the page ends up unlinked AND freed.
     fn reclaim(&self, rel: RelationDesc<'_>, dead: &[Tid]) -> Result<()> {
         self.reclaim_with_stats(rel, dead).map(|_| ())
     }

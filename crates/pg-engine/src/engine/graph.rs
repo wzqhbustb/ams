@@ -22,9 +22,10 @@ use pg_txn::{LockMode, Snapshot};
 
 use crate::engine::{
     column_types, relation_desc, tuple_header, Engine, IndexEntry, TableEntry, Value,
+    RELKIND_DROPPED,
 };
 use crate::planner::AmKind;
-use crate::sequence::{sequence_class_row, SequenceManager};
+use crate::sequence::{sequence_class_row, SequenceManager, RELKIND_SEQUENCE};
 use crate::sql::{Literal, Statement};
 use crate::{EngineError, QueryResult, Result};
 
@@ -35,7 +36,7 @@ const GRAPH_ITEM_COLUMN_NAMES: [&str; 5] = ["record_type", "id", "src", "dst", "
 /// One live graph registration. The side file owns graph identity; the table
 /// entry and indexes are recovered from the ordinary catalogs.
 #[derive(Debug, Clone)]
-pub(crate) struct GraphEntry {
+pub struct GraphEntry {
     pub(crate) metadata: GraphMetadata,
     pub(crate) relation_name: String,
     pub(crate) table: TableEntry,
@@ -321,6 +322,96 @@ impl Engine {
         result
     }
 
+    /// Drop a graph and every derived index, sequence and side file. GC is
+    /// quarantined before the AccessExclusive wait, so no work can race the
+    /// physical cleanup or resurrect the relation on reopen.
+    pub fn drop_graph(&self, name: &str) -> Result<()> {
+        let graph = self.graph_entry(name)?;
+        let _ddl = self.ddl_lock.lock();
+        let heap_undo = self.gc.cancel_relation(graph.metadata.oid);
+        let toast_undo = graph
+            .table
+            .toast
+            .map(|toast| self.gc.cancel_relation(toast.rel_oid));
+        self.auto_commit_with_hooks(
+            |snap| {
+                let graph = self.lock_graph(snap.current_xid(), name, LockMode::AccessExclusive)?;
+                // Retire the edge sequence in the same transaction as the graph.
+                let sequence_def = self.sequence_relation()?;
+                let (sequence_tid, _) =
+                    self.find_sequence_row(snap, &sequence_def, graph.metadata.edge_sequence_oid)?;
+                let sequence_class_tid = self.find_live_class_row(
+                    snap,
+                    graph.metadata.edge_sequence_oid,
+                    RELKIND_SEQUENCE,
+                )?;
+                let mut sequence_class = sequence_class_row(
+                    graph.metadata.edge_sequence_oid,
+                    &graph_sequence_name(graph.metadata.oid),
+                );
+                sequence_class[2] = Some(Datum::Text(RELKIND_DROPPED.to_string()));
+                self.update_catalog_row(snap, &PG_CLASS, sequence_class_tid, &sequence_class)?;
+                self.delete_catalog_row(snap, &sequence_def, sequence_tid)?;
+                // A dropped catalog row is required as well as removing the side
+                // file: without it recovery would see a live graph with no metadata.
+                self.drop_table_marker(snap, &graph.relation_name, &graph.table)?;
+                // Phase one of the page release: with the graph locked and
+                // the DROP still able to abort, make its page list durable.
+                self.stage_relation_pages(&graph.table)?;
+                Ok(())
+            },
+            || self.drop_graph_storage(name, &graph),
+            || {
+                // The marker did not commit: the staged list must release
+                // nothing.
+                self.drop_cleanup.unstage(graph.metadata.oid);
+                self.gc.restore_relation(graph.metadata.oid, heap_undo);
+                if let Some(undo) = toast_undo {
+                    self.gc
+                        .restore_relation(graph.table.toast.unwrap().rel_oid, undo);
+                }
+            },
+        )
+    }
+
+    fn drop_graph_storage(&self, name: &str, graph: &GraphEntry) -> Result<()> {
+        #[cfg(test)]
+        Self::run_before_drop_cleanup_hook();
+        let index_entries: Vec<IndexEntry> = self
+            .indexes
+            .read()
+            .iter()
+            .filter(|index| index.table_oid == graph.metadata.oid)
+            .cloned()
+            .collect();
+
+        // The catalog marker is already durable and nothing below can fail
+        // the DROP. Retire the generations while the indexes are still
+        // registered, remove every live entry point, then release the pages
+        // that were staged before the commit and let the GC coordinator let
+        // go of the graph.
+        self.retire_dropped_generations(&graph.table, &index_entries);
+        self.graphs.write().remove(name);
+        self.registry.write().remove(&graph.relation_name);
+        self.indexes
+            .write()
+            .retain(|index| index.table_oid != graph.metadata.oid);
+        self.heap.unregister_toast_relation(graph.metadata.oid);
+        self.heap.drop_relation(graph.metadata.oid);
+        if let Some(toast) = graph.table.toast {
+            self.heap.drop_relation(toast.rel_oid);
+        }
+        self.sequences
+            .states
+            .lock()
+            .remove(&graph.metadata.edge_sequence_oid);
+
+        self.drop_cleanup.release(&self.storage, "graph DROP");
+        self.forget_dropped_relation(&graph.table);
+        remove_graph_directory(self.storage.data_dir(), graph.metadata.oid);
+        Ok(())
+    }
+
     pub(crate) fn graph_add_node_inner(
         &self,
         snap: &Snapshot,
@@ -604,7 +695,9 @@ impl Engine {
         Ok(graph)
     }
 
-    pub(crate) fn graph_entry(&self, name: &str) -> Result<GraphEntry> {
+    /// Return the live graph registration, including its side-file metadata,
+    /// internal relation name and heap table entry.
+    pub fn graph_entry(&self, name: &str) -> Result<GraphEntry> {
         self.graphs
             .read()
             .get(name)

@@ -1,6 +1,6 @@
 # Phase 5b-1 技术选型：Graph AM 与 multi-AM GC coordinator
 
-版本：v1.34（2026-12-02）
+版本：v1.46（2026-12-09）
 状态：技术选型草案，供后续 coding plan 与 Stage 拆分直接引用
 前置事实：Phase 1（存储/MVCC/B+Tree）、Phase 2（HNSW）、Phase 3（inverted）与 Phase 4a（SQL TP/ANN、Extended Query、TOAST、DataFusion AP、Sequence/SERIAL）已完成。当前已满足 Graph 所需的 SQL 层和 multi-AM GC 所需的 ≥2 AM 条件。Phase 2 的 24h 压测、CI coverage 与 `phase2-m6` tag 继续并行，不阻塞本阶段。
 
@@ -294,6 +294,8 @@ GcStats {
     heap_pages_compacted,
     heap_pages_merged,
     heap_pages_freed,
+    btree_pages_merged,                  // v1.44：只计 B+Tree 空叶合并
+    btree_pages_freed,                   // v1.44：只计归还分配器的 B+Tree 页
     toast_chunks_reclaimed,
     segment_files_removed,
     work_items,
@@ -356,7 +358,18 @@ collect dead + index keys
 - 普通 dead-entry 清理和页内 compaction 按页短锁执行。
 - **只有空 leaf 需要修改父 separator/downlink 时**，进入短的关系级 `AccessExclusive` 窗口，暂停该关系新写入，完成 sibling 复核、父项更新、unlink 和 `PageFreeV2`。
 - 窗口按单页/单批次限制并记录最大等待与暂停时间；失败立即释放锁并保留未合并状态，不能形成半合并页。
-- 空 root、非空 sibling、父 separator 不存在或 sibling generation 变化时，不做合并，只保留空 leaf。
+- 空 root、目标非空、左 sibling 为空或不是精确左邻、父 downlink 缺失、目标缺少分配代际，或 relation/page generation 变化时，不做合并，只保留空 leaf。陈旧 `prev` 不允许绕过后来 split 的孪生页。
+- **合并的硬前置（v1.40）**：目标为空叶且非 root；右邻与精确左邻均无 `SPLIT_INCOMPLETE`/`DELETED`；父页去掉该 downlink 后必须仍保留至少一条——**绝不删空内部页**（`find_child` 与 `validate` 都要求内部页非空）；被移除的不得是 `-infinity` 哨兵槽位。任一条不满足即返回“不可合并”（`Ok(false)`），不得报 `Corrupted`：非空目标、已变化的结构都不是损坏。
+- 候选扫描沿叶链跳过当前不可合并的叶，不允许一个不可合并的叶阻塞其后的全部候选（队头阻塞）。
+- **左邻只要求“存活的干净叶”**：无 `SPLIT_INCOMPLETE`/`DELETED`、level 0、`next` 精确指向目标；**允许左邻自身为空**。要求左邻非空时，某内部页合并到只剩最后一个空子叶后，它右侧所有内部页的空叶都不再有相邻的非空左邻，合并整体停摆。
+- **分隔键继承（v1.40，P0）**：删除内部页 slot 0（非哨兵）的 downlink 时，被删项的分隔键必须交给顶替它的新 slot 0，即右邻向左扩展到本页的下界；online 与 redo 做同一编辑。否则剩下的首项键高于被合并的范围，该范围成为路由空隙——写下降把“内部页首键大于探针”视为 stale separator gap 而重启，向被排空范围重新插入会耗尽重启预算并以 `Unsupported` 失败。
+- **锁序与右邻（v1.40，撤销 v1.39 的相反裁决）**：合并按既有 DOWN/RIGHT 顺序持锁 parent → 左邻 → 目标 → 右邻，右邻是锁序中最后一页，因此**同时修正右邻的 `prev`**不需要任何反向持锁。v1.39 “不更新右 prev”的裁决作废：被释放的 PageId 被其他关系复用后，从右邻向左的遍历会把这个外来页当作本树的叶来解析。
+- 已知限制（登记）：本阶段只合并叶，不删除内部页。某内部页的子叶全部删空后，它保留最后一个空叶（承接整页范围、可正常读写、永久不可合并），内部页本身留作骨架。内部页回收留给后续 Stage。
+- **`prev` 只是提示（v1.41，P0）**：split Prepare 只写孪生页的 `prev`，从不更新旧右邻的，所以合并只修复“紧邻右侧”的那一页。一个叶被分裂多次再合并之后，它其余的孪生页与原右邻都还指向这个已释放的 PageId；PageId 被其他关系复用后，凡以这些页为起点的左查——首键点查、从该叶起算的范围扫描、左边界插入、该叶自身的合并计划——都会把外来页当成本树的叶解析并以 `Corrupted` 失败，而 `validate` 通过。裁决：`prev` 只能当提示，必须能沿 `next` 走回目标才可采信；走不回去（外来页、断链、成环、超过跳数上限）一律降级为“经结构的可信查找”，不得报错。
+- **可信查找（v1.41）**：从根经 downlink 定位指向目标的那张一层父页（代价是一层页数，不是全库页数），在它左侧的槽位里找一个**用键范围证明位于目标左侧**的非空叶：以目标自身（为空时取其右侧第一个非空叶）的首条目为界，只有最后一条**严格小于**界的候选才在目标左侧（`(key, tid)` 全链唯一；目标为空且右邻只有一条时，右邻恰好等于界，用 `<=` 会把它当成锚点而走到链尾）。再沿 `next` 走到目标。downlink 的槽位按 `(key, child PageId)` 排序，等值分隔键（重复键）或陈旧分隔键下与链序不一致，而被释放的 PageId 又会被下一次分裂立刻领走，所以“物理上的前一个槽位”不能直接当锚点：按它起步会走到链尾，健康树上报 `Corrupted`。
+- **悲观写下降的“上交—解析—重入”（v1.41，P1）**：写下降持有根的写锁，不能自己做可信查找。遇到不可采信的提示时把请求上交，由调用方在无锁状态解析后重入。一次下降可能连续经过多个陈旧叶，解析结果必须跨重入累积（上限 16 个，超出按重启处理）；每个 pass 只记一个的话，每次都在同样的叶上重新上交，直到重启预算耗尽、插入以 `Unsupported` 失败。
+- **合并计划的父页查找（v1.41）**：合并计划曾对每个空叶候选调用为崩溃恢复写的 `find_parent_page`（`for pid in 1..next_page_id` 扫全库）。现在每个被排空的内部页都留一个永久不可合并的空叶，GC 每轮都要为它们各扫一次全库；改用 `leaf_downlink`。
+- 登记（不阻塞，面向后续在线合并）：叶级左跳在“放掉目标页 latch → 查左邻 → 重新 pin”之间不持有目标页。若将来合并不再由关系级 `AccessExclusive` 串行化，这个窗口里目标页可能被 unlink 甚至被别的关系复用；届时需要先引入页回收的宽限期（epoch / 延迟复用），仅靠重 pin 后再校验不够。
 
 这是有意的正确性取舍：以可测的短停写换取父指针一致性，不在首版伪造“全锁-free B+Tree merge”。
 
@@ -382,6 +395,23 @@ BTreePageCleanup {
 - `sibling_page_id` 记录左 sibling 的 next 指针修改，Analysis/DPT 必须同时登记 parent 与 sibling，禁止只更新父页而遗漏 sibling。
 - `HeapCleanup` 继续只负责 heap 页内 compact/unlink；B+Tree 父页更新只能走 `BTreePageCleanup`。
 - `PageFreeV2` 仍只负责最终释放，不承担父 separator/downlink 修改。
+
+**online 顺序（v1.40）**：
+
+```text
+注册 pending pair
+→ 发布 base+1
+→ 按序加锁 parent / 左邻 / 目标 / 右邻并复核计划
+→ 先补齐 parent、左邻、右邻本 cycle 的 FPI（目标页不打 FPI）
+→ 背靠背追加 BTreePageCleanup 与 PageFreeV2
+→ 应用：摘 downlink、左邻 next、目标 DELETED、右邻 prev
+→ 发布 base+2
+→ 同一个 page_allocator 锁临界区内：归还页面 + 注销登记
+```
+
+- **FPI 必须先于 unlink 记录**（Stage C v1.27 的同一规则）：若 cycle FPI 落在 `BTreePageCleanup` 之后，恢复按 LSN 重放时会用摘链前的页像把父页/左邻盖回去，而页面已经归还——活树指向 freelist 上的页。
+- **`BTreePageCleanup` 的 redo 完成整个 unlink**：按内容幂等摘除父 downlink；目标镜像早于记录则打 `DELETED`；若左邻仍指向目标（证明目标此刻确属本关系、尚未被复用），再从目标镜像读出右邻，重接左邻 `next` 与右邻 `prev`，并归还页面。这是“两条记录之间崩溃”不留半死页的保证——只摘 downlink 而不接回兄弟链，会让该叶永久留在链内且再也无法合并。
+- **任何页只有 `pd_lsn < record.lsn` 才被解析或修改**。新于记录的镜像可能已属于后来的租户，既不能按 B+Tree 页解析，也不能据此判定损坏。父页曾是唯一的例外（v1.43 登记为“关系代际门使其不可达”）：`pd_lsn` 判断之前就遍历父页槽位并 decode downlink。v1.44 起父页的查找、编辑、盖戳与“父项是否仍存在”的复核全部在守卫内；父页镜像不早于记录时整段跳过，目标侧按其自身的守卫继续。
 
 ### 7.4 `PageFreeV2` 版本化恢复
 
@@ -422,8 +452,37 @@ PageFreeV2 {
 - `HeapCleanup` 先改页内容和索引，`PageFreeV2` 只做最终释放。redo 不得根据旧 payload 盲目改链，也不得把“不可达”当成“可直接 free”的唯一证据。
 - heap 的 `prev_page_id` 指前驱页，`next_page_id` 指后继页；B+Tree 对应左右 sibling。父 separator/downlink 在 `BTreePageCleanup=60` 中先更新，`PageFreeV2` 只验证，不再承担父指针修改。
 - compact 与 unlink 之间页仍在链内，unlink 与 free 之间页已不可达，因此任意崩溃点都只产生可重放的中间态，不会因单页提前释放而让整链断裂。
+- online free 前必须复核目标 `page_generation`；redo 遇到更新的 relation generation 时按旧 operation 跳过，不得把已经复用给新租户的 PageId 再次 free。`BTreePageCleanup` 的 DPT 同时覆盖 parent、sibling 和 target 的 DELETED 标记。
+- BufferPool 在 merge 首条 WAL 前注册 cleanup/free pair。Checkpoint 在 begin 后追加仍处于 pending 的 pair，保证 cleanup/free 跨越 checkpoint 时仍能补做 free 和 post-free generation；只有 post-free generation 持久化后才能注销。错误路径注销，完成路径幂等跳过，不回扫已回收 WAL 段。
+- **补写与归还互斥（v1.40）**：Checkpoint 在 `page_allocator` 锁内完成“拍 freelist 快照、读 pending、补写 pair”；合并的“归还页面 + 注销登记”也在同一个锁临界区内。二者只会一前一后，checkpoint 看到的只能是“页已在快照里且登记已注销”或“登记仍在、pair 已补写且页尚未归还”之一。拆开两者会让页面落在“不在快照里、记录又在 begin 之前”的缝里，或让补写的 pair 排在该页下一次 `PageAlloc` 之后。
+- `target.DELETED` 本身不是 free 的充分条件。Redo 必须同时按内容与 LSN 幂等修复父 downlink 和左 sibling next，并验证父页已无目标项、左 sibling 已跳过目标后才能 free；仅检查目标 prev/next 不足以免除新租户被旧链引用的风险。
+- 连续空叶的左邻查找沿 next 正向穿越已 unlink 页，原始 prev 仅作提示。relation generation 的读取、next 计算与 meta 替换在同一写 latch 内完成，防止并发 split 丢失结构代际。
+- **`PageFreeV2` 的 redo 只凭 payload 重接左右 sibling**，不从目标页读取链指针；目标页须是带 `DELETED` 的空叶且 `next` 与 payload 一致才归还，已在 freelist 上则只补发布代际。目标页新于记录直接跳过：合并只会把目标页打到 cleanup 的 LSN，更新的镜像必属后来租户。
+- **关系已 DROP 的记录不过阻塞恢复（v1.40）**：redo 用 meta page 缓存定位关系；找不到 meta page（关系已 DROP、页已释放或复用）的 cleanup/free 记录视为过期直接跳过。每条记录全库扫页、或把“找不到 meta”当成硬错误，都会让恢复变慢或让库打不开。
+- **代际随 checkpoint 落盘（v1.40）**：`page_generation` 与 heap relation generation 原先只在内存与 WAL 中，checkpoint 把恢复点推过那些记录后它们归零——checkpoint 之前分配的页永久不可合并并阻塞后续候选。现在 checkpoint 写 `meta/page-generations.meta` 与 `meta/heap-generations.meta`（带 checkpoint LSN），重开时与 superblock 匹配才播种；不匹配或缺失只告警，不阻塞打开。
+- **代际快照的有效判据（v1.43）**：checkpoint 先写快照文件、后写 superblock，二者之间掉电会留下比 superblock 新的代际快照。要求精确相等会把它连同上个检查点之前所有页的来源一并丢掉——那些 `PageAlloc` 已不再重放，快照是唯一来源，丢了就永久不可合并。裁决：代际快照**不旧于** superblock 即可播种。更新的快照只能来自一次没走到 WAL 回收的 checkpoint，从重做点重放会把它已反映的分配器记录幂等地再放一遍。更旧的一律拒绝：期间的 WAL 可能已回收，过期的代际值还可能恰好匹配某个待重试 DROP 的备忘录。代际快照与 freelist 快照**各自独立校验**，二者先后写出，任一都可能单独缺失、损坏或滞后。`page-generations.meta` 写失败时 checkpoint 必须在推进 superblock 之前失败，否则 WAL 回收之后再无来源；它先于 freelist 文件写出，失败时磁盘上的每个文件仍与旧 superblock 一致，也不再有“freelist 已更新、代际未更新”这一掉电形态。v1.40“匹配才播种”的措辞据此作废；`heap-generations.meta` 的加载本就不校验 LSN，予以保留。
+- 代际推进从 meta 记录读取权威 root/level；新 root 的发布走独立入口，不得把 handle 缓存的 root 写回 meta（Stage D 审查 P3）。
+- DROP 的 GC 隔离保存并恢复提交前错误快照；失败 DROP 不得清除关系已有的 Corrupted 永久隔离。
 
 旧 `PageFree` 继续用于历史记录；新 online merge 一律使用 V2。
+
+### 7.5 heap 页出链与释放是一个操作（v1.45）
+
+heap 空 page 的回收原先分两步：`HeapCleanup`（页内 compact + 前驱 `next_page` 重接）之后才 `free_page`（`PageFree`）。两步之间出错或掉电，页已不在链上却仍占着分配器的一个名额——每次命中泄漏一页（M3 §12.1 的崩溃窗口 ②，此前作为已知降级登记）。v1.45 起与 B+Tree 合并用同一套三层保证，页面只会“仍在链上”或“已出链且已归还”：
+
+- **登记先于这对记录**：`HeapAM::unlink_and_release_page` 在写 `HeapCleanup`、`PageFree` 的任何一条之前向 BufferPool 登记；Checkpoint 在 `page_allocator` 锁内，把仍登记的 heap 出链与 B+Tree pending pair 一样在 begin 后成对补写（`HeapCleanup` + `PageFree`）。没有它，checkpoint 可能落在记录与内存释放之间：页既不在 freelist 快照里，重放窗口里又只有 `PageFree`——链上还挂着它，它却已被分配器交出去。两次代际推进此时已经落盘，登记不会活过它所欠的代际。
+- **两条记录背靠背、先于任何内存生效**：两条记录都在登记之前构造好，`HeapCleanup` 与 `PageFree` 之间没有可失败步骤。
+- **释放欠的代际先于这对记录落盘（v1.46）**：出链与归还各把关系代际推进一次（与 B+Tree 合并的 cleanup/free 相同），两次推进都先于这对记录写 WAL 并发布。`HeapCleanup` 一旦落盘，它的 redo 就会归还这一页——有没有 `PageFree` 都一样——所以归还所欠的代际必须已经在 WAL 里。v1.45 把两次推进排在移交之后：`HeapCleanup` 之后掉电，或移交之后、推进之前掉电，恢复出来的是“页已释放、代际还是旧值”，而登记已随移交注销，没有谁补写这两次推进。只把注销推迟到推进成功之后、并让 checkpoint 连代际一起补写，救不了没有 checkpoint 的情形——WAL 里根本没有代际记录。推进落了盘而出链没落地则无害：关系多前进一次，下一趟 GC 再推进。
+- **移交之前没有可失败步骤**：这对记录之后、页交给分配器之前只有页内编辑，移交之后不再有任何步骤。出错返回不会把页留在“已出链却仍占用”的状态；代际推进失败则发生在任何东西点名这一页之前。
+- **归还与注销同一锁临界区**：页进入 freelist 与注销登记在同一个 `page_allocator` 锁内完成，理由同 §7.3 的“补写与归还互斥”。
+- **`HeapCleanup` 的 redo 自己归还页面**：出链一旦持久化，页就不可达，解开它的那条记录足以归还它。WAL 尾部撕裂只剩 `HeapCleanup`、或旧版本写下的单条记录，都不再留下“已出链却分配着”的页；随后的 `PageFree` 重放保持幂等。
+- **redo 对补写副本幂等**：补写的 `HeapCleanup` 会遇到被第一份副本压实过的页（`pd_lsn` 低于补写记录）。所列槽位全部 `Unused` 即该状态，跳过 compact——交给 `compact` 会把这份 kill list 当成指向死空间而报错。
+- **出链必空页**：在线只会出链被完全清空的页。记录的页像不新于记录、却仍有非 `Unused` 槽位，说明记录与页不一致：在重接前驱之前报 `Corrupted`，不释放仍装着元组的页。页像新于记录则已属后来租户（其 `PageAlloc` 在本记录之后），既不判定也不归还。
+- **校验先于写日志**：出链路径自己写 `PageFree`，所以 `free_page` 原有的检查（无效页号、从未分配、重复释放）在登记和写 WAL 之前执行。
+
+唯一的例外是“这对记录一条都还没写、其后也没有 checkpoint”：WAL 里没有任何点名这一页的记录，恢复什么都不做——页仍在链上、仍被占用，不泄漏，由下一趟 GC 回收。此前落盘的代际推进只是让关系多前进了至多两次。
+
+`compact_page` 带前驱参数的调用即出链，走完整协议；没有只出链不归还的入口。
 
 ---
 
@@ -454,6 +513,11 @@ PageFreeV2 {
 - `DROP GRAPH` 与 `DROP TABLE` 共用 commit marker → registry/handle 清理 → 文件/页面回收顺序。
 - 先停止新工作并等待 in-flight traversal/GC，再清理 GraphEntry、identity/out/in 索引、GraphItem、metadata 和 sequence。
 - 清理失败保持 `leak, never corruption`，以 warning 和后续 GC 重试处理；不得让旧 graph 重新出现在 registry。
+- **提交后的清理不得让 DROP 失败（v1.43）**：标记一旦持久化，清理阶段的任何错误都只是告警。否则调用方拿到一个“失败”的 DROP，而表仍注册且可写：其间写入的行在下次重开时随表消失，重试 DROP 报 `pg_class` 没有 live 行，页备忘录从未写出所以整张表的页永不回收，GC 对这张活表保持隔离。提交之后的顺序固定为：移除全部活入口 → 推进关系代际 → 释放提交前已落盘的页清单（见下文“页清单两阶段落盘”）。
+- **`DROP TABLE` 回收 HNSW 索引的全部页（v1.43）**：meta 页、目录链各页、目录项命名的节点页，以及 sidecar map B+Tree 的 meta 与树页。此前只回收 map 的 meta 页，3000 行向量表的 111 个相关页泄漏 77 个。页枚举由 `pg_am_hnsw::relation_pages` 提供并校验每页类型：损坏的目录项不得让 DROP 把外来页交还分配器。没有目录项命名的节点页（已登记的崩溃窗口残留）无法从结构到达，按泄漏处理。
+- **`dropped-pages.bin`（v1.43）**：帧上限由 1 MiB 提到 64 MiB。此前约 8 万页就写不下，更大的表其页清单无法落盘。解码失败只告警并从空备忘录启动，不得阻塞打开。
+- **页清单两阶段落盘（v1.44）**：`DROP TABLE`/`DROP GRAPH` 的页清单不再在提交后的清理里才首次落盘。**提交前**（持关系级 `AccessExclusive`）收集关系及其索引、TOAST 的页与各自 `page_generation`，连同目录 marker 一起把清单写进 `meta/dropped-pages.bin`；清单写不下则 DROP 失败，关系保持原样。**提交成功后**移除活入口、推进代际，按清单逐页核对 `page_generation` 释放，再把清单从备忘录移除并落盘。**提交失败**则丢弃清单（内存与磁盘）。**重开时**按关系 OID 是否仍在注册表裁决：仍在（marker 未提交）→ 丢弃清单，一页不释放；不在（已 DROP 而清理未完成）→ 释放。OID 永不复用，裁决不需要额外状态。目录 marker 必须与清单同在提交前写出：缺了它，当前进程里 DROP 看似成功，重开后关系以“有目录、无 side file”复活。
+- **DROP 完成后清除 GC 条目（v1.44）**：物理清理结束后通知协调器清除该关系（及其 TOAST 关系）的排队、隔离与错误条目，`gc_failed_relations()` 不再把 DROP 过的关系报成 fail-stop。清除发生在仍持关系级 `AccessExclusive` 的提交后清理末尾——关系已从注册表移除，没有新批次能再为它排队——且必须等在途批次结清：已有批次出队未结清时先登记“结清后清除”，该关系已无在途批次时才清除，并丢弃批次结果——不重新入队、不重新隔离，迟到的批次错误也不再把关系隔离。批次在加锁后核对入口 OID 与工作项 OID 一致，不一致按 `TableNotFound` 丢弃，不再用新关系的入口执行旧游标。
 - 新建 graph 不复用旧 OID，因此旧目录和旧 sequence 不得复活。
 
 ### 9.3 故障分类
@@ -547,6 +611,9 @@ PageFreeV2 {
 - **R2 行格式升级与多索引 backfill**：交叉引用 `docs/architecture-risks.md` R2。该 RFC 必须单独进行，不在 5b-1 顺手实施；当前 HNSW 的“仅空表可建、每表至多一个索引、不 backfill、行内单 NodeId”约束继续有效，GC coordinator 不得借此扩大范围。
 - **超大图遍历**：百万边是验收规模，不是无限扩展承诺；分布式遍历、分页和更复杂图算法不在本阶段。
 - **老目录兼容**：side file 不存在时按无 Graph 处理；side file 损坏或遇到未知 `GRAPH_AM_OID` 按未知 AM 处理，不能误认 B+Tree。
+- **GC 批次的 `base_generation` 未复核（v1.43 登记，v1.44 裁决暂不改）**：§6.3/§7.4 要求 free 前复核，实现只在加锁后采集一次；当前合并全程持有关系级 `AccessExclusive`，且 GC 自己的释放会推进 heap 代际，直接复核会误报。放开在线合并时再设计“自己推进”与“他人推进”的区分。
+- **可观测性（v1.43 登记，v1.44 部分收口）**：B+Tree 合并此前被计入 `heap_pages_merged/freed`，v1.44 起由 `btree_pages_merged/freed` 单独统计，heap 口径只记 heap 页。仍登记：`GC_ESTIMATED_BYTES_PER_PAGE = 1`；分析期 DPT 只作观测，不参与任何裁决。
+- **时序回归 `background_gc_makes_progress_with_back_to_back_writers` 对负载敏感（v1.45 登记）**：该回归要求后台 GC 在两个背靠背写入的线程之间 10 秒内拿到表锁并回到空闲。整套并行运行且机器负载均值在 8 以上时会失败（报 `background GC starved behind two writers`）：第四轮门禁后的复核里，默认特性二进制 5 次失败 3 次；同一二进制单独运行 12/12、`--test-threads=1` 整套 25/25，负载约 5 时整套并行 25/25。第三轮门禁遇到过同类失败。它只做 INSERT，不经过页出链路径，本轮未放宽超时——放宽会掩盖真正的饥饿。Stage E 做 GC 基准与并发验收时一并裁决：让断言不依赖墙钟（按写入吞吐折算期限，或直接断言锁管理器对排队中的 GC 的防饿死），或把它移出并行门禁；在那之前它不能当作“GC 不会被背靠背写者饿死”的证据。
 - **覆盖率**：若新增 `pg-am-graph` coverage job，需独立阈值与报告，不能借用其他 crate 的数字。
 
 ---
@@ -602,3 +669,15 @@ PageFreeV2 {
 | v1.32 | 2026-12-01 | loom 模型只检查锁编排，不检查崩溃耐久性；页分配器扩容 fsync 与其他 setup-path fsync 一样在 `cfg(loom)` 下跳过，避免每次交错执行真实 F_FULLFSYNC。该裁剪不减少锁调度点；preemption-2 两模型全绿，测试体约 217 秒。 |
 | v1.33 | 2026-12-02 | 第四轮复核修复：叶层左走改用 `nearest_nonempty_left_chain`（跨过已删空的 prev 提示直至链头，并防 prev 成环），消除 bulk-built 重复键索引删尾段后查找返回 0 行的回归；`validate_page` 页内条目恢复严格 `(key, tid)` / `(key, child)` 全序，仅跨页范围检查允许页复用带来的 child PageId 与兄弟链顺序差异；两个直接构造页内逆序的负例确认校验不会重新放宽。`btree_loom` 在无 I/O 监控抢占时实测约 116 秒（并行）/169 秒（串行），高频 TempDir 抖动受 macOS `fseventsd`/安全扫描限速时耗时显著拉长。 |
 | v1.34 | 2026-12-02 | 左链搜索返回的是非空页 ID 而非持续持有的 guard，调用方重新 pin 时该页可能已被并发删空。POSITION 遇此情况从空页继续重查，pessimistic 写下降返回 Retry；禁止对 0 条目页执行 `count - 1`，与既有 slot-0 路径的重试语义一致。 |
+| v1.35 | 2026-12-02 | Stage D generation 持久化裁决：B+Tree meta V2 为 18 字节，追加 `relation_generation: u64`，旧 10 字节记录按 0 读取；根与结构变化共用最后一条 meta 的代际，不用进程启动 LSN 冒充关系代际。`page_generation` 不复用 `pd_lsn`，而取单调的 `PageAlloc` LSN，随 allocator 在线分配和 redo 恢复；free 清除，复用时获得新值。缺代际的历史页采取保守不合并。 |
+| v1.36 | 2026-12-02 | Stage D meta 协议定稿：`BTreeMetaUpdate=61` 承载 `meta_page/root_page_id/tree_level/relation_generation`，redo 与在线路径都以一条 WAL 替换最新记录，DPT 跟踪 meta 页。replace 必须是 remove LP → `BtreePage::compact` → insert，不能只做删除后插入；`BTreeMetaUpdate` 先于对应 split Commit 发出，使崩溃只产生“代际超前而结构未提交”的保守中间态。 |
+| v1.37 | 2026-12-02 | Stage D 最终恢复裁决：meta V2 扩为 26 字节并显式携带 relation OID；heap relation generation 使用 `GcGenerationUpdate=62`。空叶合并要求精确非空左邻，cleanup/free 分别推进代际；`BTreePageCleanup` 同时覆盖 parent、sibling 与 target DPT，redo 保持既有 checkpoint redo 起点；页复用后的旧 PageFreeV2 直接跳过。DROP 采用 catalog marker 提交后物理清理，派生索引整树页、GraphItem、sequence、side file 同步退役，在途 GC 完成时不得重新入队。 |
+| v1.38 | 2026-12-03 | Stage D 审查恢复补充：pending merge 的 cleanup/free pair 由 Checkpoint 在 begin 后追加，不依赖 pre-begin WAL 回溯；cleanup 与 free 任一点跨 checkpoint 后都可完成，post-free generation 不丢失。DROP 先删活入口，物理页通过 `meta/dropped-pages.bin` 持久化并按 page generation 重试；已 free 页幂等移除，已复用页不释放，失败 DROP 解除其专属 GC 隔离。 |
+| v1.39 | 2026-12-03 | Stage D 深度复核裁决：DELETED 标记不是 free 的充分条件，父 downlink 与 sibling next 必须按内容和 LSN 幂等修复、验证后才能释放；连续空叶通过 next 正向寻找非空左邻，不更新右 prev 也无需反向持锁。relation generation 的 next 在 meta 写锁内计算。DROP 使用 GC 错误快照恢复，永久错误不被失败 DROP 覆盖或删除。 |
+| v1.40 | 2026-12-03 | Stage D 对抗审查修复裁决。**撤销 v1.39 “不更新右 prev 也无需反向持锁”**：合并按 DOWN/RIGHT 持锁 parent → 左邻 → 目标 → 右邻，同时修正右邻 `prev`。新增硬前置：绝不删空内部页、不移除 `-infinity` 哨兵、非空目标返回不可合并而非 `Corrupted`、候选扫描跳过不可合并叶。online 顺序固定为“加锁复核 → 先补 FPI → 背靠背追加 cleanup/free → 应用 → base+2 → 归销同锁”；`BTreePageCleanup` redo 在左邻仍指向目标时完成整条 unlink 并归还页面，`PageFreeV2` redo 只凭 payload 重接且对任何页先判 `pd_lsn`，目标新于记录即跳过。Checkpoint 在 `page_allocator` 锁内读 pending 并补写。redo 缓存 meta page，关系已 DROP 的记录直接跳过。`page_generation` 与 heap 代际随 checkpoint 写入 `meta/page-generations.meta`、`meta/heap-generations.meta` 并在重开时播种。DROP TABLE / DROP GRAPH 同时回收 B+Tree 索引页与 TOAST 链。新增裁决：删除内部页 slot 0 的 downlink 时分隔键交给顶替项，否则被合并范围成为路由空隙、重新插入耗尽重启预算；合并的左邻允许为存活的空叶，否则内部页仅剩的空子叶会卡住其右全部合并。登记限制：本阶段不删除内部页。 |
+| v1.41 | 2026-12-04 | Stage D 复核补充裁决：`prev` 只是提示，必须能沿 `next` 走回目标才采信，否则降级为经 downlink 与 `next` 的可信查找（代价为一层页数），不得报 `Corrupted`。可信查找的锚点必须用键范围证明在目标左侧——downlink 槽位按 `(key, child PageId)` 排序，等值分隔键下与链序不一致。悲观写下降把不可采信的提示上交、无锁解析后重入，解析结果跨重入累积（一次下降可经过多个陈旧叶）。合并计划的父页查找由全库扫描改为 `leaf_downlink`。登记：叶级左跳的无 latch 窗口依赖合并的关系级 `AccessExclusive`，在线合并前需先引入页回收宽限期。 |
+| v1.42 | 2026-12-04 | Stage D 深入审查：更正 v1.41 可信查找的锚点判据——候选的最后一条必须**严格小于**界（`(key, tid)` 全链唯一）。目标为空时界取其右侧第一个非空叶的首条目，该叶只有一条时恰等于界，`<=` 会把它当成锚点，走到链尾也回不到目标。 |
+| v1.43 | 2026-12-04 | Stage D 深入审查修复（三个 P1 均已端到端复现）：**代际快照的有效判据**——不旧于 superblock 即可播种，与 freelist 快照各自独立校验，代际文件写失败时 checkpoint 在推进 superblock 之前失败。此前检查点第 8、9 步之间掉电（或 8a、8b 之间掉电、或代际文件一次写失败）会让上个检查点之前分配的页永久失去来源、从此不可合并。**提交后的清理不得让 DROP 失败**——`drop_table_storage` 改为先尽力争集页清单、再移除全部活入口、其后只告警；此前三个 `?` 位于注册表移除之前，DROP 报错但标记已持久化，表仍可写、其间写入的行在重开时丢失、重试报 `Corrupted`、页永不回收。**`DROP TABLE` 回收 HNSW 索引的全部页**——新增带类型校验的 `pg_am_hnsw::relation_pages`，此前 HNSW meta/目录/节点页与 map 树页全部泄漏。`dropped-pages.bin` 帧上限 64 MiB，解码失败不阻塞启动。登记未修：DROP 提交到备忘录落盘之间的窗口、GC 隔离表永久条目（及其与“按 OID 键控、按名字加锁”的关系）、heap 出链到释放之间无补写、`base_generation` 未复核、可观测性与 DPT。 |
+| v1.44 | 2026-12-07 | Stage D 第三轮审查修复（两个 P2 与两项顺手修，各有回归与回退实验）：**页清单两阶段落盘**——DROP 在提交前持锁收集页与 `page_generation` 并落盘，提交后释放，提交失败丢弃，重开按 OID 是否仍在注册表裁决；此前清单在提交后才首次落盘，其间掉电整表页成孤儿。**redo 父页守卫**——`BTreePageCleanup` 对父页的槽位解析、编辑与“父项是否仍存在”的复核全部移入 `pd_lsn` 守卫，新于记录的父页镜像不再按本 operation 解析。**DROP 完成后清除 GC 条目**——在途批次结清后清除排队/隔离/错误条目并丢弃批次结果，批次加锁后核对入口 OID。**统计口径**——新增 `btree_pages_merged/freed`。接入两阶段时引入过一个回归并当场查清：`DROP GRAPH` 丢了目录 marker，当前进程不可见、重开后图以“有目录关系无 side file”复活；已补回并加图侧崩溃回归。按裁决不改、继续登记：heap 出链到释放之间无补写（Stage E 连同崩溃注入）、`base_generation` 未复核（放开在线合并前再设计）。 |
+| v1.45 | 2026-12-09 | heap 页出链与释放补做（Stage D 第四轮，原 v1.43 登记的 P3 改为修复）：空 page 的出链与归还改为一个操作——`HeapAM::unlink_and_release_page` 先向 BufferPool 登记 `HeapCleanup`，两条记录（`HeapCleanup`、`PageFree`）背靠背追加且先于任何内存生效，Checkpoint 对仍登记的出链在 begin 后成对补写，页归还与注销在同一 `page_allocator` 锁内完成，关系代际的发布放在移交之后（两条记录之后、移交之前没有可失败步骤）；`HeapCleanup` 的 redo 自己归还它解开的页，并对补写副本幂等（已压实的页跳过 compact）。出链记录若仍留着非 `Unused` 槽位则报 `Corrupted`，不释放装着元组的页。此前“unlink 后未 free”每次命中泄漏一页。新增回归：AM 级崩溃窗口矩阵（4 个停点 × 有无 checkpoint）、复用页不被重放释放、校验先于写日志、代际发布失败不搁浅页面，以及引擎级 GC 出链的崩溃注入。另登记：时序回归 `background_gc_makes_progress_with_back_to_back_writers` 在负载均值 8 以上整套并行时会失败（单独、串行通过），Stage E 裁决。；代际与记录的先后由 v1.46 更正。 |
+| v1.46 | 2026-12-09 | heap 出链的 post-free 代际先于记录落盘（Stage D 第四轮复核修复）：v1.45 把两次代际推进排在移交之后、且在推进之前就注销登记，`HeapCleanup` 落盘后其 redo 即归还页面，恢复会落在“页已释放、代际仍是旧值”，没有谁补写推进。现在两次推进（出链、归还各一次）在登记与两条记录之前写 WAL 并发布，恢复只会落在“页仍在链上”或“页已归还且代际恰为 base + 2”两种状态；登记因此不会活过它所欠的代际，checkpoint 的补写不变。只推迟注销并让 checkpoint 连代际一起补写不够：没有 checkpoint 时 WAL 里没有代际记录。新增两个停点，AM 级矩阵 12 格、引擎级 6 停点均同时断言页与代际。 |
