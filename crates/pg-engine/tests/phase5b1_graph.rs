@@ -279,7 +279,9 @@ fn graph_dml_and_reopen_preserve_items_indexes_and_sequence() {
         .into_iter()
         .find(|(_, values)| values[0] == Some(pg_engine::Datum::Int4(GRAPH_RECORD_EDGE)))
         .expect("edge inserted after reopen");
-    assert_eq!(edge.1[1], Some(pg_engine::Datum::Int8(4)));
+    // The first three IDs came from the durable 1..=64 reservation. Recovery
+    // starts after that reservation, leaving the explicitly permitted gap.
+    assert_eq!(edge.1[1], Some(pg_engine::Datum::Int8(65)));
     engine.shutdown();
 }
 
@@ -1106,5 +1108,126 @@ fn drop_graph_forgets_gc_and_removes_all_lifecycle_state() {
     engine.exec(None, "CREATE GRAPH memory DIRECTED").unwrap();
     assert_ne!(graph_oid(&engine), oid);
     validate_graph_indexes(&engine);
+    engine.shutdown();
+}
+
+#[test]
+fn graph_edge_ids_are_reserved_in_batches_and_never_reissued_after_crash() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path());
+    engine.exec(None, "CREATE GRAPH memory").unwrap();
+    for id in [1, 2] {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD NODE memory {id} PROPERTIES '{{}}'"),
+            )
+            .unwrap();
+    }
+    let edge_ids = |engine: &Engine| {
+        let mut ids = graph_rows(engine)
+            .into_iter()
+            .filter_map(|(_, values)| {
+                (values[0] == Some(pg_engine::Datum::Int4(GRAPH_RECORD_EDGE)))
+                    .then_some(values[1].clone())
+            })
+            .map(|value| match value {
+                Some(pg_engine::Datum::Int8(id)) => id,
+                other => panic!("edge id is not Int8: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    };
+    let sequence_advances = |dir: &Path| {
+        let config = EngineConfig::new(dir);
+        let mut reader = pg_storage::wal::reader::WalReader::open(
+            dir.join("wal"),
+            config.storage.wal_segment_size,
+        )
+        .unwrap();
+        let mut count = 0usize;
+        while let Some(record) = reader.next_record().unwrap() {
+            if record.record_type == pg_storage::wal::record::WalRecordType::SequenceAdvance {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    for _ in 0..3 {
+        engine
+            .exec(None, "GRAPH ADD EDGE memory 1 2 PROPERTIES '{}'")
+            .unwrap();
+    }
+    assert_eq!(edge_ids(&engine), vec![1, 2, 3]);
+    assert_eq!(sequence_advances(tmp.path()), 1);
+
+    // Do not shut down: reopen must recover the durable reservation (64), not
+    // merely the last issued edge ID (3), and must therefore continue at 65.
+    std::mem::forget(engine);
+    let engine = open(tmp.path());
+    engine
+        .exec(None, "GRAPH ADD EDGE memory 1 2 PROPERTIES '{}'")
+        .unwrap();
+    assert_eq!(edge_ids(&engine), vec![1, 2, 3, 65]);
+    assert_eq!(sequence_advances(tmp.path()), 2);
+    engine.shutdown();
+}
+
+#[test]
+fn graph_edge_sequence_reservation_clamps_at_int64_max() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path());
+    engine.exec(None, "CREATE GRAPH memory").unwrap();
+    for id in [1, 2] {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD NODE memory {id} PROPERTIES '{{}}'"),
+            )
+            .unwrap();
+    }
+    let sequence_oid = GraphStore::open(tmp.path(), graph_oid(&engine))
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .edge_sequence_oid;
+    let xid = engine.txn_manager().begin_txn();
+    let record =
+        pg_storage::wal::record::WalRecord::sequence_advance(sequence_oid, i64::MAX - 2, xid)
+            .unwrap();
+    let record_len = record.record_size() as u64;
+    let lsn = engine.storage().wal_writer().append(record).unwrap();
+    engine
+        .storage()
+        .wal_writer()
+        .flush_to(pg_storage::types::Lsn(lsn.0 + record_len))
+        .unwrap();
+    std::mem::forget(engine);
+
+    let engine = open(tmp.path());
+    for _ in 0..2 {
+        engine
+            .exec(None, "GRAPH ADD EDGE memory 1 2 PROPERTIES '{}'")
+            .unwrap();
+    }
+    let mut edge_ids = graph_rows(&engine)
+        .into_iter()
+        .filter_map(|(_, values)| {
+            (values[0] == Some(pg_engine::Datum::Int4(GRAPH_RECORD_EDGE)))
+                .then_some(values[1].clone())
+        })
+        .map(|value| match value {
+            Some(pg_engine::Datum::Int8(id)) => id,
+            other => panic!("edge id is not Int8: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    edge_ids.sort_unstable();
+    assert_eq!(edge_ids, vec![i64::MAX - 1, i64::MAX]);
+    assert!(matches!(
+        engine.exec(None, "GRAPH ADD EDGE memory 1 2 PROPERTIES '{}'"),
+        Err(EngineError::InvalidArgument(_))
+    ));
     engine.shutdown();
 }

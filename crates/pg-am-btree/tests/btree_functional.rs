@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use pg_am_btree::key::{decode_i32, encode_i32};
-use pg_am_btree::{btree_redo_handlers, BTreeAM, BTreeError, BTreeIndex, BTreeUndoHandler};
+use pg_am_btree::{
+    btree_redo_handlers, BTreeAM, BTreeError, BTreeIndex, BTreeUndoHandler, DeleteHint,
+};
 use pg_am_heap::HeapUndoHandler;
 
 use pg_am_heap::tuple::ColumnType;
@@ -232,6 +234,119 @@ fn delete_removes_entries_physically() {
     }
     assert_all_present(&index, n);
     index.validate().unwrap();
+}
+
+#[test]
+fn delete_hint_follows_right_hops_without_rescanning_empty_leaves() {
+    let (_tmp, engine, mut index) = setup();
+    for i in 0..3_000i32 {
+        index.insert(&key(i), tid(i as u64)).unwrap();
+    }
+    let mut prefix_hint = DeleteHint::new();
+    for i in 0..1_000i32 {
+        index
+            .delete_with_hint(&key(i), tid(i as u64), &mut prefix_hint)
+            .unwrap();
+    }
+
+    let target_key = key(1_000);
+    let target_tid = tid(1_000);
+    let target_leaf = index
+        .relation_pages()
+        .unwrap()
+        .into_iter()
+        .find(|page_id| {
+            let guard = engine.buffer_pool().pin(*page_id).unwrap();
+            let page: &[u8; pg_storage::types::PAGE_SIZE] = guard.page().try_into().unwrap();
+            if pg_am_btree::page::BtreePage::level(page).unwrap() != 0 {
+                return false;
+            }
+            (0..pg_am_heap::SlottedPage::slot_count(page) as u16).any(|slot| {
+                let Some(bytes) = pg_am_heap::SlottedPage::tuple(page, slot).unwrap() else {
+                    return false;
+                };
+                let (key, tid) = pg_am_btree::page::decode_leaf_entry(bytes).unwrap();
+                key == target_key.as_slice() && tid == target_tid
+            })
+        })
+        .expect("target entry must have a leaf");
+
+    let mut hint = DeleteHint::new();
+    let hits_before = engine.buffer_pool().hits();
+    for i in 0..1_000i32 {
+        assert!(matches!(
+            index.delete_with_hint(&key(i), tid(i as u64), &mut hint),
+            Err(BTreeError::EntryNotFound)
+        ));
+        assert_eq!(hint.leaf(), target_leaf);
+    }
+    let hits = engine.buffer_pool().hits() - hits_before;
+    assert!(
+        hits <= 3_000,
+        "ordered misses must not rescan the empty prefix: {hits} buffer hits"
+    );
+
+    index
+        .delete_with_hint(&target_key, target_tid, &mut hint)
+        .unwrap();
+    assert_eq!(hint.leaf(), target_leaf);
+    assert_eq!(index.lookup(&target_key).unwrap(), None);
+    index.validate().unwrap();
+}
+
+#[test]
+fn delete_hint_recomputes_the_slot_under_the_write_latch() {
+    use pg_am_btree::index::{
+        DELETE_HINT_WINDOW_ENTERED, DELETE_HINT_WINDOW_PARK, DELETE_HINT_WINDOW_RELEASE,
+    };
+    use std::sync::atomic::Ordering;
+
+    // Two entries exercise the old out-of-bounds slot; three also prove that
+    // the entry after the target cannot be deleted by mistake. The paired
+    // mutation intentionally violates the API's external-serialization
+    // contract to force the exact read-to-write window being defended.
+    for initial in [vec![10i32, 20], vec![10i32, 20, 30]] {
+        let (_tmp, engine, mut index) = setup();
+        for i in &initial {
+            index.insert(&key(*i), tid(*i as u64)).unwrap();
+        }
+        let am = BTreeAM::new(
+            Arc::clone(engine.buffer_pool()),
+            Arc::clone(engine.wal_writer()),
+        );
+        let mut other = am
+            .open_index(REL_OID, index.meta_page(), ColumnType::Int4)
+            .unwrap();
+        DELETE_HINT_WINDOW_ENTERED.store(0, Ordering::SeqCst);
+        DELETE_HINT_WINDOW_RELEASE.store(false, Ordering::SeqCst);
+        let worker = std::thread::spawn(move || {
+            DELETE_HINT_WINDOW_PARK.with(|armed| armed.set(true));
+            index.delete_with_hint(&key(20), tid(20), &mut DeleteHint::new())
+        });
+        let started = std::time::Instant::now();
+        while DELETE_HINT_WINDOW_ENTERED.load(Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "delete_with_hint did not reach its read-to-write window"
+            );
+            std::thread::yield_now();
+        }
+        other.delete(&key(10), tid(10)).unwrap();
+        DELETE_HINT_WINDOW_RELEASE.store(true, Ordering::SeqCst);
+        worker.join().unwrap().unwrap();
+        DELETE_HINT_WINDOW_RELEASE.store(false, Ordering::SeqCst);
+
+        assert_eq!(other.lookup(&key(10)).unwrap(), None);
+        assert_eq!(other.lookup(&key(20)).unwrap(), None);
+        for surviving in initial.into_iter().filter(|i| *i > 20) {
+            assert_eq!(
+                other.lookup(&key(surviving)).unwrap(),
+                Some(tid(surviving as u64)),
+                "entry {surviving} was deleted with a stale slot"
+            );
+        }
+        other.validate().unwrap();
+    }
 }
 
 #[test]

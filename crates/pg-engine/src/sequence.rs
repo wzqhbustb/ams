@@ -102,7 +102,12 @@ pub(crate) fn attrdefaults_table(first_page: pg_storage::types::PageId) -> Syste
 #[derive(Debug, Clone)]
 pub(crate) struct SequenceState {
     pub(crate) name: String,
+    /// Last value issued in this process. Ordinary sequences persist every
+    /// increment; Graph edge IDs may reserve a range ahead of this value.
     pub(crate) high_water: i64,
+    /// Durable upper bound reserved through WAL and the sequence catalog.
+    /// Recovery resumes after this bound, so unused reservations become holes.
+    pub(crate) reserved_high_water: i64,
 }
 
 #[derive(Debug, Default)]

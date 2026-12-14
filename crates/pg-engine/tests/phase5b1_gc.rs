@@ -3,10 +3,12 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use pg_am_heap::access_method::RelationDesc;
+use pg_am_heap::access_method::{AccessMethod, RelationDesc};
 use pg_am_heap::ColumnType;
+use pg_engine::planner::AmKind;
 use pg_engine::{Datum, Engine, EngineConfig, EngineError, QueryResult};
 use pg_storage::types::PageId;
+use pg_txn::Snapshot;
 use tempfile::TempDir;
 
 fn open(dir: &Path, max_pages: usize, max_estimated_bytes: u64) -> Engine {
@@ -66,6 +68,7 @@ fn gc_reclaims_heap_in_batches_and_honors_oldest_horizon() {
         "the old snapshot must pin every deleted version"
     );
     old.abort().unwrap();
+    let _ = engine.gc_take_batch_windows();
 
     // Merging the same relation twice must recollect from the oldest horizon,
     // not concatenate independently collected dead sets.
@@ -79,10 +82,323 @@ fn gc_reclaims_heap_in_batches_and_honors_oldest_horizon() {
     );
     assert!(stats.index_entries_already_gone > 0, "{stats:?}");
     assert!(stats.heap_pages_compacted >= 2, "{stats:?}");
+    let batch_windows = engine.gc_take_batch_windows();
+    assert_eq!(batch_windows.len(), stats.work_items as usize);
+    assert!(batch_windows
+        .iter()
+        .all(|window| window.table_oid == engine.describe_table("t").unwrap().oid));
     assert!(engine.gc_is_idle());
     assert!(ids(engine.exec(None, "SELECT id FROM t").unwrap()).is_empty());
     assert_eq!(engine.gc_once().unwrap().dead_tuples, 0);
     engine.shutdown();
+}
+
+#[test]
+fn gc_sorts_dead_index_keys_for_shuffled_heap_layout() {
+    fn gc_hits(shuffled: bool) -> u64 {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path(), 64, 1024 * 1024);
+        engine
+            .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+            .unwrap();
+        let mut insert_ids = (1..=4_000i64).collect::<Vec<_>>();
+        if shuffled {
+            let mut state = 0x1234_5678_9abc_def0u64;
+            for i in (1..insert_ids.len()).rev() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let j = (state >> 33) as usize % (i + 1);
+                insert_ids.swap(i, j);
+            }
+        }
+        for chunk in insert_ids.chunks(100) {
+            let values = chunk
+                .iter()
+                .map(|id| format!("({id}, 'payload-{id}')"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            engine
+                .exec(None, &format!("INSERT INTO t VALUES {values}"))
+                .unwrap();
+        }
+        // Bulk-build the same ordered index shape for both heap layouts. DML
+        // eagerly removes the entries; GC must still enumerate its idempotent
+        // cleanup in encoded-key order rather than random heap order.
+        engine.create_index("t", "id").unwrap();
+        assert_eq!(
+            engine.exec(None, "DELETE FROM t WHERE id <= 3000").unwrap(),
+            QueryResult::Affected(3_000)
+        );
+        let hits_before = engine.storage().buffer_pool().hits();
+        let stats = engine.gc_once().unwrap();
+        let hits = engine.storage().buffer_pool().hits() - hits_before;
+        assert_eq!(stats.dead_tuples, 3_000, "{stats:?}");
+        assert_eq!(stats.index_entries_already_gone, 3_000, "{stats:?}");
+        assert_eq!(
+            ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+            1_000
+        );
+        engine.validate_index("t", "id").unwrap();
+        engine.shutdown();
+        hits
+    }
+
+    let ordered_hits = gc_hits(false);
+    let shuffled_hits = gc_hits(true);
+    assert!(
+        shuffled_hits <= ordered_hits + ordered_hits / 4 + 2_048,
+        "shuffled heap layout must not multiply descents/empty-leaf scans: ordered={ordered_hits}, shuffled={shuffled_hits}"
+    );
+}
+
+#[test]
+fn gc_sorts_graph_keys_for_shuffled_heap_layout() {
+    fn gc_hits(shuffled: bool) -> u64 {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path(), 64, 1024 * 1024);
+        engine.exec(None, "CREATE GRAPH memory").unwrap();
+        let mut node_ids = (1..=4_000i64).collect::<Vec<_>>();
+        if shuffled {
+            let mut state = 0x1234_5678_9abc_def0u64;
+            for i in (1..node_ids.len()).rev() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let j = (state >> 33) as usize % (i + 1);
+                node_ids.swap(i, j);
+            }
+        }
+        for chunk in node_ids.chunks(100) {
+            let txn = engine.begin_txn().unwrap();
+            for id in chunk {
+                engine
+                    .exec(
+                        Some(&txn),
+                        &format!("GRAPH ADD NODE memory {id} PROPERTIES '{{}}'"),
+                    )
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // Delete the same key prefix in both trees; only the physical heap
+        // order differs. Nodes have no edge fanout, so this isolates the Graph
+        // branch while still exercising all three derived entries per node.
+        for first in (1..=3_000i64).step_by(100) {
+            let txn = engine.begin_txn().unwrap();
+            for id in first..first + 100 {
+                engine
+                    .exec(Some(&txn), &format!("GRAPH DELETE NODE memory {id}"))
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let hits_before = engine.storage().buffer_pool().hits();
+        let stats = engine.gc_once().unwrap();
+        let hits = engine.storage().buffer_pool().hits() - hits_before;
+        assert_eq!(stats.dead_tuples, 3_000, "{stats:?}");
+        assert_eq!(
+            stats.index_entries_removed + stats.index_entries_already_gone,
+            9_000,
+            "{stats:?}"
+        );
+        assert_eq!(
+            ids(engine
+                .exec(None, "GRAPH BFS memory 3001 OUT MAX_DEPTH 1")
+                .unwrap()),
+            vec![3_001]
+        );
+        for index in engine.indexes() {
+            if index.kind == AmKind::Graph {
+                pg_am_btree::BTreeIndex::open(
+                    std::sync::Arc::clone(engine.storage().buffer_pool()),
+                    std::sync::Arc::clone(engine.storage().wal_writer()),
+                    index.index_oid,
+                    index.meta_page,
+                    ColumnType::Bytea,
+                )
+                .unwrap()
+                .validate()
+                .unwrap();
+            }
+        }
+        engine.shutdown();
+        hits
+    }
+
+    let ordered_hits = gc_hits(false);
+    let shuffled_hits = gc_hits(true);
+    assert!(
+        shuffled_hits <= ordered_hits + ordered_hits / 4 + 2_048,
+        "Graph GC must sort encoded keys rather than heap order: ordered={ordered_hits}, shuffled={shuffled_hits}"
+    );
+}
+
+#[test]
+fn gc_sorts_hnsw_map_keys_for_shuffled_heap_layout() {
+    fn gc_hits(shuffled: bool) -> u64 {
+        const ROWS: i64 = 4_000;
+        const DELETED: i64 = 3_000;
+
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path(), 64, 1024 * 1024);
+        engine
+            .exec(
+                None,
+                "CREATE TABLE docs (id INT8, payload TEXT, embedding VECTOR(2))",
+            )
+            .unwrap();
+        engine
+            .exec(
+                None,
+                "CREATE INDEX docs_embedding ON docs USING hnsw (embedding vector_l2_ops)",
+            )
+            .unwrap();
+        let (hnsw_oid, map_page) = engine
+            .indexes()
+            .into_iter()
+            .find(|index| index.kind == AmKind::Hnsw)
+            .map(|index| (index.index_oid, index.map_page.unwrap()))
+            .unwrap();
+        let entry = engine.describe_table("docs").unwrap();
+        let columns = entry
+            .columns
+            .iter()
+            .map(|column| column.col_type)
+            .collect::<Vec<_>>();
+        let rel = RelationDesc {
+            rel_oid: entry.oid,
+            first_page: entry.first_page,
+            columns: &columns,
+        };
+        let mut node_ids = (1..=ROWS).collect::<Vec<_>>();
+        if shuffled {
+            let mut state = 0x1234_5678_9abc_def0u64;
+            for i in (1..node_ids.len()).rev() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let j = (state >> 33) as usize % (i + 1);
+                node_ids.swap(i, j);
+            }
+        }
+        // Build the real heap rows and sidecar map directly, without spending
+        // most of the test in HNSW graph construction. Every NodeId has a
+        // second live version, so GC skips graph deletion and this fixture
+        // isolates map-key ordering while preserving the real heap/map/WAL path.
+        let mut tids = vec![
+            pg_storage::types::Tid {
+                page_id: PageId::INVALID,
+                slot_id: 0,
+            };
+            ROWS as usize
+        ];
+        for chunk in node_ids.chunks(100) {
+            let xid = engine.txn_manager().begin_txn();
+            let mut snapshot = Snapshot::everything();
+            snapshot.set_current_xid(xid);
+            for id in chunk {
+                let node_id = (*id - 1) as u32;
+                for version in 0..2 {
+                    let tuple = pg_am_heap::tuple::encode_tuple_with_node_id(
+                        pg_am_heap::tuple::TupleHeader::new(
+                            pg_storage::types::TxnId::INVALID,
+                            pg_storage::types::TxnId::INVALID,
+                            0,
+                            [0; 16],
+                            pg_storage::types::Tid {
+                                page_id: PageId::INVALID,
+                                slot_id: 0,
+                            },
+                            0,
+                        ),
+                        &columns,
+                        &[
+                            Some(Datum::Int8(*id)),
+                            Some(Datum::Text("small".to_string())),
+                            Some(Datum::Vector(vec![*id as f32, 0.0])),
+                        ],
+                        node_id,
+                    )
+                    .unwrap();
+                    let mut tid = pg_storage::types::Tid {
+                        page_id: PageId::INVALID,
+                        slot_id: 0,
+                    };
+                    engine
+                        .heap()
+                        .insert(pg_am_heap::access_method::InsertContext {
+                            rel,
+                            snapshot: &snapshot,
+                            tuple: &tuple,
+                            out_tid: Some(&mut tid),
+                        })
+                        .unwrap();
+                    engine.hnsw_map_put(hnsw_oid, node_id, tid).unwrap();
+                    if version == 0 {
+                        tids[node_id as usize] = tid;
+                    }
+                }
+            }
+            engine.txn_manager().commit_txn(xid).unwrap();
+        }
+        // Leave map entries behind on purpose so GC performs real deletions.
+        for chunk in tids[..DELETED as usize].chunks(100) {
+            let xid = engine.txn_manager().begin_txn();
+            let mut snapshot = Snapshot::everything();
+            snapshot.set_current_xid(xid);
+            for tid in chunk {
+                engine
+                    .heap()
+                    .delete(pg_am_heap::access_method::DeleteContext {
+                        rel,
+                        snapshot: &snapshot,
+                        tid: *tid,
+                        clog: engine.clog().as_ref(),
+                    })
+                    .unwrap();
+            }
+            engine.txn_manager().commit_txn(xid).unwrap();
+        }
+        engine.queue_gc("docs").unwrap();
+        let hits_before = engine.storage().buffer_pool().hits();
+        let stats = engine.gc_once().unwrap();
+        let hits = engine.storage().buffer_pool().hits() - hits_before;
+        let errors = engine.gc_last_cycle_errors();
+        assert!(errors.is_empty(), "GC errors: {errors:?}");
+        assert_eq!(stats.dead_tuples, DELETED as u64, "{stats:?}");
+        assert_eq!(
+            stats.index_entries_removed + stats.index_entries_already_gone,
+            DELETED as u64,
+            "{stats:?}"
+        );
+        assert_eq!(
+            ids(engine.exec(None, "SELECT id FROM docs").unwrap()).len(),
+            (2 * ROWS - DELETED) as usize
+        );
+        let map = pg_am_btree::BTreeIndex::open(
+            std::sync::Arc::clone(engine.storage().buffer_pool()),
+            std::sync::Arc::clone(engine.storage().wal_writer()),
+            hnsw_oid,
+            map_page,
+            ColumnType::Int8,
+        )
+        .unwrap();
+        let deleted_key = pg_am_btree::encode_key(&Datum::Int8(0)).unwrap();
+        let surviving_key = pg_am_btree::encode_key(&Datum::Int8(DELETED)).unwrap();
+        assert_eq!(map.lookup_all(&deleted_key).unwrap().len(), 1);
+        assert_eq!(map.lookup_all(&surviving_key).unwrap().len(), 2);
+        map.validate().unwrap();
+        engine.shutdown();
+        hits
+    }
+
+    let ordered_hits = gc_hits(false);
+    let shuffled_hits = gc_hits(true);
+    assert!(
+        shuffled_hits <= ordered_hits + ordered_hits / 4 + 2_048,
+        "HNSW map GC must sort encoded keys rather than heap order: ordered={ordered_hits}, shuffled={shuffled_hits}"
+    );
 }
 
 #[test]
@@ -285,6 +601,476 @@ fn gc_reclaims_inverted_hnsw_and_btree_together() {
 }
 
 #[test]
+fn gc_joint_multi_am_snapshot_toast_empty_tokens_and_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path(), 1, 64);
+    engine
+        .exec(
+            None,
+            "CREATE TABLE docs (id INT8, content TEXT, embedding VECTOR(2), payload TEXT)",
+        )
+        .unwrap();
+    engine.create_index("docs", "id").unwrap();
+    engine
+        .exec(
+            None,
+            "CREATE INDEX docs_content ON docs USING inverted (content)",
+        )
+        .unwrap();
+    engine
+        .exec(
+            None,
+            "CREATE INDEX docs_embedding ON docs USING hnsw (embedding vector_l2_ops)",
+        )
+        .unwrap();
+
+    let initial_payload = |suffix: &str| format!("{}{suffix}", "x".repeat(2_500));
+    let values = [
+        format!("(1, 'rust graph', [1,0], '{}')", initial_payload("one")),
+        format!("(2, 'rust graph', [2,0], '{}')", initial_payload("two")),
+        format!("(3, 'rust graph', [30,0], '{}')", initial_payload("three")),
+        "(4, '', [4,0], 'empty-token-source')".to_string(),
+    ]
+    .join(", ");
+    engine
+        .exec(None, &format!("INSERT INTO docs VALUES {values}"))
+        .unwrap();
+
+    let graph_properties = format!("{{\"pad\":\"{}\"}}", "g".repeat(3_000));
+    engine.exec(None, "CREATE GRAPH memory").unwrap();
+    for id in 1..=3 {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD NODE memory {id} PROPERTIES '{graph_properties}'"),
+            )
+            .unwrap();
+    }
+    for (src, dst) in [(1, 2), (2, 3)] {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD EDGE memory {src} {dst} PROPERTIES '{graph_properties}'"),
+            )
+            .unwrap();
+    }
+
+    let assert_state = |engine: &Engine, reinserted: bool| {
+        let expected_rust = if reinserted {
+            vec![1, 2, 4]
+        } else {
+            vec![1, 4]
+        };
+        assert_eq!(
+            ids(engine
+                .exec(None, "SELECT id FROM docs WHERE content @@ 'rust'")
+                .unwrap()),
+            expected_rust
+        );
+        let expected_ann = if reinserted {
+            vec![1, 2, 3]
+        } else {
+            vec![1, 3, 4]
+        };
+        assert_eq!(
+            ids(engine
+                .exec(
+                    None,
+                    "SELECT id FROM docs ORDER BY embedding <-> '[0,0]' LIMIT 3",
+                )
+                .unwrap()),
+            expected_ann
+        );
+        let payload = rows(
+            engine
+                .exec(None, "SELECT payload FROM docs WHERE id = 1")
+                .unwrap(),
+        );
+        match &payload[0][0] {
+            Some(Datum::Text(text)) => assert!(text.ends_with("hot-2")),
+            other => panic!("surviving TOAST payload is not text: {other:?}"),
+        }
+        let payload_three = rows(
+            engine
+                .exec(None, "SELECT payload FROM docs WHERE id = 3")
+                .unwrap(),
+        );
+        match &payload_three[0][0] {
+            Some(Datum::Text(text)) => assert!(text.ends_with("three")),
+            other => panic!("shared TOAST payload is not text: {other:?}"),
+        }
+        let graph_table = engine
+            .indexes()
+            .into_iter()
+            .find(|index| index.kind == AmKind::Graph)
+            .map(|index| format!("__graph_{}", index.table_oid.0))
+            .unwrap();
+        let graph_rows = engine.scan(&graph_table, None).unwrap();
+        for node_id in [1, 3] {
+            let (_, values) = graph_rows
+                .iter()
+                .find(|(_, values)| {
+                    values[0] == Some(Datum::Int4(pg_am_graph::GRAPH_RECORD_NODE))
+                        && values[1] == Some(Datum::Int8(node_id))
+                })
+                .unwrap_or_else(|| panic!("graph node {node_id} missing after GC"));
+            match &values[4] {
+                Some(Datum::Jsonb(properties)) => {
+                    assert!(properties.contains("\"pad\""));
+                    assert!(properties.len() > 1_000);
+                }
+                other => panic!("graph properties are not JSONB: {other:?}"),
+            }
+        }
+        let expected_graph = if reinserted { vec![1, 2, 3] } else { vec![1] };
+        assert_eq!(
+            ids(engine
+                .exec(None, "GRAPH BFS memory 1 OUT MAX_DEPTH 2")
+                .unwrap()),
+            expected_graph
+        );
+        engine.validate_index("docs", "id").unwrap();
+        for index in engine.indexes() {
+            if index.kind == AmKind::Graph {
+                pg_am_btree::BTreeIndex::open(
+                    std::sync::Arc::clone(engine.storage().buffer_pool()),
+                    std::sync::Arc::clone(engine.storage().wal_writer()),
+                    index.index_oid,
+                    index.meta_page,
+                    ColumnType::Bytea,
+                )
+                .unwrap()
+                .validate()
+                .unwrap();
+            }
+        }
+    };
+
+    // Register a real old snapshot without taking a table lock that would
+    // deadlock the synchronous GC call below.
+    let old = engine.begin_txn().unwrap();
+    for suffix in ["hot-1", "hot-2"] {
+        let payload = initial_payload(suffix);
+        engine
+            .exec(
+                None,
+                &format!("UPDATE docs SET payload = '{payload}' WHERE id = 1"),
+            )
+            .unwrap();
+    }
+    engine.exec(None, "DELETE FROM docs WHERE id = 2").unwrap();
+    engine
+        .exec(None, "UPDATE docs SET content = '' WHERE id = 3")
+        .unwrap();
+    engine
+        .exec(None, "UPDATE docs SET embedding = [3,0] WHERE id = 3")
+        .unwrap();
+    engine
+        .exec(None, "UPDATE docs SET content = 'rust graph' WHERE id = 4")
+        .unwrap();
+    engine.exec(None, "GRAPH DELETE NODE memory 2").unwrap();
+    assert_state(&engine, false);
+
+    let pinned = engine.gc_once().unwrap();
+    assert_eq!(
+        pinned.dead_tuples, 0,
+        "the old snapshot must pin every joint-AM dead version: {pinned:?}"
+    );
+    assert_state(&engine, false);
+    old.abort().unwrap();
+
+    let stats = engine.gc_once().unwrap();
+    assert!(stats.dead_tuples >= 9, "{stats:?}");
+    assert!(stats.index_entries_removed > 0, "{stats:?}");
+    assert!(stats.toast_chunks_reclaimed > 0, "{stats:?}");
+    assert!(stats.work_items > 1, "{stats:?}");
+    assert!(engine.gc_last_cycle_errors().is_empty());
+    assert_state(&engine, false);
+    // Simulate a process crash: redo must recover every AM without first
+    // taking a clean checkpoint.
+    std::mem::forget(engine);
+
+    let engine = open(tmp.path(), 1, 64);
+    assert_state(&engine, false);
+    engine
+        .exec(
+            None,
+            &format!(
+                "INSERT INTO docs VALUES (2, 'rust graph', [2,0], '{}')",
+                initial_payload("two-reinserted")
+            ),
+        )
+        .unwrap();
+    engine
+        .exec(
+            None,
+            &format!("GRAPH ADD NODE memory 2 PROPERTIES '{graph_properties}'"),
+        )
+        .unwrap();
+    for (src, dst) in [(1, 2), (2, 3)] {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD EDGE memory {src} {dst} PROPERTIES '{graph_properties}'"),
+            )
+            .unwrap();
+    }
+    engine.gc_once().unwrap();
+    assert_state(&engine, true);
+    engine.shutdown();
+
+    let engine = open(tmp.path(), 1, 64);
+    assert_state(&engine, true);
+    engine.shutdown();
+}
+
+#[test]
+fn gc_joint_multi_am_concurrent_dml_and_gc() {
+    let tmp = TempDir::new().unwrap();
+    let engine = std::sync::Arc::new(open(tmp.path(), 1, 64));
+    engine
+        .exec(
+            None,
+            "CREATE TABLE docs (id INT8, content TEXT, embedding VECTOR(2), payload TEXT)",
+        )
+        .unwrap();
+    engine.create_index("docs", "id").unwrap();
+    engine
+        .exec(
+            None,
+            "CREATE INDEX docs_content ON docs USING inverted (content)",
+        )
+        .unwrap();
+    engine
+        .exec(
+            None,
+            "CREATE INDEX docs_embedding ON docs USING hnsw (embedding vector_l2_ops)",
+        )
+        .unwrap();
+    engine
+        .exec(
+            None,
+            "INSERT INTO docs VALUES (1, 'rust graph', [1,0], 'survivor')",
+        )
+        .unwrap();
+    engine.exec(None, "CREATE GRAPH memory").unwrap();
+    engine
+        .exec(None, "GRAPH ADD NODE memory 1 PROPERTIES '{}'")
+        .unwrap();
+
+    engine.start_gc();
+    let writer_engine = std::sync::Arc::clone(&engine);
+    let writer = std::thread::spawn(move || {
+        for offset in 0..12_i64 {
+            let id = 100 + offset;
+            writer_engine
+                .exec(
+                    None,
+                    &format!(
+                        "INSERT INTO docs VALUES ({id}, 'rust wave', [{id},0], 'payload-{id}')"
+                    ),
+                )
+                .unwrap();
+            writer_engine
+                .exec(
+                    None,
+                    &format!("UPDATE docs SET content = '' WHERE id = {id}"),
+                )
+                .unwrap();
+            writer_engine
+                .exec(None, &format!("DELETE FROM docs WHERE id = {id}"))
+                .unwrap();
+            writer_engine
+                .exec(
+                    None,
+                    &format!("GRAPH ADD NODE memory {id} PROPERTIES '{{}}'"),
+                )
+                .unwrap();
+            writer_engine
+                .exec(
+                    None,
+                    &format!("GRAPH ADD EDGE memory 1 {id} PROPERTIES '{{}}'"),
+                )
+                .unwrap();
+            writer_engine
+                .exec(None, &format!("GRAPH DELETE NODE memory {id}"))
+                .unwrap();
+        }
+    });
+    for _ in 0..3 {
+        engine.gc_once().unwrap();
+        std::thread::yield_now();
+    }
+    writer.join().unwrap();
+    engine.stop_gc();
+    engine.gc_once().unwrap();
+
+    assert!(engine.gc_last_cycle_errors().is_empty());
+    assert_eq!(
+        ids(engine
+            .exec(None, "SELECT id FROM docs WHERE content @@ 'rust'")
+            .unwrap()),
+        vec![1]
+    );
+    assert_eq!(
+        ids(engine
+            .exec(
+                None,
+                "SELECT id FROM docs ORDER BY embedding <-> '[0,0]' LIMIT 1",
+            )
+            .unwrap()),
+        vec![1]
+    );
+    assert_eq!(
+        ids(engine
+            .exec(None, "GRAPH BFS memory 1 OUT MAX_DEPTH 3")
+            .unwrap()),
+        vec![1]
+    );
+    engine.validate_index("docs", "id").unwrap();
+    for index in engine.indexes() {
+        if index.kind == AmKind::Graph {
+            pg_am_btree::BTreeIndex::open(
+                std::sync::Arc::clone(engine.storage().buffer_pool()),
+                std::sync::Arc::clone(engine.storage().wal_writer()),
+                index.index_oid,
+                index.meta_page,
+                ColumnType::Bytea,
+            )
+            .unwrap()
+            .validate()
+            .unwrap();
+        }
+    }
+    engine.shutdown();
+}
+
+#[test]
+fn reader_gc_and_dml_are_concurrent() {
+    let tmp = TempDir::new().unwrap();
+    let engine = std::sync::Arc::new(open(tmp.path(), 1, 64));
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    engine.create_index("t", "id").unwrap();
+    let values = (1..=100)
+        .map(|id| format!("({id}, 'payload-{id}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    engine
+        .exec(None, &format!("INSERT INTO t VALUES {values}"))
+        .unwrap();
+    engine.start_gc();
+
+    let writer_engine = std::sync::Arc::clone(&engine);
+    let writer = std::thread::spawn(move || {
+        for id in 101..=120 {
+            writer_engine
+                .exec(None, &format!("INSERT INTO t VALUES ({id}, 'new-{id}')"))
+                .unwrap();
+            writer_engine
+                .exec(
+                    None,
+                    &format!("UPDATE t SET payload = 'updated' WHERE id = {id}"),
+                )
+                .unwrap();
+            writer_engine
+                .exec(None, &format!("DELETE FROM t WHERE id = {id}"))
+                .unwrap();
+        }
+    });
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let engine = std::sync::Arc::clone(&engine);
+        readers.push(std::thread::spawn(move || {
+            for _ in 0..10 {
+                assert_eq!(
+                    engine.exec(None, "SELECT id FROM t WHERE id = 1").unwrap(),
+                    QueryResult::Rows {
+                        columns: vec!["id".to_string()],
+                        rows: vec![vec![Some(Datum::Int8(1))]],
+                    }
+                );
+            }
+        }));
+    }
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    engine.stop_gc();
+    assert!(engine.gc_last_cycle_errors().is_empty());
+    assert!(engine.gc_failed_relations().is_empty());
+    assert_eq!(
+        ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+        100
+    );
+    engine.validate_index("t", "id").unwrap();
+    engine.shutdown();
+}
+
+#[test]
+fn reader_merge_and_dml_are_concurrent() {
+    let tmp = TempDir::new().unwrap();
+    let engine = std::sync::Arc::new(open(tmp.path(), 1, 64));
+    engine
+        .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+        .unwrap();
+    engine.create_index("t", "id").unwrap();
+    let values = (1..=4000)
+        .map(|id| format!("({id}, 'payload-{id}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    engine
+        .exec(None, &format!("INSERT INTO t VALUES {values}"))
+        .unwrap();
+    engine.exec(None, "DELETE FROM t WHERE id <= 3000").unwrap();
+    engine.start_gc();
+
+    let writer_engine = std::sync::Arc::clone(&engine);
+    let writer = std::thread::spawn(move || {
+        for id in 4001..=4020 {
+            writer_engine
+                .exec(None, &format!("INSERT INTO t VALUES ({id}, 'new-{id}')"))
+                .unwrap();
+        }
+    });
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let engine = std::sync::Arc::clone(&engine);
+        readers.push(std::thread::spawn(move || {
+            for _ in 0..10 {
+                assert_eq!(
+                    engine
+                        .exec(None, "SELECT id FROM t WHERE id = 4000")
+                        .unwrap(),
+                    QueryResult::Rows {
+                        columns: vec!["id".to_string()],
+                        rows: vec![vec![Some(Datum::Int8(4000))]],
+                    }
+                );
+                assert!(
+                    ids(engine.exec(None, "SELECT id FROM t WHERE id = 1").unwrap()).is_empty()
+                );
+            }
+        }));
+    }
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    engine.stop_gc();
+    assert!(engine.gc_last_cycle_errors().is_empty());
+    assert!(engine.gc_failed_relations().is_empty());
+    assert_eq!(
+        ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
+        1020
+    );
+    engine.validate_index("t", "id").unwrap();
+    engine.shutdown();
+}
+
+#[test]
 fn background_gc_and_gc_once_share_results_and_stop_cleanly() {
     let tmp = TempDir::new().unwrap();
     let engine = std::sync::Arc::new(open(tmp.path(), 1, 64));
@@ -380,43 +1166,52 @@ fn background_gc_makes_progress_with_back_to_back_writers() {
     engine
         .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
         .unwrap();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut writers = Vec::new();
-    for writer in 0..2_i64 {
-        let engine = std::sync::Arc::clone(&engine);
-        let stop = std::sync::Arc::clone(&stop);
-        writers.push(std::thread::spawn(move || {
-            let mut next_id = writer * 1_000_000;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let values = (next_id..next_id + 20)
-                    .map(|id| format!("({id}, 'payload-{id}')"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                engine
-                    .exec(None, &format!("INSERT INTO t VALUES {values}"))
-                    .unwrap();
-                next_id += 20;
-            }
-        }));
-    }
-    std::thread::sleep(Duration::from_millis(50));
+    let table_oid = engine.describe_table("t").unwrap().oid;
+    let waiters = |engine: &Engine| {
+        engine
+            .table_lock_states()
+            .into_iter()
+            .find(|(oid, _)| *oid == table_oid)
+            .map(|(_, state)| state.waiters)
+            .unwrap_or_default()
+    };
+
+    // Hold the first writer's RowExclusive lock while GC queues behind it.
+    let first = engine.begin_txn().unwrap();
+    engine
+        .exec(Some(&first), "INSERT INTO t VALUES (1, 'a')")
+        .unwrap();
     engine.start_gc();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut completed = false;
-    while Instant::now() < deadline {
-        if engine.gc_is_idle() {
-            completed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while waiters(&engine).len() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "GC never queued for the table lock"
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
 
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    for writer in writers {
-        writer.join().unwrap();
+    // The second writer must queue behind GC, not bypass the FIFO queue.
+    let second_engine = std::sync::Arc::clone(&engine);
+    let second =
+        std::thread::spawn(move || second_engine.exec(None, "INSERT INTO t VALUES (2, 'b')"));
+    while waiters(&engine).len() != 2 {
+        assert!(
+            Instant::now() < deadline,
+            "second writer never queued behind GC"
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
+    let queued = waiters(&engine);
+    assert_eq!(queued[0].1, pg_txn::LockMode::AccessExclusive);
+    assert_eq!(queued[1].1, pg_txn::LockMode::RowExclusive);
+
+    first.commit().unwrap();
+    assert_eq!(second.join().unwrap().unwrap(), QueryResult::Affected(1));
     engine.stop_gc();
-    assert!(completed, "background GC starved behind two writers");
+    assert!(engine.gc_is_idle());
+    assert!(engine.gc_last_cycle_errors().is_empty());
+    assert!(engine.gc_failed_relations().is_empty());
     engine.shutdown();
 }
 
@@ -763,6 +1558,16 @@ fn gc_stats_report_index_merges_apart_from_heap_merges() {
     let stats = engine.gc_once().unwrap();
     assert!(stats.btree_pages_merged > 0, "{stats:?}");
     assert!(stats.btree_pages_freed >= stats.btree_pages_merged);
+    let windows = engine.gc_take_merge_windows();
+    assert_eq!(windows.len(), stats.btree_pages_merged as usize);
+    let table_oid = engine.describe_table("t").unwrap().oid;
+    let index_oid = engine.indexes()[0].index_oid;
+    assert!(windows.iter().all(|window| {
+        window.table_oid == table_oid
+            && window.index_oid == index_oid
+            && window.elapsed.as_nanos() > 0
+    }));
+    assert!(engine.gc_take_merge_windows().is_empty());
     assert_eq!(stats.heap_pages_merged, 0, "{stats:?}");
     assert_eq!(stats.heap_pages_freed, 0, "{stats:?}");
     engine.validate_index("t", "k").unwrap();

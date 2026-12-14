@@ -1,7 +1,7 @@
 //! Phase 5b-1 graph registry, DML, derived indexes, and bounded traversal.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use pg_am_btree::BTreeAM;
@@ -11,13 +11,14 @@ use pg_am_graph::{
     GRAPH_ITEM_COLUMNS, GRAPH_RECORD_EDGE, GRAPH_RECORD_NODE,
 };
 use pg_am_heap::access_method::{DeleteContext, InsertContext, UpdateContext};
-use pg_am_heap::tuple::{ColumnType, Datum};
-use pg_am_heap::{AccessMethod, UpdatableAM};
+use pg_am_heap::toast::{is_external, ToastPointer, TOAST_POINTER_SIZE, VARLENA_LEN_MASK};
+use pg_am_heap::tuple::{ColumnType, Datum, HEAP_HASNULL, HEAP_HAS_NODEID, TUPLE_HEADER_SIZE};
+use pg_am_heap::{AccessMethod, SlottedPage, TupleHeader, UpdatableAM};
 use pg_catalog::builtin_types::BYTEA_OID;
 use pg_catalog::system_tables::{
     SystemTableDef, PG_ATTRIBUTE, PG_CLASS, PG_INDEX, PG_RELPAGES, RELKIND_INDEX,
 };
-use pg_storage::types::{Oid, PageId, Tid, TxnId};
+use pg_storage::types::{Oid, PageId, Tid, TxnId, PAGE_SIZE};
 use pg_txn::{LockMode, Snapshot};
 
 use crate::engine::{
@@ -32,6 +33,11 @@ use crate::{EngineError, QueryResult, Result};
 const GRAPH_KEY_KINDS: [GraphKeyKind; 3] =
     [GraphKeyKind::Identity, GraphKeyKind::Out, GraphKeyKind::In];
 const GRAPH_ITEM_COLUMN_NAMES: [&str; 5] = ["record_type", "id", "src", "dst", "properties"];
+/// Byte length of `record_type` + `id` + `src` + `dst` in the heap tuple.
+const GRAPH_ITEM_FIXED_WIDTH: usize = 4 + 8 + 8 + 8;
+/// One durable sequence reservation covers a typical adjacency block. Unused
+/// values after rollback, shutdown, or crash are intentional, permitted holes.
+const GRAPH_EDGE_SEQUENCE_RESERVATION: i64 = 64;
 
 /// One live graph registration. The side file owns graph identity; the table
 /// entry and indexes are recovered from the ordinary catalogs.
@@ -298,6 +304,7 @@ impl Engine {
                     crate::sequence::SequenceState {
                         name: sequence_name.clone(),
                         high_water: 0,
+                        reserved_high_water: 0,
                     },
                 );
                 self.registry
@@ -450,7 +457,10 @@ impl Engine {
                 )));
             }
         }
-        let edge_id = self.nextval_oid(graph.metadata.edge_sequence_oid)?;
+        let edge_id = self.nextval_oid_with_batch(
+            graph.metadata.edge_sequence_oid,
+            GRAPH_EDGE_SEQUENCE_RESERVATION,
+        )?;
         let item = GraphItem::edge(edge_id, source_node_id, target_node_id, properties)
             .map_err(graph_error)?;
         self.graph_insert_item(snap, graph, &item)?;
@@ -1184,10 +1194,10 @@ impl Engine {
         let key = GraphKeyCodec::identity(record_type, id);
         let entry = self.graph_index(graph, GraphKeyKind::Identity)?;
         for tid in self.open_btree(&entry)?.lookup_all(&key)? {
-            let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
+            let Some((visible_tid, item)) = self.graph_read_visible_item_ids(snap, graph, tid)?
+            else {
                 continue;
             };
-            let item = self.graph_read_item_ids(graph, visible_tid)?;
             if item.record_type == record_type && item.id == id {
                 return Ok(Some((visible_tid, item)));
             }
@@ -1195,12 +1205,34 @@ impl Engine {
         Ok(None)
     }
 
-    fn graph_read_item_ids(&self, graph: &GraphEntry, tid: Tid) -> Result<GraphItemIds> {
-        // This raw row read never detoasts properties. Traversal needs only the
-        // fixed-width identity fields, not the JSONB payload.
-        let (values, _) =
-            self.read_row_by_tid_with_node_id(&graph.table, &column_types(&graph.table), tid)?;
-        graph_item_ids_from_values(&values)
+    fn graph_read_item_ids(&self, _graph: &GraphEntry, tid: Tid) -> Result<GraphItemIds> {
+        // Traversal needs only the fixed-width identity fields. Read them
+        // directly instead of validating and allocating the JSONB payload.
+        let guard = self.storage.buffer_pool().pin(tid.page_id)?;
+        let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+        let bytes = SlottedPage::tuple(page, tid.slot_id)?.ok_or_else(|| {
+            EngineError::Corrupted(format!("no tuple at {tid} for graph item readback"))
+        })?;
+        graph_item_ids_from_tuple(bytes)
+    }
+
+    fn graph_read_visible_item_ids(
+        &self,
+        snap: &Snapshot,
+        _graph: &GraphEntry,
+        tid: Tid,
+    ) -> Result<Option<(Tid, GraphItemIds)>> {
+        let guard = self.storage.buffer_pool().pin(tid.page_id)?;
+        let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+        let Some(visible_tid) = self.heap_tuple_visible_on_page(snap, page, tid)? else {
+            return Ok(None);
+        };
+        let bytes = SlottedPage::tuple(page, visible_tid.slot_id)?.ok_or_else(|| {
+            EngineError::Corrupted(format!(
+                "no tuple at {visible_tid} for visible graph item readback"
+            ))
+        })?;
+        Ok(Some((visible_tid, graph_item_ids_from_tuple(bytes)?)))
     }
 
     fn graph_has_visible_nodes(&self, snap: &Snapshot, graph: &GraphEntry) -> Result<bool> {
@@ -1216,10 +1248,10 @@ impl Engine {
                         key.len()
                     )));
                 }
-                let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
+                let Some((_, item)) = self.graph_read_visible_item_ids(snap, graph, tid)? else {
                     return Ok(true);
                 };
-                if self.graph_read_item_ids(graph, visible_tid)?.record_type == GRAPH_RECORD_NODE {
+                if item.record_type == GRAPH_RECORD_NODE {
                     found = true;
                     return Ok(false);
                 }
@@ -1237,7 +1269,7 @@ impl Engine {
         hits: &mut Vec<GraphHit>,
     ) -> Result<()> {
         let mut queue = VecDeque::from([start]);
-        let mut discovered = BTreeSet::from([queue[0].node_id]);
+        let mut discovered = HashSet::from([queue[0].node_id]);
         let mut response_bytes = 0usize;
         while let Some(work) = queue.pop_front() {
             self.push_graph_hit(
@@ -1291,7 +1323,7 @@ impl Engine {
         start: GraphWork,
         hits: &mut Vec<GraphHit>,
     ) -> Result<()> {
-        let mut visited = BTreeSet::new();
+        let mut visited = HashSet::new();
         let mut response_bytes = 0usize;
         self.graph_dfs_visit(
             snap,
@@ -1312,7 +1344,7 @@ impl Engine {
         request: &GraphTraversalRequest,
         work: GraphWork,
         hits: &mut Vec<GraphHit>,
-        visited: &mut BTreeSet<i64>,
+        visited: &mut HashSet<i64>,
         response_bytes: &mut usize,
     ) -> Result<()> {
         if !visited.insert(work.node_id) {
@@ -1370,10 +1402,10 @@ impl Engine {
         graph: &GraphEntry,
         direction: GraphDirection,
         node_id: i64,
-        discovered: &BTreeSet<i64>,
+        discovered: &HashSet<i64>,
         options: GraphTraversalOptions,
     ) -> Result<Vec<(i64, i64)>> {
-        let mut neighbors: BTreeMap<i64, i64> = BTreeMap::new();
+        let mut neighbors: HashMap<i64, i64> = HashMap::new();
         for kind in match direction {
             GraphDirection::Out => vec![GraphKeyKind::Out],
             GraphDirection::In => vec![GraphKeyKind::In],
@@ -1403,7 +1435,9 @@ impl Engine {
                 Ok(true)
             })?;
         }
-        Ok(neighbors.into_iter().collect())
+        let mut neighbors = neighbors.into_iter().collect::<Vec<_>>();
+        neighbors.sort_unstable_by_key(|(neighbor, _)| *neighbor);
+        Ok(neighbors)
     }
 
     fn graph_visit_adjacent_edges<F>(
@@ -1438,10 +1472,9 @@ impl Engine {
                 if key[..12] != start[..12] {
                     return Ok(false);
                 }
-                let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
+                let Some((_, item)) = self.graph_read_visible_item_ids(snap, graph, tid)? else {
                     return Ok(true);
                 };
-                let item = self.graph_read_item_ids(graph, visible_tid)?;
                 let matches = match kind {
                     GraphKeyKind::Out => item.src == node_id,
                     GraphKeyKind::In => item.dst == node_id,
@@ -1601,7 +1634,82 @@ fn graph_item_ids_from_values(values: &[Value]) -> Result<GraphItemIds> {
             "GraphItem properties are not JSONB or a TOAST pointer".to_string(),
         ));
     }
-    match *record_type {
+    graph_item_ids(*record_type, *id, *src, *dst)
+}
+
+/// Decode only GraphItem's four fixed-width identity fields and the varlena
+/// envelope. JSONB syntax is validated at DML time and when properties are
+/// actually read; traversal never detoasts or parses the payload.
+fn graph_item_ids_from_tuple(bytes: &[u8]) -> Result<GraphItemIds> {
+    let header = TupleHeader::read_from(bytes)?;
+    if header.natts() != GRAPH_ITEM_COLUMNS.len() || header.t_infomask & HEAP_HASNULL != 0 {
+        return Err(EngineError::Corrupted(
+            "GraphItem contains NULL or an unexpected attribute count".to_string(),
+        ));
+    }
+    let data = header.t_hoff as usize;
+    if data < TUPLE_HEADER_SIZE || data % 8 != 0 {
+        return Err(EngineError::Corrupted(format!(
+            "GraphItem has invalid t_hoff {data}"
+        )));
+    }
+    let fixed_end = data
+        .checked_add(GRAPH_ITEM_FIXED_WIDTH + 4)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| {
+            EngineError::Corrupted("GraphItem fixed-width fields are truncated".to_string())
+        })?;
+    let record_type = i32::from_le_bytes(bytes[data..data + 4].try_into().unwrap());
+    let id = i64::from_le_bytes(bytes[data + 4..data + 12].try_into().unwrap());
+    let src = i64::from_le_bytes(bytes[data + 12..data + 20].try_into().unwrap());
+    let dst = i64::from_le_bytes(
+        bytes[data + 20..data + GRAPH_ITEM_FIXED_WIDTH]
+            .try_into()
+            .unwrap(),
+    );
+    let vl_len = u32::from_le_bytes(
+        bytes[data + GRAPH_ITEM_FIXED_WIDTH..fixed_end]
+            .try_into()
+            .unwrap(),
+    );
+    let property_end = if is_external(vl_len) {
+        let end = data
+            .checked_add(GRAPH_ITEM_FIXED_WIDTH + TOAST_POINTER_SIZE)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| {
+                EngineError::Corrupted("GraphItem TOAST pointer is truncated".to_string())
+            })?;
+        ToastPointer::decode(&bytes[data + GRAPH_ITEM_FIXED_WIDTH..end])?;
+        end
+    } else {
+        let total = (vl_len & VARLENA_LEN_MASK) as usize;
+        if total < 4 {
+            return Err(EngineError::Corrupted(format!(
+                "GraphItem varlena length {total} is smaller than its header"
+            )));
+        }
+        data.checked_add(GRAPH_ITEM_FIXED_WIDTH + total)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| {
+                EngineError::Corrupted("GraphItem properties are truncated".to_string())
+            })?
+    };
+    let trailing = bytes.len() - property_end;
+    let expected_trailing = if header.t_infomask2 & HEAP_HAS_NODEID != 0 {
+        4
+    } else {
+        0
+    };
+    if trailing != expected_trailing {
+        return Err(EngineError::Corrupted(format!(
+            "GraphItem has {trailing} trailing bytes, expected {expected_trailing}"
+        )));
+    }
+    graph_item_ids(record_type, id, src, dst)
+}
+
+fn graph_item_ids(record_type: i32, id: i64, src: i64, dst: i64) -> Result<GraphItemIds> {
+    match record_type {
         GRAPH_RECORD_NODE if id == src && id == dst => {}
         GRAPH_RECORD_NODE => {
             return Err(EngineError::Corrupted(
@@ -1616,10 +1724,10 @@ fn graph_item_ids_from_values(values: &[Value]) -> Result<GraphItemIds> {
         }
     }
     Ok(GraphItemIds {
-        record_type: *record_type,
-        id: *id,
-        src: *src,
-        dst: *dst,
+        record_type,
+        id,
+        src,
+        dst,
     })
 }
 

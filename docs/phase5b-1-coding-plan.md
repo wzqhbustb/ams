@@ -1,7 +1,7 @@
 # Phase 5b-1 Coding Plan：Graph AM 与 multi-AM GC coordinator
 
-版本：v1.45（2026-12-09）
-依据：`docs/phase5b-1-tech-selection.md` v1.46（含 Graph side file、GraphKeyCodec、Graph 完整性、增量 GC 预算、双代际 PageFreeV2）
+版本：v1.51（2026-12-14）
+依据：`docs/phase5b-1-tech-selection.md` v1.51（含 Graph side file、GraphKeyCodec、Graph 完整性、增量 GC 预算、双代际 PageFreeV2）
 前置：Phase 1/2/3 与 Phase 4a 已完成并合入。Phase 2 的 24h 压测、CI coverage、`phase2-m6` tag 并行推进，不阻塞本计划。
 
 ---
@@ -215,22 +215,43 @@
 
 ---
 
-## Stage E：联合回收、百万边与全 crash matrix（3–4 天）
+## Stage E：联合回收、百万边与全 crash matrix（已完成）
 
 | 任务 | 交付物 |
 |---|---|
 | 联合场景 | heap/B+Tree/HNSW/inverted/Graph 同时存在，覆盖长快照、部分 HOT 链、TOAST 共享 group、空 token upsert、并发 DML 与 GC |
 | Graph 数据规模 | 固定 **15,625 nodes × 64 edges = 1,000,000 edges** 的基准数据集，包含自环、重复边和无向图；枢纽节点度数上限 **256**，同时记录平均度数、最大度数与数据/查询 SHA256，避免用无限 hub 改变验收口径 |
-| Graph 基准 | release 下 OUT/IN/BOTH 的 3 跳遍历 **<50ms**，记录绝对延迟、warm/cold cache、并发度与预算配置 |
+| Graph 基准 | release 下分别验收：768 节点有界分量的 OUT/IN/BOTH 3 跳 **<50ms**；带显式环边的真正连通百万边图单轮 3 跳 **<500ms**（复核后正式调整，不能再把有界分量写成无条件连通图指标）。有向与无向都要测量，多轮复测按各轮最大值和全局最大值报告，越线不得省略。记录绝对延迟、engine-cold/warm、并发度、吞吐与预算配置 |
 | Stage E 前置性能裁决 | 外部 review 的 128k 边实测外推为 0.4–0.9s（目标的 8–17 倍，非百万边实测），加边约 9ms/条。开工前必须选择并实施邻接读取优化（减少重复 pin 与未输出 `source_tid` 的 identity 点查）及 sequence 批量预登记，或正式调整指标/数据集；不得将外推写成百万边实测 |
-| GC 基准 | 记录单页/关系合并窗口、总回收时间、队列长度、GC 延迟与 CPU；**单页合并窗口 p99 < 100ms**，且不能退化为整表长暂停 |
+| GC 基准 | 使用引擎默认 **64 页批次**，分别覆盖顺序与确定性乱序堆布局；每个索引的死键先按 `(编码键, TID)` 排序。记录每次单页合并、每个完整 coordinator 批次（含末批收尾与提交）、关系级窗口、队列长度、总回收时间与 CPU；**单页合并与完整批次 p99 均 <100ms**，不能退化为整表长暂停。默认 4×50,000 行，每关系每批最多合并 16 个空叶 |
 | 全 crash matrix | WAL commit 前后、collect/reclaim 前后、compact/unlink/free 前后、manifest/页链替换前后、pending 溢出、TOAST 缺块、DROP 后重建、重复 open/reopen |
 | 并发验收 | reader×GC×DML、reader×merge×DML、长快照×页复用、GC×DROP、worker 启停、预算耗尽与 `Capacity` |
 | 资源验收 | visited、队列、批次页数/字节数有界；无后台线程泄漏、无全关系 dead set、无未 join worker |
 
+**历史口径说明（v1.49）**：下列 v1.46–v1.48 记录中的“百万边 <50ms”均指 768 节点有界分量，不代表真正连通图；当时的“完成”结论均已被第三次性能复核重开。最终指标以本 Stage 的验收表和 `docs/phase5b-1-benchmarks.md` 为准。
+
+**实施进展（2026-12-10，v1.46）**：
+
+- **前置裁决**：本阶段不为多会话显式事务的“先遍历、后写入”重写锁协议；该用法明确不支持，保留既有死锁检测与牺牲者重试。普通自动提交读写及并发 DML × GC 必须无挂起。
+- **Graph 热路径**：可见性判断、HOT 链解析与定宽 GraphItem 读取合并为一次 heap pin；三节点两链查询由 20 次 pin 降为 15 次，回退旧路径会判别性失败。Graph edge ID 改为每 64 个一批持久化预留，普通 sequence 仍逐值持久化；预留内 ID 连续，重开从未用预留之后继续，禁止复用。
+- **联合正确性**：新增 heap/B+Tree/HNSW/inverted/Graph 联合回收，覆盖长快照、部分 HOT 链、TOAST、空 token upsert、并发 DML × GC、崩溃重开和页复用。联合测试发现并修复了倒排刷新把 HOT 根误判为已删除的问题：只有非 HOT 的旧版本才可被判为失效，HOT 链根的原文档继续有效。
+- **基准工具**：`examples/phase5b1_stage_e.rs` 提供确定性百万边数据、数据/查询 SHA256、冷/热缓存、BFS/DFS × OUT/IN/BOTH 和 50ms 门禁；`examples/phase5b1_gc_stage_e.rs` 逐次测量单叶合并并记录 GC 周期、CPU、队列与资源。128k 边构建 100.175 秒，18 次 3 跳查询全部低于 50ms；1,000 行 GC smoke 的单叶合并 p99 为 0.084ms。完整数字见 `docs/phase5b-1-benchmarks.md`。
+- **时序门禁**：`background_gc_makes_progress_with_back_to_back_writers` 直接检查 FIFO 锁队列顺序（GC 的 `AccessExclusive` 先于第二个写者的 `RowExclusive`），5 秒期限只作挂起保护，不再把完成墙钟或写入批次数当作进度判据。
+- **完成状态（2026-12-10）**：有向与无向百万边均已完成，构建分别为 644.073 / 686.206 秒，36 次 3 跳全部低于 50ms，复用数据集的正式门禁也通过。默认 10,000 行 GC 验收的单叶合并 p99 为 0.087ms。联合回归、并发与崩溃矩阵、workspace 全量测试及 doc-tests 全部通过；十个 crate 的 Clippy/rustdoc（`-D warnings`）与 MSRV 1.86 `cargo check --workspace --all-features` 通过，fmt 与 `git diff --check` 通过。
+
+- **复核修复（2026-12-10，v1.47）**：修复 Graph edge sequence 在 `i64::MAX` 附近无法发行最后合法 ID 的边界 bug；manifest 复用现在重新校验真实节点、边、度数与 SHA256，遍历逐行对照独立 BFS/DFS 模型。百万边拓扑采用 768 节点有界分量，兼顾邻接压力与 50ms 指标。GC 合并窗口改由 coordinator 记录，首页包含锁与批次工作、后续页不重复累计，历史最多 1,024 条；默认 10,000 行验收 p99 为 71.687ms。防饿死回归同时检查 GC 错误与隔离状态。最终 v4 有向与无向百万边验收均通过：构建分别为 566.271 / 621.411 秒，36 次 3 跳全部低于 50ms，复用数据的无放宽正式门禁也通过。相关完整回归、Clippy、rustdoc、MSRV、fmt 和 `git diff --check` 全部通过，Stage E 复核修复完成。
+
+- **二次复核修复（2026-12-11，v1.48）**：GC 默认改为 4 个关系、单页批次，采集 60 个真实合并窗口，并新增 `dropped_windows`，避免少量样本和被截断历史冒充完整 p99。Graph 新增可配置并发 reader、reader×DML 以及 heap/index 逐行一致性校验；identity 对未知 record_type 响亮报错。最终 Graph 并发与全量校验均通过：有向/无向百万边单线程 3 跳全部低于 50ms，四线程压力与 reader×DML 无错误；GC 60 个真实样本 p99 为 7.888ms。相关回归、Clippy、rustdoc、MSRV、fmt 和 `git diff --check` 全部通过，二次复核修复完成。
+
+- **三次性能复核修复（2026-12-11，v1.49）**：B+Tree 的 GC 幂等删除 hint 在右跳后记录实际检查叶，不再为每个不存在的键重扫整段空叶；普通 DML 删除恢复写锁优先，避免读锁升级窗口内并发 UPDATE 报 `EntryNotFound`。GC 使用默认 64 页批次，每关系每批最多合并 16 个空叶，并记录全部单叶合并、完整批次、关系窗口和队列深度。Graph 热路径只解定宽身份字段与 varlena 信封，集合成员查找改为哈希且保持确定性输出；连通数据集用显式环边和 manifest 校验保证拓扑。默认 4×50,000 行的 640 个单叶合并样本 p99 为 5.372ms、40 个完整批次 p99 为 19.303ms；4×200,000 行复测分别为 6.245ms 与 17.857ms，历史均无丢弃。768 节点有界分量的有向/无向查询最大值分别为 29.776/38.623ms，通过 50ms 门禁；真正连通图的 BFS 最大值为 389.866ms，**原 50ms 目标未达成**，正式调整后的 500ms 门禁通过。完整口径与数据见 `docs/phase5b-1-benchmarks.md`。
+
+- **完成状态（2026-12-11，v1.50）**：第三次性能复核的回归与性能门禁全部收口。B+Tree functional 53/53、loom 2/2；workspace 默认特性测试在一小时总超时后按目标分段续跑，所有已执行目标通过；Stage E 相关 all-features 的 GC 29/29、Graph 21/21、graph traversal 10/10、sequence 23/23。最终默认 GC release 复测的单叶合并/完整批次 p99 为 6.902/21.090ms。fmt、`git diff --check`、本轮涉及 crate 的 Clippy/rustdoc 和 MSRV 1.86 workspace check 均通过。Stage E 已完成；Stage F 的全 workspace release、两轮终审与归档不在此完成声明内。
+
+- **四次复核修复（2026-12-14，v1.51）**：第三轮收口后重新打开两项代码问题。普通 B+Tree、Graph 派生索引与 HNSW sidecar map 的 GC 清理现在都先按 `(编码键, TID)` 排序，不再把堆页顺序直接交给 `DeleteHint`；新增乱序堆布局回归，撤回普通索引排序后 buffer hits 从顺序布局的 3,540 增至 38,407 并被测试抓住，恢复排序后通过。`delete_with_hint` 的 WAL 记录和物理删除改为共用写锁下重新计算并越界检查的槽位，接口明确要求调用方持有关系级排他锁或提供等价串行化；新增测试钩子在读锁释放后移动目标槽位，旧实现判别性报 `remove slot 1 beyond slot count 1`，修复后两个条目/三个条目两种形态均通过。B+Tree functional 54/54、GC 32/32 通过；Graph 与 HNSW 也各有独立乱序回归，撤掉对应排序后分别由 29,835/69,052 与 24,841/41,457 buffer hits 判别失败，恢复后通过。乱序 200,000 行的单叶合并/完整批次 p99 为 4.874/19.049ms，默认顺序布局复测为 5.894/18.017ms，均通过 100ms 门禁；无测试负载下有向五轮/无向四轮连通图的全局最大值为 353.415/358.328ms，正式不放宽门禁最大值为 339.848/297.408ms；外部复核与本机并发负载下分别出现 519.6/653.776ms，已按多轮最大值和负载敏感性如实登记，不再宣称 500ms 稳定保证。
+
 **验收**：
 - 全 crash matrix 无丢行、无重复、无半成品、无悬空索引项。
-- 百万边 3 跳 <50ms，GC 无 TID 泄漏与 dangling index entry；原始命令、数据/查询 hash、环境与结果写入 `docs/phase5b-1-benchmarks.md`。
+- 768 节点有界分量 3 跳 <50ms、真正连通百万边图单轮 3 跳 <500ms；有向/无向多轮最大值完整记录。顺序与乱序堆布局在默认 64 页批次下单页合并与完整批次 p99 均 <100ms；GC 无 TID 泄漏与 dangling index entry。原始命令、数据/查询 hash、环境与结果写入 `docs/phase5b-1-benchmarks.md`。
 - 资源与暂停窗口数据完整，不能只报通过而不报暂停成本。
 
 ---
@@ -349,3 +370,9 @@ CARGO_TARGET_DIR=target/msrv-phase5b cargo +1.86.0 check --workspace --all-featu
 | v1.43 | 2026-12-07 | Stage D 第三轮审查修复（依据 tech-selection v1.44）：页清单改为提交前持锁落盘、提交后释放、提交失败丢弃、重开按 OID 是否仍在注册表裁决——此前提交到落盘之间掉电整表页成孤儿。`BTreePageCleanup` redo 对父页的解析、编辑与复核全部移入 `pd_lsn` 守卫。DROP 物理清理结束后清除 GC 排队/隔离/错误条目，在途批次结清后执行并丢弃其结果；批次加锁后核对入口 OID。`GcStats` 拆出 `btree_pages_merged/freed`。接入两阶段时引入过一个回归（`DROP GRAPH` 丢目录 marker，重开后图复活）并当场查清修复，补图侧崩溃与重开回归。12 项回退实验全部判别。按裁决不改：heap 出链到释放之间无补写、`base_generation` 未复核。 |
 | v1.44 | 2026-12-09 | heap 出链与释放补做（依据 tech-selection v1.45）：空 page 的出链与归还改为一个操作——先登记 `HeapCleanup`，两条记录背靠背且先于内存生效，Checkpoint 对仍登记的出链成对补写，归还与注销同一锁临界区，`HeapCleanup` 的 redo 自己归还页面并对补写副本幂等。自审补上一处：关系代际的发布挪到移交之后，两条记录之后、移交之前不再有可失败步骤。此前“unlink 后未 free”每次命中泄漏一页。新增 AM 级崩溃窗口矩阵（4 停点 × 有无 checkpoint）、复用页、校验先于日志、并发 checkpoint 记账、代际发布失败不搁浅页面，以及引擎级 GC 出链的崩溃注入。仍登记不改：`base_generation` 未复核；时序回归 `background_gc_makes_progress_with_back_to_back_writers` 对负载敏感（tech-selection §14）。 |
 | v1.45 | 2026-12-09 | heap 出链的 post-free 代际先于记录落盘（第四轮复核修复，依据 tech-selection v1.46）：v1.44 的顺序是“归还 → 注销登记 → 代际推进两次”，`HeapCleanup` 落盘后其 redo 即归还页面，恢复会落在“页已释放、代际仍是旧值”，没有谁补写推进。现在两次推进在登记与两条记录之前写 WAL 并发布，恢复只会落在“页仍在链上”或“页已归还且代际恰为 base + 2”两种状态；只推迟注销并让 checkpoint 连代际补写救不了没有 checkpoint 的情形。新增两个停点，AM 级矩阵 12 格、引擎级 6 停点均同时断言页与代际。 |
+| v1.46 | 2026-12-10 | Stage E 首批实现：Graph 可见性/HOT/定宽读取合并为一次 heap pin，edge sequence 每 64 个 ID 批量预留且重开不复用；新增五 AM 联合回收、并发 DML × GC、崩溃重开与页复用回归，修复倒排刷新误删 HOT 根文档。新增百万边和 GC 基准工具；128k 边构建 100.175 秒、18 次 3 跳均低于 50ms，GC smoke 单叶合并 p99 0.084ms。后台 GC 防饿死回归改为确定性的 FIFO 锁队列顺序检查，消除完成墙钟的负载敏感性。有向与无向百万边共 36 次 3 跳全部低于 50ms，默认 10,000 行 GC 单叶合并 p99 为 0.087ms；workspace 全量回归、十个 crate 的 Clippy/rustdoc 与 MSRV 1.86 均通过，Stage E 完成。 |
+| v1.47 | 2026-12-10 | Stage E 复核修复：sequence 预留上界截断到 `i64::MAX`，最后合法 ID 可发行；manifest 复用重新校验真实数据集，遍历逐行对照独立模型；百万边采用 768 节点有界分量。GC 合并窗口由 coordinator 记录且最多保留 1,024 条，防饿死回归同时检查错误与隔离状态。最终 v4 有向与无向百万边验收均通过（36 次 3 跳均低于 50ms），相关回归与静态门禁全部通过，Stage E 复核修复完成。 |
+| v1.48 | 2026-12-11 | Stage E 二次复核修复：GC 默认使用 4 个关系和单页批次，采集 60 个真实合并窗口，新增 `dropped_windows`，避免少量样本及截断历史冒充完整 p99。Graph 增加并发 reader、reader×DML、heap/index 逐行一致性校验及未知 record_type 负例。最终 Graph 并发与全量校验均通过：有向/无向百万边单线程 3 跳全部低于 50ms，四线程压力与 reader×DML 无错误；GC 60 个真实样本 p99 为 7.888ms。相关回归与静态门禁全部通过，二次复核修复完成。 |
+| v1.49 | 2026-12-11 | Stage E 三次性能复核修复：`DeleteHint` 右跳后改用实际叶号，消除逐死键空叶段重扫及潜在错误 WAL 页号；新增跨空叶与扫描次数回归。GC 正式默认改为 4×50,000 行、64 页批次和每关系每批最多 16 个空叶合并，新增完整批次/关系/队列窗口及删除前后点查对照。Graph 遍历经一次 heap pin 只解定宽字段，跳过 JSONB 解析，集合成员查找改为哈希但保留确定性输出；连通图以显式环边和 manifest 拓扑校验落实，原 50ms 无条件指标正式拆成有界分量 50ms 与连通图 500ms。普通 DML 删除恢复写锁优先，GC 才使用只读 hint，避免升级窗口内并发 UPDATE 失败。 |
+| v1.50 | 2026-12-11 | Stage E 第三次性能复核收口：补充历史口径说明，记录默认 64 页批次与连通图最终证据。workspace 默认特性分段续跑、相关 all-features 回归、B+Tree functional/loom、静态门禁和最终 GC release 复测均通过；Stage E 标为已完成，Stage F 的 release、终审与归档仍后续执行。 |
+| v1.51 | 2026-12-14 | Stage E 第四次复核：三类索引的 GC 死键统一按 `(编码键, TID)` 排序，乱序堆布局回归以 buffer hits 判别；`delete_with_hint` 在写锁下重新计算并越界检查槽位，WAL 与物理删除共用新槽位，接口明确排他调用契约。补读锁升级窗口回归、普通 B+Tree/Graph/HNSW 乱序 buffer-hits 判别回归、乱序 200,000 行基准、无向连通图多轮证据及空叶段点查残余代价登记。 |

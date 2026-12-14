@@ -559,3 +559,42 @@ fn traversal_skips_neighbors_invisible_to_transaction_snapshot() {
     assert_eq!(error.to_string(), "graph \"nosuchgraph\" does not exist");
     engine.shutdown();
 }
+
+#[test]
+fn traversal_combines_visibility_and_fixed_width_reads() {
+    let tmp = TempDir::new().unwrap();
+    let engine = open(tmp.path());
+    engine.exec(None, "CREATE GRAPH memory").unwrap();
+    for id in 1..=3 {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD NODE memory {id} PROPERTIES '{{}}'"),
+            )
+            .unwrap();
+    }
+    for (src, dst) in [(1, 2), (2, 3)] {
+        engine
+            .exec(
+                None,
+                &format!("GRAPH ADD EDGE memory {src} {dst} PROPERTIES '{{}}'"),
+            )
+            .unwrap();
+    }
+    engine.checkpoint().unwrap();
+
+    let pool = engine.storage().buffer_pool();
+    let before = pool.hits() + pool.misses();
+    let (_, result) = rows(
+        engine
+            .exec(None, "GRAPH BFS memory 1 OUT MAX_DEPTH 2")
+            .unwrap(),
+    );
+    assert_eq!(result.len(), 3);
+    let pins = pool.hits() + pool.misses() - before;
+    // The one-pin visibility/readback path must not exceed the original
+    // fifteen pins, while unrelated B+Tree changes may legitimately reduce it.
+    // The old two-step visibility / readback path needed twenty pins.
+    assert!(pins <= 15, "pin count regression: {pins}");
+    engine.shutdown();
+}

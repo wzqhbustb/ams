@@ -1,13 +1,13 @@
 //! Incremental multi-AM garbage collection and its single-worker coordinator.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
-use pg_am_btree::BTreeError;
+use pg_am_btree::{BTreeError, DeleteHint};
 use pg_am_heap::access_method::RelationDesc;
 use pg_am_heap::tuple::ColumnType;
 use pg_am_heap::Vacuumable;
@@ -26,6 +26,36 @@ const GC_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 const GC_LOCK_RETRY: Duration = Duration::from_millis(10);
 const GC_ESTIMATED_BYTES_PER_PAGE: u64 = 1;
 const GC_ESTIMATED_BYTES_PER_TID: u64 = 64;
+const GC_MERGE_WINDOW_HISTORY: usize = 4096;
+const GC_BATCH_WINDOW_HISTORY: usize = 1024;
+const GC_MAX_MERGES_PER_RELATION_PER_BATCH: usize = 16;
+
+/// One successful B+Tree empty-leaf merge executed by the coordinator.
+/// Timing includes relation-lock acquisition, collection, and batch work up to
+/// this merge. Use [`GcBatchWindow`] for post-merge cycle-final work and commit.
+#[derive(Debug, Clone)]
+pub struct GcMergeWindow {
+    /// Heap relation whose batch owned the merge.
+    pub table_oid: Oid,
+    /// B+Tree relation (ordinary index, Graph index, or HNSW sidecar map).
+    pub index_oid: Oid,
+    /// Wall time from batch start (first merge) or the previous merge's
+    /// completion (subsequent merges) to this merge's completion.
+    pub elapsed: Duration,
+}
+
+/// One complete successful coordinator batch, including every work item.
+#[derive(Debug, Clone)]
+pub struct GcBatchWindow {
+    /// Heap relation processed by this batch.
+    pub table_oid: Oid,
+    /// Relations still queued after this batch was dequeued.
+    pub queue_remaining: usize,
+    /// Wall time from before relation-lock acquisition through batch commit.
+    /// This includes collection, index cleanup, heap reclaim, merges,
+    /// cycle-final TOAST/HNSW work, and the commit's WAL flush.
+    pub elapsed: Duration,
+}
 
 #[derive(Debug, Clone)]
 struct GcWorkItem {
@@ -171,6 +201,10 @@ struct GcInner {
     cv: Condvar,
     execute: Mutex<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    merge_windows: Mutex<VecDeque<GcMergeWindow>>,
+    dropped_merge_windows: std::sync::atomic::AtomicU64,
+    batch_windows: Mutex<VecDeque<GcBatchWindow>>,
+    dropped_batch_windows: std::sync::atomic::AtomicU64,
     max_pages: usize,
     max_estimated_bytes: u64,
 }
@@ -191,10 +225,48 @@ impl GcCoordinator {
                 cv: Condvar::new(),
                 execute: Mutex::new(()),
                 worker: Mutex::new(None),
+                merge_windows: Mutex::new(VecDeque::new()),
+                dropped_merge_windows: std::sync::atomic::AtomicU64::new(0),
+                batch_windows: Mutex::new(VecDeque::new()),
+                dropped_batch_windows: std::sync::atomic::AtomicU64::new(0),
                 max_pages,
                 max_estimated_bytes,
             }),
         }
+    }
+
+    fn dropped_merge_windows(&self) -> u64 {
+        self.inner
+            .dropped_merge_windows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_merge_window(&self, window: GcMergeWindow) {
+        let mut windows = self.inner.merge_windows.lock();
+        if windows.len() == GC_MERGE_WINDOW_HISTORY {
+            windows.pop_front();
+            self.inner
+                .dropped_merge_windows
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        windows.push_back(window);
+    }
+
+    fn dropped_batch_windows(&self) -> u64 {
+        self.inner
+            .dropped_batch_windows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_batch_window(&self, window: GcBatchWindow) {
+        let mut windows = self.inner.batch_windows.lock();
+        if windows.len() == GC_BATCH_WINDOW_HISTORY {
+            windows.pop_front();
+            self.inner
+                .dropped_batch_windows
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        windows.push_back(window);
     }
 
     /// Quarantine a relation being dropped until its physical cleanup is
@@ -605,6 +677,33 @@ impl Engine {
             .collect()
     }
 
+    /// Drain successful B+Tree merge windows recorded by the coordinator.
+    /// The first window in a batch starts before relation-lock acquisition;
+    /// later windows start at the previous merge's completion. This includes
+    /// lock and coordinator work without charging earlier merges twice. At
+    /// most the most recent 4096 windows are retained; older ones are dropped.
+    pub fn gc_take_merge_windows(&self) -> Vec<GcMergeWindow> {
+        self.gc.inner.merge_windows.lock().drain(..).collect()
+    }
+
+    /// Total number of merge windows discarded from the bounded history.
+    /// A non-zero value means a percentile over retained windows is not a
+    /// whole-history percentile and must be reported as such.
+    pub fn gc_dropped_merge_windows(&self) -> u64 {
+        self.gc.dropped_merge_windows()
+    }
+
+    /// Drain all retained successful coordinator batch windows. Unlike merge
+    /// windows, these include batches with no merge and run through commit.
+    pub fn gc_take_batch_windows(&self) -> Vec<GcBatchWindow> {
+        self.gc.inner.batch_windows.lock().drain(..).collect()
+    }
+
+    /// Total number of complete batch windows discarded from bounded history.
+    pub fn gc_dropped_batch_windows(&self) -> u64 {
+        self.gc.dropped_batch_windows()
+    }
+
     /// Queue one relation using the oldest currently registered snapshot XID.
     pub fn queue_gc(&self, table: &str) -> Result<()> {
         let entry = self.table_entry(table)?;
@@ -719,6 +818,8 @@ impl Engine {
     fn execute_gc_work(&self, item: GcWorkItem, interruptible: bool) -> Result<GcBatchOutcome> {
         let table = item.table.clone();
         let relation_oid = item.relation.rel_oid;
+        let batch_started = Instant::now();
+        let queue_remaining = self.gc.inner.state.lock().queue.len();
         let (next_page, mut stats) = self.auto_commit_with_pre(
             |xid| self.lock_gc_table_entry(xid, &table, interruptible),
             |_snap, entry| {
@@ -739,6 +840,8 @@ impl Engine {
                     entry,
                     horizon,
                     base_generation,
+                    batch_started,
+                    last_merge_completed: std::sync::Mutex::new(None),
                     generations: BTreeMap::new(),
                     next_page: item.next_page,
                 };
@@ -753,6 +856,11 @@ impl Engine {
                 Ok((resume_after, stats))
             },
         )?;
+        self.gc.record_batch_window(GcBatchWindow {
+            table_oid: relation_oid,
+            queue_remaining,
+            elapsed: batch_started.elapsed(),
+        });
         // The table lock is gone and the batch is not settled yet: the only
         // moment at which a DROP can complete while a batch is in flight.
         #[cfg(test)]
@@ -817,6 +925,8 @@ struct EngineGcParticipant<'a> {
     entry: TableEntry,
     horizon: TxnId,
     base_generation: u64,
+    batch_started: Instant,
+    last_merge_completed: std::sync::Mutex<Option<Instant>>,
     /// Collect-time structural generation of each B+Tree relation. These are
     /// independent of the table's heap horizon and must not be conflated.
     generations: BTreeMap<Oid, u64>,
@@ -957,6 +1067,9 @@ impl EngineGcParticipant<'_> {
         stats: &mut GcStats,
     ) -> Result<()> {
         for (index, col_index) in self.engine.indexes_of(&self.entry) {
+            // Dead tuples arrive in heap order. Each index needs its own
+            // encoded-key order so DeleteHint does not fall back to a full
+            // descent (and an empty-leaf walk) whenever the key regresses.
             match index.kind {
                 AmKind::Graph => {
                     let kind = crate::engine::graph::graph_key_kind_from_column(&index.column)
@@ -967,13 +1080,19 @@ impl EngineGcParticipant<'_> {
                             ))
                         })?;
                     let mut btree = self.engine.open_btree(&index)?;
-                    let mut pages = BTreeSet::new();
+                    let mut entries = Vec::with_capacity(keys.len());
                     for (tid, values) in keys {
                         let key = crate::engine::graph::graph_key_from_values(kind, values)?;
-                        match btree.delete(&key, *tid) {
+                        entries.push((key, *tid));
+                    }
+                    entries.sort_by(|(ka, ta), (kb, tb)| ka.cmp(kb).then(ta.cmp(tb)));
+                    let mut pages = BTreeSet::new();
+                    let mut hint = DeleteHint::default();
+                    for (key, tid) in entries {
+                        match btree.delete_with_hint(&key, tid, &mut hint) {
                             Ok(()) => {
                                 stats.index_entries_removed += 1;
-                                pages.insert(btree.descend_to_leaf(&key, tid)?.0);
+                                pages.insert(hint.leaf());
                             }
                             Err(BTreeError::EntryNotFound) => {
                                 stats.index_entries_already_gone += 1;
@@ -991,7 +1110,7 @@ impl EngineGcParticipant<'_> {
                         continue;
                     };
                     let handle = self.engine.hnsw_handle(&index)?;
-                    let mut pages = BTreeSet::new();
+                    let mut entries = Vec::with_capacity(keys.len());
                     for (tid, _) in keys {
                         let Some(node_id) = self.engine.read_node_id_by_tid(rel.columns, *tid)?
                         else {
@@ -1000,9 +1119,15 @@ impl EngineGcParticipant<'_> {
                         let key = pg_am_btree::encode_key(&pg_am_heap::tuple::Datum::Int8(
                             i64::from(node_id),
                         ))?;
+                        entries.push((key, *tid, node_id));
+                    }
+                    entries.sort_by(|(ka, ta, _), (kb, tb, _)| ka.cmp(kb).then(ta.cmp(tb)));
+                    let mut pages = BTreeSet::new();
+                    let mut hint = DeleteHint::default();
+                    for (key, tid, node_id) in entries {
                         let mut live_version = false;
                         for ctid in map.lookup_all(&key)? {
-                            if ctid == *tid {
+                            if ctid == tid {
                                 continue;
                             }
                             if !self.engine.tuple_dead_at_horizon(ctid, self.horizon)? {
@@ -1021,10 +1146,10 @@ impl EngineGcParticipant<'_> {
                                 Err(error) => return Err(error.into()),
                             }
                         }
-                        match map.delete(&key, *tid) {
+                        match map.delete_with_hint(&key, tid, &mut hint) {
                             Ok(()) => {
                                 stats.index_entries_removed += 1;
-                                pages.insert(map.descend_to_leaf(&key, tid)?.0);
+                                pages.insert(hint.leaf());
                             }
                             Err(BTreeError::EntryNotFound) => {
                                 stats.index_entries_already_gone += 1;
@@ -1038,7 +1163,7 @@ impl EngineGcParticipant<'_> {
                 }
                 _ => {
                     let mut btree = self.engine.open_btree(&index)?;
-                    let mut pages = BTreeSet::new();
+                    let mut entries = Vec::with_capacity(keys.len());
                     for (tid, values) in keys {
                         let Some(datum) = &values[col_index] else {
                             continue;
@@ -1049,10 +1174,16 @@ impl EngineGcParticipant<'_> {
                             continue;
                         }
                         let key = pg_am_btree::encode_key(datum)?;
-                        match btree.delete(&key, *tid) {
+                        entries.push((key, *tid));
+                    }
+                    entries.sort_by(|(ka, ta), (kb, tb)| ka.cmp(kb).then(ta.cmp(tb)));
+                    let mut pages = BTreeSet::new();
+                    let mut hint = DeleteHint::default();
+                    for (key, tid) in entries {
+                        match btree.delete_with_hint(&key, tid, &mut hint) {
                             Ok(()) => {
                                 stats.index_entries_removed += 1;
-                                pages.insert(btree.descend_to_leaf(&key, tid)?.0);
+                                pages.insert(hint.leaf());
                             }
                             Err(BTreeError::EntryNotFound) => {
                                 stats.index_entries_already_gone += 1;
@@ -1088,29 +1219,61 @@ impl EngineGcParticipant<'_> {
         Ok(generations)
     }
 
-    /// Merge at most one empty leaf per B+Tree relation and account for the
-    /// corresponding PageFreeV2. A generation mismatch simply skips this round.
+    /// Merge a bounded number of empty leaves per B+Tree relation and account
+    /// for the corresponding PageFreeV2. A generation mismatch simply skips
+    /// this round; successful merges refresh it for the next leaf.
     fn merge_btree_pages(&self, stats: &mut GcStats) -> Result<()> {
         for (index, _) in self.engine.indexes_of(&self.entry) {
-            let Some(expected) = self.generations.get(&index.index_oid).copied() else {
+            let Some(mut expected) = self.generations.get(&index.index_oid).copied() else {
                 continue;
             };
-            let merged = match index.kind {
-                AmKind::BTree | AmKind::Graph => {
-                    let mut btree = self.engine.open_btree(&index)?;
-                    btree.merge_next_empty_leaf(expected)?
+            let mut merges = 0usize;
+            while merges < GC_MAX_MERGES_PER_RELATION_PER_BATCH {
+                let merge_started = self
+                    .last_merge_completed
+                    .lock()
+                    .expect("merge window lock poisoned")
+                    .unwrap_or(self.batch_started);
+                let merged = match index.kind {
+                    AmKind::BTree | AmKind::Graph => {
+                        let mut btree = self.engine.open_btree(&index)?;
+                        btree.merge_next_empty_leaf(expected)?
+                    }
+                    _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                        let Some(mut map) = self.engine.open_hnsw_map(index.index_oid)? else {
+                            break;
+                        };
+                        map.merge_next_empty_leaf(expected)?
+                    }
+                    _ => false,
+                };
+                if !merged {
+                    break;
                 }
-                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
-                    let Some(mut map) = self.engine.open_hnsw_map(index.index_oid)? else {
-                        continue;
-                    };
-                    map.merge_next_empty_leaf(expected)?
-                }
-                _ => false,
-            };
-            if merged {
+                self.engine.gc.record_merge_window(GcMergeWindow {
+                    table_oid: self.entry.oid,
+                    index_oid: index.index_oid,
+                    elapsed: merge_started.elapsed(),
+                });
+                *self
+                    .last_merge_completed
+                    .lock()
+                    .expect("merge window lock poisoned") = Some(Instant::now());
                 stats.btree_pages_merged += 1;
                 stats.btree_pages_freed += 1;
+                merges += 1;
+                expected = match index.kind {
+                    AmKind::BTree | AmKind::Graph => {
+                        self.engine.open_btree(&index)?.relation_generation()
+                    }
+                    _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                        let Some(map) = self.engine.open_hnsw_map(index.index_oid)? else {
+                            break;
+                        };
+                        map.relation_generation()
+                    }
+                    _ => expected,
+                };
             }
         }
         Ok(())
@@ -1412,5 +1575,59 @@ mod tests {
         }
         let handle = inner.worker.lock().take().unwrap();
         assert!(handle.join().is_ok(), "worker panicked during Engine::drop");
+    }
+
+    #[test]
+    fn merge_window_history_is_bounded() {
+        let coordinator = GcCoordinator::new(1, 1);
+        for index in 0..(GC_MERGE_WINDOW_HISTORY as u64 + 76) {
+            coordinator.record_merge_window(GcMergeWindow {
+                table_oid: Oid(1),
+                index_oid: Oid(index),
+                elapsed: Duration::from_nanos(1),
+            });
+        }
+        assert_eq!(
+            coordinator.inner.merge_windows.lock().len(),
+            GC_MERGE_WINDOW_HISTORY
+        );
+        let windows = coordinator
+            .inner
+            .merge_windows
+            .lock()
+            .drain(..)
+            .collect::<VecDeque<_>>();
+        assert_eq!(windows.len(), GC_MERGE_WINDOW_HISTORY);
+        assert_eq!(windows.front().unwrap().index_oid, Oid(76));
+        assert_eq!(
+            windows.back().unwrap().index_oid,
+            Oid(GC_MERGE_WINDOW_HISTORY as u64 + 75)
+        );
+        assert_eq!(coordinator.dropped_merge_windows(), 76);
+        assert!(coordinator.inner.merge_windows.lock().is_empty());
+    }
+
+    #[test]
+    fn batch_window_history_is_bounded() {
+        let coordinator = GcCoordinator::new(1, 1);
+        for index in 0..1_100u64 {
+            coordinator.record_batch_window(GcBatchWindow {
+                table_oid: Oid(index),
+                queue_remaining: index as usize,
+                elapsed: Duration::from_nanos(1),
+            });
+        }
+        assert_eq!(coordinator.inner.batch_windows.lock().len(), 1_024);
+        let windows = coordinator
+            .inner
+            .batch_windows
+            .lock()
+            .drain(..)
+            .collect::<VecDeque<_>>();
+        assert_eq!(windows.len(), 1_024);
+        assert_eq!(windows.front().unwrap().table_oid, Oid(76));
+        assert_eq!(windows.back().unwrap().table_oid, Oid(1_099));
+        assert_eq!(coordinator.dropped_batch_windows(), 76);
+        assert!(coordinator.inner.batch_windows.lock().is_empty());
     }
 }

@@ -60,6 +60,10 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"], o
 [dev-dependencies]
 # integration tests drive a real engine on a temp data dir
 tempfile = "3"
+# Stage E dataset/query hashes (already used by pg-am-inverted)
+sha2 = "0.11"
+# Stage E benchmark process CPU accounting on Unix
+libc = "0.2"
 
 # The HNSW crash tests (m5_ghost_trap / m5_hnsw_crash_rounds) arm the
 # crash-window probe — enable the test-harness feature (unified with the

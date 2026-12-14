@@ -2215,6 +2215,7 @@ impl Engine {
                 crate::sequence::SequenceState {
                     name: name.clone(),
                     high_water: *high_water,
+                    reserved_high_water: *high_water,
                 },
             );
             if let Some(recovered_high_water) = recovered.get(&oid).copied() {
@@ -2269,6 +2270,7 @@ impl Engine {
                     crate::sequence::SequenceState {
                         name: name.to_string(),
                         high_water: 0,
+                        reserved_high_water: 0,
                     },
                 );
                 Ok(())
@@ -2304,17 +2306,43 @@ impl Engine {
     }
 
     fn nextval_oid(&self, oid: Oid) -> Result<i64> {
+        self.nextval_oid_with_batch(oid, 1)
+    }
+
+    /// Issue one sequence value, durably reserving `batch` values when the
+    /// current reservation runs out. Ordinary sequences use a batch of one;
+    /// Graph edge IDs use a larger batch because rollback and crash holes are
+    /// explicitly allowed. The issued and reserved bounds are separate so a
+    /// cached value never needs its own WAL flush or catalog update.
+    fn nextval_oid_with_batch(&self, oid: Oid, batch: i64) -> Result<i64> {
         let mut states = self.sequences.states.lock();
-        let current = states
+        let (current, reserved) = states
             .get(&oid)
+            .map(|state| (state.high_water, state.reserved_high_water))
             .ok_or_else(|| {
                 EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
-            })?
-            .high_water;
+            })?;
         let next = current.checked_add(1).ok_or_else(|| {
             EngineError::InvalidArgument(format!("sequence OID {oid} exhausted Int64 values"))
         })?;
-        self.advance_sequence_to_locked(&mut states, oid, next)
+        if current < reserved {
+            states
+                .get_mut(&oid)
+                .expect("sequence state disappeared while its lock was held")
+                .high_water = next;
+            return Ok(next);
+        }
+
+        // A short final reservation is still progress: the last valid value
+        // must be issued before the sequence is reported as exhausted.
+        let reserve_to = current.saturating_add(batch.max(1));
+        self.persist_sequence_high_water_locked(&mut states, oid, reserve_to)?;
+        let state = states
+            .get_mut(&oid)
+            .expect("sequence state disappeared while its lock was held");
+        state.reserved_high_water = state.reserved_high_water.max(reserve_to);
+        state.high_water = next;
+        Ok(next)
     }
 
     fn advance_sequence_to(&self, oid: Oid, high_water: i64) -> Result<i64> {
@@ -2338,6 +2366,34 @@ impl Engine {
         })?;
         if high_water <= current.high_water {
             return Ok(current.high_water);
+        }
+        self.persist_sequence_high_water_locked(states, oid, high_water)?;
+        let state = states
+            .get_mut(&oid)
+            .expect("sequence state disappeared while its lock was held");
+        state.high_water = high_water;
+        state.reserved_high_water = state.reserved_high_water.max(high_water);
+        Ok(high_water)
+    }
+
+    /// Persist a monotonic reservation without publishing any unissued value.
+    /// The caller updates its in-memory bounds only after this succeeds.
+    fn persist_sequence_high_water_locked(
+        &self,
+        states: &mut HashMap<Oid, crate::sequence::SequenceState>,
+        oid: Oid,
+        high_water: i64,
+    ) -> Result<()> {
+        if high_water < 0 {
+            return Err(EngineError::InvalidArgument(
+                "sequence high water must be non-negative".to_string(),
+            ));
+        }
+        let current = states.get(&oid).ok_or_else(|| {
+            EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
+        })?;
+        if high_water <= current.reserved_high_water {
+            return Ok(());
         }
         let name = current.name.clone();
         self.auto_commit_with_hooks(
@@ -2371,15 +2427,9 @@ impl Engine {
                     ],
                 )
             },
-            || {
-                if let Some(state) = states.get_mut(&oid) {
-                    state.high_water = high_water;
-                }
-                Ok(())
-            },
+            || Ok(()),
             || {},
-        )?;
-        Ok(high_water)
+        )
     }
 
     fn sequence_row_len(
@@ -2781,6 +2831,7 @@ impl Engine {
                             crate::sequence::SequenceState {
                                 name: sequence_name.clone(),
                                 high_water: 0,
+                                reserved_high_water: 0,
                             },
                         );
                     }
@@ -4777,6 +4828,18 @@ impl Engine {
     pub(crate) fn heap_tuple_visible(&self, snap: &Snapshot, tid: Tid) -> Result<Option<Tid>> {
         let guard = self.storage.buffer_pool().pin(tid.page_id)?;
         let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+        self.heap_tuple_visible_on_page(snap, page, tid)
+    }
+
+    /// Visibility lookup for an already pinned heap page. Keeping this separate
+    /// from the pin lets Graph read the visible version's fixed-width fields
+    /// without immediately pinning the same page a second time.
+    fn heap_tuple_visible_on_page(
+        &self,
+        snap: &Snapshot,
+        page: &[u8; PAGE_SIZE],
+        tid: Tid,
+    ) -> Result<Option<Tid>> {
         let Some(bytes) = SlottedPage::tuple(page, tid.slot_id)? else {
             return Ok(None);
         };
@@ -5293,8 +5356,11 @@ impl Engine {
     }
 
     /// Return whether `tid` is still the visible version written by `xid`.
-    /// Superseded versions must not be detoasted: their chunks may have been
-    /// legally reclaimed, and later WAL records will converge to the new row.
+    /// A non-HOT superseded version must not be detoasted: its chunks may have
+    /// been legally reclaimed, and later WAL records converge to the new row.
+    /// A HOT descendant instead proves that every indexed column is unchanged,
+    /// so the chain root's original document remains valid and must not be
+    /// mistaken for a deleted document when its WAL is first replayed.
     fn inverted_version_is_current(
         &self,
         snap: &Snapshot,
@@ -5302,15 +5368,18 @@ impl Engine {
         tid: Tid,
         xid: TxnId,
     ) -> Result<bool> {
-        if self.heap_tuple_visible(snap, tid)? != Some(tid) {
+        let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
             return Ok(false);
-        }
+        };
         let guard = self.storage.buffer_pool().pin(tid.page_id)?;
         let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
         let Some(bytes) = SlottedPage::tuple(page, tid.slot_id)? else {
             return Ok(false);
         };
         let (header, _) = decode_tuple(bytes, col_types)?;
+        if visible_tid != tid && header.t_infomask2 & pg_am_heap::tuple::HEAP_HOT_UPDATED == 0 {
+            return Ok(false);
+        }
         Ok(header.t_xmin == xid)
     }
 
@@ -8184,6 +8253,12 @@ impl Engine {
     /// commit/abort; 2PL, no downgrade). Re-acquisition upgrades in place,
     /// so calling this per statement is cheap and idempotent.
     ///
+    /// Snapshot contended table-lock queues for deterministic concurrency
+    /// diagnostics. Waiters are reported in FIFO order by the lock manager.
+    pub fn table_lock_states(&self) -> Vec<(Oid, pg_txn::TableLockState)> {
+        self.lock_manager.table_lock_states()
+    }
+
     /// Always the blocking `acquire`: there is no NOWAIT; a table-lock
     /// cycle is broken by the Stage R deadlock detector, which aborts the
     /// youngest participant with `LockError::DeadlockVictim`.
@@ -11433,6 +11508,72 @@ mod tests {
         let engine = open(tmp.path());
         assert_eq!(query_ids(&engine, "shared"), vec![1, 3, 4, 5]);
         assert_eq!(query_ids(&engine, "toast"), vec![4]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn inverted_hot_chain_survives_gc() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine
+            .exec(None, "CREATE TABLE t (id INT8, content TEXT, payload TEXT)")
+            .unwrap();
+        engine
+            .exec(
+                None,
+                "CREATE INDEX content_idx ON t USING inverted (content)",
+            )
+            .unwrap();
+        let index_oid = engine.indexes()[0].index_oid;
+        engine
+            .exec(
+                None,
+                &format!(
+                    "INSERT INTO t VALUES (1, 'rust graph', '{}')",
+                    "x".repeat(2_500)
+                ),
+            )
+            .unwrap();
+        let old = engine.begin_txn().unwrap();
+        for suffix in ["hot-1", "hot-2"] {
+            engine
+                .exec(
+                    None,
+                    &format!(
+                        "UPDATE t SET payload = '{}{suffix}' WHERE id = 1",
+                        "y".repeat(2_500)
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            engine
+                .exec(None, "SELECT id FROM t WHERE content @@ 'rust'")
+                .unwrap(),
+            QueryResult::Rows {
+                columns: vec!["id".to_string()],
+                rows: vec![vec![Some(Datum::Int8(1))]],
+            }
+        );
+        assert_eq!(engine.gc_once().unwrap().dead_tuples, 0);
+        old.abort().unwrap();
+        engine.gc_once().unwrap();
+        let hits = engine
+            .inverted_handle(index_oid)
+            .unwrap()
+            .lock()
+            .search_text("rust", None)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "HOT root disappeared from inverted index");
+        assert_eq!(
+            engine
+                .exec(None, "SELECT id FROM t WHERE content @@ 'rust'")
+                .unwrap(),
+            QueryResult::Rows {
+                columns: vec!["id".to_string()],
+                rows: vec![vec![Some(Datum::Int8(1))]],
+            }
+        );
         engine.shutdown();
     }
 

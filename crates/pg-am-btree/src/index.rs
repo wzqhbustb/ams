@@ -333,6 +333,13 @@ thread_local! {
     #[doc(hidden)]
     pub static SLOT0_WINDOW_PARK: Cell<bool> = const { Cell::new(false) };
 
+    /// Test hook (`test-hooks` feature): park `delete_with_hint` after its
+    /// read latch is dropped and before the write latch is acquired, so a
+    /// paired thread can prove the write-side slot is recomputed. One-shot
+    /// and thread-local; production builds carry no injection surface.
+    #[doc(hidden)]
+    pub static DELETE_HINT_WINDOW_PARK: Cell<bool> = const { Cell::new(false) };
+
     /// Stage D crash injection, fired once per arming: stop after pending
     /// registration but before the first merge WAL record, so only a
     /// checkpoint pair can recover the merge.
@@ -368,6 +375,17 @@ pub static SLOT0_WINDOW_ENTERED: std::sync::atomic::AtomicUsize =
 pub static SLOT0_WINDOW_RELEASE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Cross-thread signals for [`DELETE_HINT_WINDOW_PARK`]. Global because the
+/// paired mutator runs on another thread; only that test touches them.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static DELETE_HINT_WINDOW_ENTERED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static DELETE_HINT_WINDOW_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Park inside the slot-0 re-latch window while [`SLOT0_WINDOW_PARK`] is
 /// armed (see there). Bounded so a broken pairing cannot wedge the thread.
 /// Compiled only under `test-hooks`.
@@ -380,6 +398,24 @@ fn slot0_window_hook() {
     SLOT0_WINDOW_ENTERED.fetch_add(1, AtomicOrdering::SeqCst);
     let mut spins = 0usize;
     while !SLOT0_WINDOW_RELEASE.load(AtomicOrdering::SeqCst) {
+        std::thread::yield_now();
+        spins += 1;
+        if spins > (1usize << 28) {
+            break;
+        }
+    }
+}
+
+/// Park in the delete-hint read-to-write upgrade window while armed.
+#[cfg(feature = "test-hooks")]
+fn delete_hint_window_hook() {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    if !DELETE_HINT_WINDOW_PARK.with(|c| c.replace(false)) {
+        return;
+    }
+    DELETE_HINT_WINDOW_ENTERED.fetch_add(1, AtomicOrdering::SeqCst);
+    let mut spins = 0usize;
+    while !DELETE_HINT_WINDOW_RELEASE.load(AtomicOrdering::SeqCst) {
         std::thread::yield_now();
         spins += 1;
         if spins > (1usize << 28) {
@@ -435,6 +471,50 @@ pub struct SplitState {
     /// LSN of the emitted `BTreeSplitPrepare` record; also the left page's
     /// `pd_lsn` after Prepare — the Copy step's idempotency anchor.
     pub prepare_lsn: Lsn,
+}
+
+/// Placement state for ordered batch deletion. This is deliberately separate
+/// from `BTreeIndex` so independent batches cannot share stale placement state.
+#[derive(Debug, Clone)]
+pub struct DeleteHint {
+    leaf: PageId,
+    key: Vec<u8>,
+    tid: Tid,
+}
+
+impl DeleteHint {
+    /// Construct an empty hint; the first delete uses a normal descent.
+    pub fn new() -> Self {
+        Self {
+            leaf: PageId::INVALID,
+            key: Vec::new(),
+            tid: Tid {
+                page_id: PageId::INVALID,
+                slot_id: 0,
+            },
+        }
+    }
+
+    /// Leaf used by the most recent delete, for optional page compaction.
+    pub fn leaf(&self) -> PageId {
+        self.leaf
+    }
+
+    fn can_follow(&self, key: &[u8], tid: Tid) -> Result<bool> {
+        if self.leaf == PageId::INVALID {
+            return Ok(false);
+        }
+        if key != self.key.as_slice() {
+            return Ok(key > self.key.as_slice());
+        }
+        Ok(tid >= self.tid)
+    }
+}
+
+impl Default for DeleteHint {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A handle on one B+Tree index rooted at a meta page.
@@ -3521,14 +3601,11 @@ impl BTreeIndex {
     /// treat EntryNotFound as "already gone", not as corruption.
     pub fn delete(&mut self, key: &[u8], tid: Tid) -> Result<()> {
         let (leaf, _, _) = self.descend_to_leaf(key, &tid)?;
-        // Re-validate ownership under the write latch: a concurrent split
-        // may have moved the entry to a right sibling since the descent.
-        // A SPLIT_INCOMPLETE leaf (its Commit in flight) is deleted from
-        // normally — an in-window write is a designed Stage S case; only
-        // the page's cycle FPI is suppressed for this hold (see
-        // `pin_leaf_for_write`). LOCATE semantics: left hops stay enabled —
-        // the entry being deleted may be a split-boundary duplicate sitting
-        // left of its separator.
+        // Keep the ordinary DML path write-first. Taking a read latch first
+        // and upgrading afterwards opens a window in which a concurrent
+        // updater can legitimately remove the same entry; unlike GC's
+        // idempotent cleanup, DML must not turn that race into a statement
+        // failure. The leaf is re-validated under the write latch below.
         let (mut guard, _) = self.pin_leaf_for_write(leaf, key, &tid)?;
         // The WAL record must name the page the delete is APPLIED to — the
         // re-validated guard's page, which is not necessarily the descent's
@@ -3552,6 +3629,78 @@ impl BTreeIndex {
         BtreePage::remove_entry_at(page, slot)?;
         stamp_pd_lsn(page, lsn);
         Ok(())
+    }
+
+    /// Delete using the previous entry's leaf as a placement hint. GC and
+    /// other ordered batch deletions avoid a fresh root-to-leaf descent for
+    /// every key. Non-monotonic input falls back to the normal full descent;
+    /// every write is still re-validated under the leaf's write latch.
+    ///
+    /// The caller MUST hold the relation-level exclusive lock, or otherwise
+    /// serialize every mutation of this index. GC provides that serialization
+    /// with `AccessExclusive`; this hint is not a general concurrent batch
+    /// deletion protocol.
+    pub fn delete_with_hint(&mut self, key: &[u8], tid: Tid, hint: &mut DeleteHint) -> Result<()> {
+        let mut guard = if hint.can_follow(key, tid)? {
+            self.buffer_pool.pin(hint.leaf)?
+        } else {
+            let (leaf, _, _) = self.descend_to_leaf(key, &tid)?;
+            self.buffer_pool.pin(leaf)?
+        };
+        let mut leaf = guard.page_id();
+        let result = loop {
+            let page = as_page(&guard);
+            let pos = leaf_lower_bound(page, key, &tid)?;
+            let count = SlottedPage::slot_count(page);
+            if pos >= count {
+                let next = BtreePage::next(page)?;
+                if next == PageId::INVALID {
+                    break Err(BTreeError::EntryNotFound);
+                }
+                drop(guard);
+                guard = self.buffer_pool.pin(next)?;
+                // The hint and any later WAL record must name the page actually
+                // examined, not the empty leaf where this read walk started.
+                leaf = next;
+                continue;
+            }
+            let (k, t) = page::decode_leaf_entry(entry_bytes(page, pos as u16)?)?;
+            if k != key || t != tid {
+                break Err(BTreeError::EntryNotFound);
+            }
+            drop(guard);
+            #[cfg(feature = "test-hooks")]
+            delete_hint_window_hook();
+            let (mut guard, _) = self.pin_leaf_for_write(leaf, key, &tid)?;
+            leaf = guard.page_id();
+            let page = as_page_mut(&mut guard);
+            // The read-side slot is stale after the latch upgrade window.
+            // Recompute and bounds-check it before both the WAL record and
+            // the physical removal.
+            let pos = leaf_lower_bound(page, key, &tid)?;
+            let count = SlottedPage::slot_count(page);
+            if pos >= count {
+                break Err(BTreeError::EntryNotFound);
+            }
+            let (k, t) = page::decode_leaf_entry(entry_bytes(page, pos as u16)?)?;
+            if k != key || t != tid {
+                break Err(BTreeError::EntryNotFound);
+            }
+            let slot = pos as u16;
+            let rec = WalRecord::btree_delete(leaf, slot)?;
+            let lsn = self.wal_writer.append(rec)?;
+            BtreePage::remove_entry_at(page, slot)?;
+            stamp_pd_lsn(page, lsn);
+            break Ok(());
+        };
+        if result.is_ok() || matches!(result, Err(BTreeError::EntryNotFound)) {
+            *hint = DeleteHint {
+                leaf,
+                key: key.to_vec(),
+                tid,
+            };
+        }
+        result
     }
 
     /// Compact one page in place and WAL-log the compacted full-page image.
