@@ -1768,3 +1768,132 @@ fn graph_path_json_bytes(path: &[i64], suffix: Option<i64>) -> usize {
             .map(|node_id| node_id.to_string().len())
             .sum::<usize>()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pg_am_heap::tuple::{decode_tuple, encode_tuple, encode_tuple_with_node_id};
+
+    fn assert_ids_eq(actual: GraphItemIds, expected: GraphItemIds) {
+        assert_eq!(actual.record_type, expected.record_type);
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.src, expected.src);
+        assert_eq!(actual.dst, expected.dst);
+    }
+
+    #[test]
+    fn graph_item_ids_fast_path_matches_full_decode() {
+        let item = GraphItem::node(7, "{\"a\":1}".to_string()).unwrap();
+        let values = graph_values(&item);
+        let inline =
+            encode_tuple(crate::engine::tuple_header(0), &GRAPH_ITEM_COLUMNS, &values).unwrap();
+        let (_, decoded) = decode_tuple(&inline, &GRAPH_ITEM_COLUMNS).unwrap();
+        assert_ids_eq(
+            graph_item_ids_from_tuple(&inline).unwrap(),
+            graph_item_ids_from_values(&decoded).unwrap(),
+        );
+
+        let external_values = vec![
+            values[0].clone(),
+            values[1].clone(),
+            values[2].clone(),
+            values[3].clone(),
+            Some(Datum::External(ToastPointer {
+                va_rawsize: 16,
+                va_extsize: 16,
+                va_valueid: 42,
+                va_toastrelid: 43,
+            })),
+        ];
+        let external = encode_tuple(
+            crate::engine::tuple_header(0),
+            &GRAPH_ITEM_COLUMNS,
+            &external_values,
+        )
+        .unwrap();
+        let (_, decoded) = decode_tuple(&external, &GRAPH_ITEM_COLUMNS).unwrap();
+        assert_ids_eq(
+            graph_item_ids_from_tuple(&external).unwrap(),
+            graph_item_ids_from_values(&decoded).unwrap(),
+        );
+
+        let with_node_id = encode_tuple_with_node_id(
+            crate::engine::tuple_header(0),
+            &GRAPH_ITEM_COLUMNS,
+            &values,
+            99,
+        )
+        .unwrap();
+        let (_, decoded) = decode_tuple(&with_node_id, &GRAPH_ITEM_COLUMNS).unwrap();
+        assert_eq!(
+            pg_am_heap::tuple::tuple_node_id(&with_node_id, &GRAPH_ITEM_COLUMNS).unwrap(),
+            Some(99)
+        );
+        assert_ids_eq(
+            graph_item_ids_from_tuple(&with_node_id).unwrap(),
+            graph_item_ids_from_values(&decoded).unwrap(),
+        );
+
+        let edge = GraphItem::edge(5, 11, 22, "{\"kind\":\"edge\"}".to_string()).unwrap();
+        let edge_values = graph_values(&edge);
+        let edge_inline = encode_tuple(
+            crate::engine::tuple_header(0),
+            &GRAPH_ITEM_COLUMNS,
+            &edge_values,
+        )
+        .unwrap();
+        let (_, decoded) = decode_tuple(&edge_inline, &GRAPH_ITEM_COLUMNS).unwrap();
+        assert_ids_eq(
+            graph_item_ids_from_tuple(&edge_inline).unwrap(),
+            graph_item_ids_from_values(&decoded).unwrap(),
+        );
+
+        let edge_external_values = vec![
+            edge_values[0].clone(),
+            edge_values[1].clone(),
+            edge_values[2].clone(),
+            edge_values[3].clone(),
+            Some(Datum::External(ToastPointer {
+                va_rawsize: 16,
+                va_extsize: 16,
+                va_valueid: 42,
+                va_toastrelid: 43,
+            })),
+        ];
+        let edge_external = encode_tuple(
+            crate::engine::tuple_header(0),
+            &GRAPH_ITEM_COLUMNS,
+            &edge_external_values,
+        )
+        .unwrap();
+        let (_, decoded) = decode_tuple(&edge_external, &GRAPH_ITEM_COLUMNS).unwrap();
+        assert_ids_eq(
+            graph_item_ids_from_tuple(&edge_external).unwrap(),
+            graph_item_ids_from_values(&decoded).unwrap(),
+        );
+
+        let edge_with_node_id = encode_tuple_with_node_id(
+            crate::engine::tuple_header(0),
+            &GRAPH_ITEM_COLUMNS,
+            &edge_values,
+            99,
+        )
+        .unwrap();
+        let (_, decoded) = decode_tuple(&edge_with_node_id, &GRAPH_ITEM_COLUMNS).unwrap();
+        assert_ids_eq(
+            graph_item_ids_from_tuple(&edge_with_node_id).unwrap(),
+            graph_item_ids_from_values(&decoded).unwrap(),
+        );
+
+        for truncated in [
+            &inline[..inline.len() - 1],
+            &external[..external.len() - 1],
+            &with_node_id[..with_node_id.len() - 1],
+            &edge_inline[..edge_inline.len() - 1],
+            &edge_external[..edge_external.len() - 1],
+            &edge_with_node_id[..edge_with_node_id.len() - 1],
+        ] {
+            assert!(graph_item_ids_from_tuple(truncated).is_err());
+        }
+    }
+}

@@ -233,3 +233,13 @@ cargo run -p pg-engine --release --example phase5b1_gc_stage_e
 - `LOOM_MAX_PREEMPTIONS=2 cargo test -p pg-am-btree --test btree_loom --features loom`：第四次修复后 2/2，通过；测试体 603.26 秒，另有 1 分 16 秒编译时间
 
 静态门禁已通过：`cargo fmt --all -- --check`、`git diff --check`、pg-am-btree 与 pg-engine 的 `clippy --all-targets --all-features -- -D warnings`、两 crate 的 `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps`，以及 MSRV 1.86 的 `cargo check --workspace --all-features`。Stage E 相关 all-features 回归、顺序/乱序 GC release、连通图多轮复测与 B+Tree loom 均已通过，第四次性能复核完成收口；连通图在并发负载下的 500ms 越线按上文登记，不作为串行门禁通过的反证被隐藏。
+
+## Stage F：全量门禁与两轮审查收口
+
+- 第一轮补充 GraphItem 定宽解码与完整 `decode_tuple` 的等价回归，未发现 P0–P2；第二轮恢复与合并复核未发现新增 P1/P2/P3。
+- `cargo test --workspace` 首次两小时超时后，从 `m6_dml_hook` 与 pg-wire 分段续跑，所有已执行目标通过、无失败断言；`cargo test --workspace --release` 全量通过。
+- `cargo test -p pg-engine --features datafusion` debug/release 均全量通过；`pg-am-graph` debug/release 均 9/9，engine lib debug/release 均 161/161。
+- 全 feature 编译、MSRV 1.86、十 crate Clippy/rustdoc、CI 同步/Snapshot 守卫、fmt 与 `git diff --check` 全部通过。
+- B+Tree loom 2/2：split 模型通过，linearizable 模型在外部 SIGTERM 后单独复跑通过（2248.28s）；HNSW loom 4/4（510.28s）。进程终止不计为模型成功。
+- 提交前小复核：GraphItem 等价回归补 `id/src/dst` 分别为 5/11/22 的边及三种编码形态，src/dst 交换变异被测试抓住；ROADMAP 已注明 Stage F 未提交、CI 未运行。
+- Stage F 未重复进行性能实验；上文 Stage E 的顺序/乱序 GC 与连通图多轮数字是最终性能证据，不冒充 Stage F 新测量。

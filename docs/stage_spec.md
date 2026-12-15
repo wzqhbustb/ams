@@ -2008,3 +2008,124 @@ Prepare 已经把左页标 `SPLIT_INCOMPLETE`、右页初始化完毕，Copy 可
 
 - **checkpoint × CREATE INDEX 的 recycle floor 窄竞态**：floor 在 `trigger_checkpoint` 前读取；CREATE INDEX 若在 floor 读取后、checkpoint begin 前完成，其 backfill base 可能低于 begin_lsn 而未计入 floor，所需 WAL 段可能被回收，随后倒排刷新以 `rebuild required` 响亮报错。该失败不静默且可通过重建索引自愈，安全网行为符合预期，当前仅登记不扩大锁协议。候选根治是 storage checkpoint 锁内回调计算 floor，或 CREATE 与 checkpoint 锁同步。
 - **SnapshotFallback 的 candidate_count 口径**：`executor.rs` 在回退前记录的 candidate_count 会随 `plan.spec` 覆盖而丢失，EXPLAIN 无法看到被弃用 inverted 尝试的候选规模；这与 B+Tree 回退路径的设计取舍一致，只影响诊断，不影响结果。若未来需要该观测，应新增 attempted-candidates 字段并单独测试。
+
+## Phase 5b-1 Stage 0：Graph 契约、格式与恢复基线
+
+**状态**：✅ 完成（GraphItem/GraphKeyCodec/side file/AM 契约冻结；与后续 Stage A/B 基线 `0a50795` 对齐）。
+
+### 交付内容与关键约束
+
+- 新建 `pg-am-graph`，冻结节点/边 `GraphItem`、定宽身份字段与 JSONB 属性、identity/out/in 三套顺序保持键、图 side file 与 `GRAPH_AM_OID`。相等数值的节点 ID 与 edge ID 由 `record_type` 严格区分，邻接 key 必须包含完整前缀，损坏 key 不得静默当作删除捷径。
+- side file 使用有界 metadata frame、版本与 CRC 校验；Graph registry 必须同时核对 side file、heap relation、派生索引和 edge sequence。JSONB 在 DML 入口验证，在读取属性时再解析，遍历只解定宽身份字段与 varlena 信封。
+- `PageFreeV2` 以 `(relation_oid,base_generation,page_id)` 为幂等键，记录 sibling、base/post-unlink generation，禁止把旧 operation 重放到新租户页上。
+
+### 验证
+
+- `pg-am-graph` debug/release 均 **9/9**：GraphItem/GraphKeyCodec golden、非法 JSON、嵌套长度上限、side file 重开、坏 magic/version/CRC、重复创建不覆盖和显式不支持的 AM 操作。
+- `graph_item_ids_from_tuple` 与完整 `decode_tuple` 的等价回归覆盖 inline JSONB、TOAST 指针、NodeId 尾随字段及三种截断输入。
+
+## Phase 5b-1 Stage A：Graph DDL/DML 与派生索引
+
+**状态**：✅ 完成（与 Stage B 同基线 `0a50795`）。
+
+### 交付内容与关键约束
+
+- 实现 `CREATE/DROP GRAPH`、节点/边 DML、identity/out/in 派生 B+Tree、GraphItem heap/WAL、TOAST、edge sequence、事务回滚和 reopen。图内部关系名、索引名和 sequence 名均由单调 OID 派生，禁止复用旧关系状态。
+- `ADD NODE` 查重、`ADD EDGE` 两端存在性、`DELETE NODE` 级联删除在关系锁内完成；heap + WAL 是唯一事实源，派生索引与 heap 同事务、同 WAL，不允许第二份图事实源。
+- 非 HOT 更新保留旧索引项供旧快照读取，HOT 更新复用链根；edge ID 允许事务回滚/崩溃空洞，禁止回退或复用。
+
+### 审查回流与验证
+
+- 修复 Graph registry 缺 side file/索引/first_page 不一致的 fail-stop、并发重名、非 HOT 更新索引可见性、显式事务锁后快照 curcid、邻接 key 非 20 字节时的误级联删除等问题。
+- 覆盖事务、回滚、并发完整性、无向图、自环、TOAST、旧快照、loser 恢复和 sequence 重开；Graph DML 的读写锁升级限制明确登记，不支持多会话显式事务“先遍历后写入”。
+
+## Phase 5b-1 Stage B：确定性遍历、协议与时间范围
+
+**状态**：✅ 完成（commit `0a50795`）。
+
+### 交付内容与关键约束
+
+- BFS/DFS、OUT/IN/BOTH、无向图方向归一化、邻居去重与确定性排序；结果数、visited、响应字节硬预算，超限响亮返回 `Capacity`，不静默截断。
+- Graph registry 贯穿执行/EXPLAIN/Wire；Simple/Extended Query 的 JSONB 结果形状一致。补充 `BETWEEN` 边界归一化与 `Timestamptz` 参数绑定，额外 `AND` 不被误吞。
+- 遍历只读快照与 Guard 生命周期绑定；不可见邻居跳过，物理缺节点仍报 `Corrupted`。后续热路径合并 heap pin、HOT 链与定宽读取，跳过逐边 JSONB 解析，同时保持确定性输出。
+
+### 审查回流与验证
+
+- 覆盖空图、自环、重复边、TOAST 属性、旧快照、显式事务、MAX_DEPTH 0、预算、无向遍历、Simple/Extended 结果与 reopen 的确定性。
+- `phase5b1_graph_traversal` 默认/all-features 均 **10/10**，包括可见性、TOAST、pin 上界和定宽解码；`phase5b1_time_range` **2/2**。
+
+## Phase 5b-1 Stage C：增量 multi-AM GC coordinator
+
+**状态**：✅ 完成（commit `b768839`）。
+
+### 交付内容与关键约束
+
+- 单 worker + 手动 `gc_once` 共用执行互斥和增量 collect/reclaim；页/字节预算、续游标、horizon 重 collect、失败重试/关系隔离、Weak worker 与启停 join。heap/B+Tree/Graph/inverted/HNSW 全接入，不构造全关系 dead set。
+- GC 批次在取得表锁后注册快照；pg-txn 提供 FIFO `acquire_timeout`，避免快照钉住水位和背靠背写者饿死。末批 TOAST/HNSW 收尾保留在临界区内，并如实登记其非严格有界成本。
+- 多 AM 不做虚假跨引擎原子回滚：暂时错误重试，永久错误关系级隔离，worker unwind 清理 processing 并释放事务与锁。
+
+### 审查回流与验证
+
+- 修复干净页预算、末批游标、手动/后台互斥、快照 horizon、失败隔离复活、auto_commit panic 清理、普通 B+Tree 外部键无效 detoast，以及大键压缩后 FPI、freelist 页复用、重复键 downlink 与连续空叶左链搜索等历史不变量冲突。
+- `phase5b1_gc` 默认/all-features 均 **32/32**，覆盖 reader×GC×DML、reader×merge×DML、长快照、TOAST 共享 group、空 token upsert、DROP、预算与 crash；普通/Graph/HNSW 乱序清理均有 buffer-hits 判别回归。
+
+## Phase 5b-1 Stage D：空叶 merge、generation 与 DROP 生命周期
+
+**状态**：✅ 完成（commit `7745e12`）。
+
+### 交付内容与关键约束
+
+- 空非根叶在精确左邻、有效父 downlink、非空父页和代际匹配时合并；`BTreePageCleanup` 先写父项/链修复，`PageFreeV2` 最终释放。FPI 先于 unlink，cleanup/free 成对登记并由 checkpoint 补写，代际保护页复用。
+- relation/page generation 随 checkpoint 独立播种和校验；`BTreePageCleanup` redo 只在 `pd_lsn` 守卫内解析父页，旧记录不得在新租户页上释放或改链。
+- DROP 页清单提交前落盘、提交后释放、失败丢弃，重开按 OID 是否存活裁决；表/Graph 的 B+Tree、Graph 派生索引、HNSW、sidecar map、TOAST 全部纳入清理，完成后清除对应 GC 状态。
+- heap 出链与释放是同一注册操作，post-free generation 先于记录落盘，恢复只允许“页仍在链上”或“页已释放且代际正确”。
+
+### 审查回流与验证
+
+- 多轮审查修复 FPI 晚于 unlink、陈旧 prev 指向复用页、内部页被删空、代际快照丢失、DROP 提交后误报错、HNSW 页泄漏、DROP 提交到备忘录落盘的孤儿窗口、heap 出链单页泄漏及其代际顺序。
+- 覆盖 split/bulk 树、宽键、600+ 空叶、cleanup/free/checkpoint 崩溃矩阵、页复用、DROP 后重建与重复 free；B+Tree 负例继续拒绝页内 trailer 逆序。
+- 已登记边界：内部页不删除，排空的内部页保留一个空叶；GC `base_generation` 的复核在开放在线合并前另行设计。
+
+## Phase 5b-1 Stage E：联合回收、性能与全 crash matrix
+
+**状态**：✅ 完成（commit `e05846c`）。
+
+### 交付内容与关键约束
+
+- 完成 heap/B+Tree/Graph/inverted/HNSW 联合回收、长快照、部分 HOT、TOAST、并发 DML、页复用和 crash matrix。Graph edge sequence 每 64 个 ID 预留一次，普通 sequence 语义不变。
+- 默认 64 页 GC 批次，每关系每批最多合并 16 个空叶；记录单叶合并、完整批次、关系窗口、队列深度及历史丢弃。普通/Graph/HNSW 死键按 `(编码键,TID)` 排序，`delete_with_hint` 在写锁下重算并越界检查槽位，WAL 与删除共用新槽位。
+- Graph 百万边验收区分 768 节点有界分量与显式连通的完整图，记录数据/查询 SHA256、engine-cold/warm、并发和吞吐；不将有界分量冒称无条件连通图指标。
+
+### 审查回流与验证数字
+
+- 默认 4×50,000 行 GC：单叶合并/完整批次 p99 **5.894/18.017ms**；4×200,000 行为 **6.245/17.857ms**；乱序 200,000 行为 **4.874/19.049ms**，均无历史丢弃且队列最终为空。
+- 768 节点有界分量有向/无向最大 **29.776/38.623ms**，通过 50ms。真正连通图的原始 50ms BFS 目标未达成，正式调整为 500ms；干净复测有向五轮/无向四轮全局最大 **353.415/358.328ms**。
+- 500ms 不是负载保证：外部复核出现 519.6ms，本机并发负载出现 653.776ms，已登记；空叶段点查 GC 后仍约 6–58µs，普通点查约 4µs，作为独立优化课题保留。
+- B+Tree functional **54/54**、GC 两种配置均 **32/32**、B+Tree loom **2/2**；Graph 相关 reader×GC×DML、reader×merge×DML、幸存者回读与多 AM 联合场景均通过。
+
+## Phase 5b-1 Stage F：全量门禁、两轮对抗审查与归档
+
+**状态**：✅ 完成（2026-12-14；两轮审查与本地验收闭合；Stage F 尚未单独提交，CI 待后续执行）。
+
+### 第一轮审查与修复
+
+- 复核 Graph 定宽解码、Graph 完整性、GC 排序与 hint、序列预留、DROP、generation、PageFreeV2 和恢复路径，未发现 P0–P2。
+- 补上 P3 测试缺口：`graph_item_ids_from_tuple` 与完整 `decode_tuple` 的 inline/TOAST/NodeId 等价性及截断负例，engine lib 增至 **161/161**。
+
+### 第二轮复核
+
+- 复核空叶 merge、cleanup/free/checkpoint、heap 出链、DROP 备忘录、GraphKeyCodec 与 JSONB 契约，未发现新增 P1/P2/P3。既有开放限制继续按 tech-selection §14 登记，不冒充已解决。
+
+### 提交前小复核（2026-12-15）
+
+- GraphItem 等价回归补充 `id/src/dst` 分别为 5/11/22 的边及 inline、TOAST、NodeId 三种编码形态；临时交换 src/dst 读取偏移后回归失败，恢复后通过，定宽字段错位现可被测试捕获。
+- ROADMAP 同步注明 Stage F 尚未提交、CI 尚未运行，并移除 Stage E 行末过期的“Stage F release/full closeout remains separate”。
+
+### 最终验收证据
+
+- `cargo test --workspace` 首次两小时超时后从 `m6_dml_hook` 与 pg-wire 分段续跑，所有已执行目标通过、无失败断言；`cargo test --workspace --release` 全量通过。
+- `cargo test -p pg-engine --features datafusion` debug/release 均全量通过；`pg-am-graph` debug/release 均 **9/9**，engine lib debug/release 均 **161/161**。
+- `cargo check --workspace --all-features`、MSRV 1.86、十 crate Clippy/rustdoc `-D warnings`、fmt、`git diff --check` 与 CI 同步/Snapshot 守卫均通过。
+- B+Tree loom **2/2**：split 模型通过，linearizable 模型在外部 SIGTERM 后单独复跑通过（2248.28s）；HNSW loom **4/4**（510.28s）。这些是进程终止与调度证据，不把超时当成模型成功。
+- 性能验收沿用上述 Stage E 最终复测，不冒充 Stage F 新测量；`docs/phase5b-1-benchmarks.md` 保存完整环境、命令、hash 和窗口数据。
+- 未新增 `pg-am-graph` 专用 coverage job，未借用 pg-am-hnsw 的 90% 结果；本机不伪造 CI coverage 报告。

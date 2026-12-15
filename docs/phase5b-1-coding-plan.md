@@ -1,6 +1,6 @@
 # Phase 5b-1 Coding Plan：Graph AM 与 multi-AM GC coordinator
 
-版本：v1.51（2026-12-14）
+版本：v1.53（2026-12-15）
 依据：`docs/phase5b-1-tech-selection.md` v1.51（含 Graph side file、GraphKeyCodec、Graph 完整性、增量 GC 预算、双代际 PageFreeV2）
 前置：Phase 1/2/3 与 Phase 4a 已完成并合入。Phase 2 的 24h 压测、CI coverage、`phase2-m6` tag 并行推进，不阻塞本计划。
 
@@ -266,6 +266,10 @@
 | 覆盖率 | 若新增覆盖率，必须另注册 `pg-am-graph` 专用 job；不得沿用 pg-am-hnsw 的 90% 结果冒充本 crate 覆盖率 |
 | 归档 | `docs/stage_spec.md` 增加 Phase 5b-1 各节（交付内容/关键约束/审查回流/验证数字）+ `docs/phase5b-1-benchmarks.md` + 本计划的最终实现补充 |
 
+**实施进展（2026-12-14，v1.52）**：第一轮实现审查覆盖 Graph 定宽解码、Graph 完整性、GC 排序与 hint、序列预留、DROP 和恢复路径，未发现 P0–P2；补上 `graph_item_ids_from_tuple` 与完整 `decode_tuple` 的 P3 等价回归，覆盖 inline JSONB、TOAST 指针、NodeId 尾随字段和截断输入。第二轮复核 B+Tree Cleanup/PageFreeV2、heap 出链、checkpoint 注册、DROP 备忘录及 GraphKeyCodec/JSONB 契约，未发现新增 P1/P2/P3。Graph debug/release 各 9/9、engine lib 161/161、全 feature 编译、MSRV 1.86、十 crate Clippy/rustdoc、fmt 与 `git diff --check` 已通过。workspace debug 因两小时任务超时改为分段续跑并全部通过，workspace release、DataFusion debug/release 均全量通过。B+Tree loom 2/2、HNSW loom 4/4，Stage F 完成。
+
+**提交前小复核（2026-12-15，v1.53）**：GraphItem 等价回归补充 `id/src/dst` 分别为 5/11/22 的边及 inline、TOAST、NodeId 三种编码形态；临时交换 src/dst 读取偏移后该回归失败，恢复后通过，证明定宽字段错位能被测试捕获。ROADMAP 同步注明 Stage F 尚未提交、CI 尚未运行，并删除 Stage E 行末过期的“Stage F release/full closeout remains separate”。
+
 **验收命令（全阶段收口）**：
 
 ```bash
@@ -376,3 +380,5 @@ CARGO_TARGET_DIR=target/msrv-phase5b cargo +1.86.0 check --workspace --all-featu
 | v1.49 | 2026-12-11 | Stage E 三次性能复核修复：`DeleteHint` 右跳后改用实际叶号，消除逐死键空叶段重扫及潜在错误 WAL 页号；新增跨空叶与扫描次数回归。GC 正式默认改为 4×50,000 行、64 页批次和每关系每批最多 16 个空叶合并，新增完整批次/关系/队列窗口及删除前后点查对照。Graph 遍历经一次 heap pin 只解定宽字段，跳过 JSONB 解析，集合成员查找改为哈希但保留确定性输出；连通图以显式环边和 manifest 拓扑校验落实，原 50ms 无条件指标正式拆成有界分量 50ms 与连通图 500ms。普通 DML 删除恢复写锁优先，GC 才使用只读 hint，避免升级窗口内并发 UPDATE 失败。 |
 | v1.50 | 2026-12-11 | Stage E 第三次性能复核收口：补充历史口径说明，记录默认 64 页批次与连通图最终证据。workspace 默认特性分段续跑、相关 all-features 回归、B+Tree functional/loom、静态门禁和最终 GC release 复测均通过；Stage E 标为已完成，Stage F 的 release、终审与归档仍后续执行。 |
 | v1.51 | 2026-12-14 | Stage E 第四次复核：三类索引的 GC 死键统一按 `(编码键, TID)` 排序，乱序堆布局回归以 buffer hits 判别；`delete_with_hint` 在写锁下重新计算并越界检查槽位，WAL 与物理删除共用新槽位，接口明确排他调用契约。补读锁升级窗口回归、普通 B+Tree/Graph/HNSW 乱序 buffer-hits 判别回归、乱序 200,000 行基准、无向连通图多轮证据及空叶段点查残余代价登记。 |
+| v1.52 | 2026-12-14 | Stage F 启动与全量回归进展：第一轮补 GraphItem 定宽解码与完整 decode_tuple 的等价回归，未发现 P0–P2；第二轮恢复与合并复核未发现新增问题。Graph debug/release、engine lib、全 feature、MSRV、十 crate Clippy/rustdoc 通过。workspace debug 两小时超时后从 m6_dml_hook 与 pg-wire 分段续跑并全部通过，workspace release 和 DataFusion debug/release 全量通过；loom 的 split 模型通过，另一模型被外部 SIGTERM 终止后单独复跑通过；HNSW loom 4/4，Stage F 完成并归档。 |
+| v1.53 | 2026-12-15 | Stage F 提交前小复核：GraphItem 等价回归补不同 id/src/dst 的边及三种编码形态，src/dst 交换变异被测试抓住；ROADMAP 同步 Stage F 未提交、CI 未运行并清理 Stage E 过期句。 |
