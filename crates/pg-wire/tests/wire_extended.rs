@@ -899,6 +899,19 @@ fn extended_ddl_is_rejected_before_any_side_effect() {
     send(&mut session, bind("pci", "ci", vec![], vec![], vec![]));
     assert_error(&send(&mut session, execute("pci", 0)), "0A000");
     sync(&mut session, STATUS_IDLE);
+
+    send(
+        &mut session,
+        parse("cg", "CREATE GRAPH extended_graph", vec![]),
+    );
+    send(&mut session, bind("pcg", "cg", vec![], vec![], vec![]));
+    let out = send(&mut session, execute("pcg", 0));
+    assert_error(&out, "0A000");
+    let messages = scan_messages(&out);
+    assert!(
+        error_field(&messages[0].body, b'M').contains("DDL in an extended implicit transaction")
+    );
+    sync(&mut session, STATUS_IDLE);
 }
 
 #[test]
@@ -1169,5 +1182,139 @@ fn fulltext_parameter_rejects_non_text_column_before_describe() {
     assert_eq!(tags(&out), [b'E']);
     assert_eq!(error_field(&messages[0].body, b'C'), "42601");
     assert!(error_field(&messages[0].body, b'M').contains("not a TEXT column"));
+    sync(&mut session, STATUS_IDLE);
+}
+
+#[test]
+fn graph_simple_and_extended_nonempty_results_match() {
+    let (_tmp, _engine, mut session) = open_session();
+    simple(
+        &mut session,
+        "CREATE GRAPH memory; GRAPH ADD NODE memory 1 PROPERTIES '{}'; GRAPH ADD NODE memory 2 PROPERTIES '{}'; GRAPH ADD EDGE memory 1 2 PROPERTIES '{}'",
+    );
+    assert_eq!(
+        send(
+            &mut session,
+            parse("s", "GRAPH BFS memory $1 OUT MAX_DEPTH 1", vec![0]),
+        ),
+        [b'1', 0, 0, 0, 4]
+    );
+    let out = send(&mut session, describe(ObjectKind::Statement, "s"));
+    let messages = scan_messages(&out);
+    assert_eq!(parameter_oids(&messages[0].body), [20]);
+    let extended_fields = row_description(&messages[1].body);
+    assert_eq!(
+        extended_fields
+            .iter()
+            .map(|field| field.type_oid)
+            .collect::<Vec<_>>(),
+        [20, 23, 114]
+    );
+    assert_eq!(
+        send(
+            &mut session,
+            bind(
+                "p",
+                "s",
+                vec![FORMAT_TEXT],
+                vec![Some(b"1".to_vec())],
+                vec![FORMAT_TEXT],
+            ),
+        ),
+        [b'2', 0, 0, 0, 4]
+    );
+    let out = send(&mut session, execute("p", 0));
+    let messages = scan_messages(&out);
+    assert_eq!(tags(&out), [b'D', b'D', b'C']);
+    let extended_rows = messages
+        .iter()
+        .filter(|message| message.tag == b'D')
+        .map(|message| row_values(&message.body))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        extended_rows,
+        vec![
+            vec![
+                Some(b"1".to_vec()),
+                Some(b"0".to_vec()),
+                Some(b"[1]".to_vec()),
+            ],
+            vec![
+                Some(b"2".to_vec()),
+                Some(b"1".to_vec()),
+                Some(b"[1,2]".to_vec()),
+            ],
+        ]
+    );
+    sync(&mut session, STATUS_IDLE);
+
+    let out = simple(&mut session, "GRAPH BFS memory 1 OUT MAX_DEPTH 1");
+    let messages = scan_messages(&out);
+    let description = messages.iter().find(|message| message.tag == b'T').unwrap();
+    let simple_fields = row_description(&description.body);
+    assert_eq!(
+        simple_fields
+            .iter()
+            .map(|field| field.type_oid)
+            .collect::<Vec<_>>(),
+        extended_fields
+            .iter()
+            .map(|field| field.type_oid)
+            .collect::<Vec<_>>()
+    );
+    let simple_rows = messages
+        .iter()
+        .filter(|message| message.tag == b'D')
+        .map(|message| row_values(&message.body))
+        .collect::<Vec<_>>();
+    assert_eq!(simple_rows, extended_rows);
+}
+
+#[test]
+fn graph_simple_and_extended_empty_results_match() {
+    let (_tmp, _engine, mut session) = open_session();
+    simple(&mut session, "CREATE GRAPH memory");
+    let out = simple(&mut session, "GRAPH BFS memory 1 OUT MAX_DEPTH 1");
+    let messages = scan_messages(&out);
+    assert!(!messages.iter().any(|message| message.tag == b'D'));
+    let simple_fields = row_description(
+        &messages
+            .iter()
+            .find(|message| message.tag == b'T')
+            .unwrap()
+            .body,
+    );
+    assert_eq!(command_tags(&out), ["SELECT 0"]);
+
+    assert_eq!(
+        send(
+            &mut session,
+            parse("s", "GRAPH BFS memory 1 OUT MAX_DEPTH 1", vec![]),
+        ),
+        [b'1', 0, 0, 0, 4]
+    );
+    let out = send(&mut session, describe(ObjectKind::Statement, "s"));
+    let messages = scan_messages(&out);
+    let extended_fields = row_description(&messages[1].body);
+    assert_eq!(
+        extended_fields
+            .iter()
+            .map(|field| field.type_oid)
+            .collect::<Vec<_>>(),
+        simple_fields
+            .iter()
+            .map(|field| field.type_oid)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        send(
+            &mut session,
+            bind("p", "s", vec![], vec![], vec![FORMAT_TEXT]),
+        ),
+        [b'2', 0, 0, 0, 4]
+    );
+    let out = send(&mut session, execute("p", 0));
+    assert_eq!(tags(&out), [b'C']);
+    assert_eq!(command_tags(&out), ["SELECT 0"]);
     sync(&mut session, STATUS_IDLE);
 }

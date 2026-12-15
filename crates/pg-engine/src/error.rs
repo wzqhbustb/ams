@@ -71,6 +71,10 @@ pub enum EngineError {
     #[error("lock error: {0}")]
     Lock(#[from] pg_txn::LockError),
 
+    /// The background GC worker was asked to stop while waiting for a lock.
+    #[error("GC worker stopped while waiting for a table lock")]
+    GcStopping,
+
     /// The statement parses but its semantics are not implemented at this
     /// stage (e.g. `SELECT ... FOR SHARE`, which needs multixact row locks).
     #[error("unsupported: {0}")]
@@ -79,6 +83,14 @@ pub enum EngineError {
     /// `create_index` named an existing index name or (table, column) pair.
     #[error("index {0} already exists")]
     IndexExists(String),
+
+    /// `create_graph` named an existing graph.
+    #[error("graph {0:?} already exists")]
+    GraphExists(String),
+
+    /// The named graph does not exist.
+    #[error("graph {0:?} does not exist")]
+    GraphNotFound(String),
 
     /// `index_lookup` named a (table, column) pair with no index.
     #[error("no index on {0}")]

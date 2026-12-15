@@ -20,12 +20,12 @@ use tracing::{debug, error, info, warn};
 use crate::buffer_pool::BufferPool;
 use crate::config::StorageConfig;
 use crate::error::{Result, StorageError};
-use crate::freelist_meta::FreelistMeta;
+use crate::freelist_meta::{FreelistMeta, HeapGenerationsMeta, PageGenerationsMeta};
 use crate::oid::OidCounter;
 use crate::page_allocator::PageAllocator;
 use crate::superblock::Superblock;
 use crate::txn_id::TxnIdClock;
-use crate::types::Lsn;
+use crate::types::{Lsn, Oid};
 use crate::wal::record::WalRecord;
 use crate::wal::writer::WalWriter;
 
@@ -36,6 +36,11 @@ use crate::wal::writer::WalWriter;
 /// have already been recycled — but retaining a small window guards against
 /// a crash that corrupts the very latest snapshot file.
 const RETAINED_SNAPSHOT_CHECKPOINTS: usize = 3;
+
+/// Heap relation generations `(relation oid → generation)`, shared with the
+/// heap AM so that a checkpoint can persist them alongside the freelist (see
+/// [`CheckpointCoordinator::set_heap_generations_source`]).
+pub type HeapGenerationSource = Arc<std::sync::Mutex<std::collections::HashMap<Oid, u64>>>;
 
 /// Coordinates fuzzy checkpoints and persists the resulting anchor state.
 #[derive(Debug)]
@@ -116,6 +121,9 @@ pub struct CheckpointCoordinator {
     /// `att_provider`: the engine may install it after background
     /// checkpointing has started and the next checkpoint still picks it up.
     commit_barrier: Arc<Mutex<Option<Arc<RwLock<()>>>>>,
+    /// Heap relation-generation map persisted alongside each checkpoint so
+    /// WAL segment recycling never resets a relation's generation to zero.
+    heap_generations_source: Arc<Mutex<Option<HeapGenerationSource>>>,
     shutdown: Arc<AtomicBool>,
     background_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -153,6 +161,7 @@ impl CheckpointCoordinator {
             clog_flush: Arc::new(Mutex::new(None)),
             att_provider: Arc::new(Mutex::new(None)),
             commit_barrier: Arc::new(Mutex::new(None)),
+            heap_generations_source: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(AtomicBool::new(false)),
             background_handle: Mutex::new(None),
         }
@@ -276,6 +285,13 @@ impl CheckpointCoordinator {
     /// checkpoint.
     pub fn set_commit_barrier(&self, barrier: Arc<RwLock<()>>) {
         *self.commit_barrier.lock() = Some(barrier);
+    }
+
+    /// Install the heap relation-generation map persisted by checkpoints so
+    /// recycling old `GcGenerationUpdate` WAL segments cannot reset generations
+    /// back to zero on reopen.
+    pub fn set_heap_generations_source(&self, source: HeapGenerationSource) {
+        *self.heap_generations_source.lock() = Some(source);
     }
 
     /// Start a background thread that triggers checkpoints periodically.
@@ -421,7 +437,7 @@ impl CheckpointCoordinator {
         //
         //    Lock order is page_allocator → WAL inner (reserve_and_append),
         //    which matches free_page's lock order — no deadlock.
-        let (begin_lsn, freelist_snap) = {
+        let (begin_lsn, freelist_snap, page_gens_snap) = {
             let pa = self.page_allocator.lock();
             let begin_lsn = self
                 .wal_writer
@@ -431,8 +447,53 @@ impl CheckpointCoordinator {
             // Stage B FPI race fix (no window between reserve and publish).
             self.buffer_pool.set_checkpoint_lsn(begin_lsn);
             let snap = pa.snapshot(begin_lsn);
-            (begin_lsn, snap)
+            let page_gens = pa.allocation_generations_snapshot(begin_lsn);
+
+            // Preserve every in-flight B+Tree merge AFTER the begin. Their
+            // original records may precede it and therefore fall outside the
+            // next recovery window. Replaying the idempotent pair finishes a
+            // missing free and its post-free generation; completed merges
+            // unregister before this point.
+            //
+            // Read AND re-append under the page_allocator lock: a merge hands
+            // its page to the allocator and unregisters under the same lock,
+            // so a pair observed here belongs to a page that is not on the
+            // freelist yet. Its re-appended records therefore precede any
+            // later PageAlloc of that page in the WAL, which is what keeps
+            // their replay from touching a later tenant's page.
+            for (cleanup, free) in self.buffer_pool.pending_btree_merges() {
+                self.wal_writer
+                    .append(WalRecord::btree_page_cleanup(cleanup)?)?;
+                self.wal_writer.append(WalRecord::page_free_v2(free)?)?;
+            }
+            // An in-flight heap page unlink gets the same treatment: its
+            // HeapCleanup and PageFree are re-appended as a pair, so a crash
+            // can neither strand the unlinked page nor lose its free.
+            for cleanup in self.buffer_pool.pending_heap_unlinks() {
+                self.wal_writer.append(WalRecord::heap_cleanup(
+                    cleanup.page_id,
+                    cleanup.dead_slots.clone(),
+                    cleanup.unlink_prev_page,
+                    cleanup.unlink_next_page,
+                )?)?;
+                self.wal_writer
+                    .append(WalRecord::page_free(cleanup.page_id)?)?;
+            }
+            (begin_lsn, snap, page_gens)
         };
+        let heap_gens_snap = self.heap_generations_source.lock().as_ref().map(|source| {
+            let mut entries: Vec<(Oid, u64)> = source
+                .lock()
+                .expect("heap generation map poisoned")
+                .iter()
+                .map(|(&oid, &generation)| (oid, generation))
+                .collect();
+            entries.sort_unstable_by_key(|(oid, _)| oid.0);
+            HeapGenerationsMeta {
+                checkpoint_lsn: begin_lsn,
+                entries,
+            }
+        });
         debug!(%begin_lsn, "checkpoint begin (LSN reserved, record emitted, freelist snapshot taken)");
 
         // -- Phase 2a: ATT/DPT snapshot files (Stage N, §11.4) ---------------
@@ -559,12 +620,7 @@ impl CheckpointCoordinator {
         let end_boundary = self.wal_writer.current_lsn();
         self.wal_writer.flush_to(end_boundary)?;
 
-        // 8. Write the freelist snapshot BEFORE the superblock. This is an
-        //    acceleration hint for recovery: if present and valid, recovery
-        //    seeds the allocator freelist from it and only replays
-        //    post-checkpoint WAL records. If the snapshot is lost or
-        //    corrupted, WAL replay rebuilds the freelist from scratch — so a
-        //    failure here is non-fatal.
+        // 8. Write the snapshot files BEFORE the superblock.
         //
         //    Ordering rationale: the snapshot must be written before the
         //    superblock so that a crash between the two leaves the superblock
@@ -573,8 +629,32 @@ impl CheckpointCoordinator {
         //    If the superblock were written first, a crash before the snapshot
         //    would leave recovery with the new LSN but a stale/missing
         //    snapshot, losing pre-checkpoint frees.
+        //
+        //    Page generations go first. Unlike the freelist they have no WAL
+        //    fallback once the segments before this checkpoint are recycled
+        //    (step 10): for every page allocated before it, this file is the
+        //    only source. A snapshot that cannot be written must therefore
+        //    stop the checkpoint before the superblock names a redo point the
+        //    WAL can no longer back. Written first, its failure also leaves
+        //    the freelist snapshot untouched, so every file on disk still
+        //    matches the old superblock.
+        if let Err(e) = page_gens_snap.write(&PageGenerationsMeta::path(&self.data_dir)) {
+            return Err(StorageError::CheckpointFailed(format!(
+                "failed to write page-generations snapshot: {e}"
+            )));
+        }
+        //    The freelist snapshot is an acceleration hint for recovery: if
+        //    present and valid, recovery seeds the allocator freelist from it
+        //    and only replays post-checkpoint WAL records. If the snapshot is
+        //    lost or corrupted, WAL replay rebuilds the freelist from scratch
+        //    — so a failure here is non-fatal.
         if let Err(e) = freelist_snap.write(&FreelistMeta::path(&self.data_dir)) {
             warn!(error = %e, "failed to write freelist snapshot; recovery will rebuild from WAL");
+        }
+        if let Some(heap_gens_snap) = heap_gens_snap {
+            if let Err(e) = heap_gens_snap.write(&HeapGenerationsMeta::path(&self.data_dir)) {
+                warn!(error = %e, "failed to write heap-generations snapshot; recovery will rely on WAL");
+            }
         }
 
         // 9. Update the superblock. The redo LSN is the CheckpointBegin LSN.
@@ -779,6 +859,7 @@ impl CheckpointCoordinator {
             // installed after the background thread starts must still guard
             // background checkpoints.
             commit_barrier: Arc::clone(&self.commit_barrier),
+            heap_generations_source: Arc::clone(&self.heap_generations_source),
             shutdown: Arc::clone(&self.shutdown),
             background_handle: Mutex::new(None),
         }

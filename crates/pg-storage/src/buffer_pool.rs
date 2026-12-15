@@ -45,7 +45,7 @@
 //! table: no other thread can locate or contend for it. Everywhere else the
 //! two locks are either held in one of the orders above or never nested.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -58,8 +58,84 @@ use crate::page::{page_pd_lsn, set_page_pd_lsn};
 use crate::page_allocator::PageAllocator;
 use crate::positioned_file::PositionedFile;
 use crate::types::{FrameId, Lsn, PageId, PAGE_SIZE};
-use crate::wal::record::WalRecord;
+use crate::wal::record::{BTreePageCleanupRecord, HeapCleanupRecord, PageFreeV2Record, WalRecord};
 use crate::wal::writer::WalWriter;
+
+/// Registration for one in-flight structural reclamation — a B+Tree merge
+/// ([`BTreeMergeGuard`]) or a heap page unlink ([`HeapUnlinkGuard`]). Both
+/// log a cleanup record and a free record, and the page leaves its structure
+/// with the first of them: a crash after it and before the second is durable
+/// must not strand the page. Checkpoints therefore replay the registered
+/// pair, and the cleanup record's redo returns the page on its own.
+///
+/// Lock discipline: the operation hands its page to the allocator and calls
+/// [`PendingReclaimGuard::complete`] under one `page_allocator` lock hold,
+/// and a checkpoint reads [`BufferPool::pending_btree_merges`] and
+/// [`BufferPool::pending_heap_unlinks`] and re-appends the pairs under that
+/// same lock. The two therefore never interleave, which is what makes every
+/// re-appended pair apply to a page that was not yet freed.
+#[derive(Debug)]
+pub struct PendingReclaimGuard {
+    buffer_pool: Arc<BufferPool>,
+    page_id: PageId,
+    table: PendingTable,
+    completed: std::cell::Cell<bool>,
+}
+
+/// A registered B+Tree merge: [`BufferPool::register_btree_merge`].
+pub type BTreeMergeGuard = PendingReclaimGuard;
+
+/// A registered heap page unlink: [`BufferPool::register_heap_unlink`].
+pub type HeapUnlinkGuard = PendingReclaimGuard;
+
+/// Which registration table a guard belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTable {
+    BTreeMerge,
+    HeapUnlink,
+}
+
+impl PendingReclaimGuard {
+    /// Mark the online operation complete, including its post-free state.
+    /// Called with the `page_allocator` lock held, right after the page is
+    /// freed (see the type's lock discipline).
+    pub fn complete(self) {
+        self.remove();
+        self.completed.set(true);
+    }
+
+    /// Keep the registration for crash-injection tests, which return an error
+    /// and then run a checkpoint before simulating process loss.
+    #[doc(hidden)]
+    pub fn keep_registered_for_crash(&self) {
+        self.completed.set(true);
+    }
+
+    fn remove(&self) {
+        match self.table {
+            PendingTable::BTreeMerge => {
+                self.buffer_pool
+                    .pending_btree_merges
+                    .lock()
+                    .remove(&self.page_id);
+            }
+            PendingTable::HeapUnlink => {
+                self.buffer_pool
+                    .pending_heap_unlinks
+                    .lock()
+                    .remove(&self.page_id);
+            }
+        }
+    }
+}
+
+impl Drop for PendingReclaimGuard {
+    fn drop(&mut self) {
+        if !self.completed.get() {
+            self.remove();
+        }
+    }
+}
 
 /// Metadata for a buffer pool frame.
 #[derive(Debug)]
@@ -160,6 +236,12 @@ pub struct BufferPool {
     clock_hand: AtomicUsize,
     /// Serializes frame allocation / eviction.
     allocation_lock: Mutex<()>,
+    /// Cleanup/free pairs that checkpoints must make replayable before they
+    /// complete, keyed by the merge target page.
+    pending_btree_merges: Mutex<BTreeMap<PageId, (BTreePageCleanupRecord, PageFreeV2Record)>>,
+    /// Heap page unlinks in the same situation, keyed by the unlinked page:
+    /// its `HeapCleanup` record, whose `PageFree` names the same page.
+    pending_heap_unlinks: Mutex<BTreeMap<PageId, HeapCleanupRecord>>,
     /// LSN of the most recent checkpoint begin. Used to decide whether a page
     /// needs a Full Page Image before its first modification in the current
     /// checkpoint cycle.
@@ -254,6 +336,8 @@ impl BufferPool {
             frames,
             clock_hand: AtomicUsize::new(0),
             allocation_lock: Mutex::new(()),
+            pending_btree_merges: Mutex::new(BTreeMap::new()),
+            pending_heap_unlinks: Mutex::new(BTreeMap::new()),
             checkpoint_lsn: AtomicU64::new(Lsn::INVALID.0),
             flush_gen: AtomicU64::new(0),
             synced_gen: AtomicU64::new(0),
@@ -476,6 +560,81 @@ impl BufferPool {
             content_guard: Some(content_guard),
             pool: self,
         })
+    }
+
+    /// Return the allocator shared by this pool, for generation-aware
+    /// structural reclamation and crash recovery.
+    pub fn page_allocator(&self) -> &Arc<Mutex<PageAllocator>> {
+        &self.page_allocator
+    }
+
+    /// Register a merge before its first WAL append. The guard removes the
+    /// registration on failure; `complete` removes it after the post-free
+    /// generation is durable.
+    pub fn register_btree_merge(
+        self: &Arc<Self>,
+        cleanup: BTreePageCleanupRecord,
+        free: PageFreeV2Record,
+    ) -> BTreeMergeGuard {
+        let page_id = free.page_id;
+        let previous = self
+            .pending_btree_merges
+            .lock()
+            .insert(page_id, (cleanup, free));
+        assert!(
+            previous.is_none(),
+            "duplicate in-flight BTree merge for {page_id}"
+        );
+        BTreeMergeGuard {
+            buffer_pool: Arc::clone(self),
+            page_id,
+            table: PendingTable::BTreeMerge,
+            completed: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Register a heap page unlink before its first WAL append. The cleanup
+    /// record names the page; the `PageFree` re-appended next to it follows
+    /// from `page_id`. The guard removes the registration on failure;
+    /// `complete` removes it once the page has been handed to the allocator.
+    pub fn register_heap_unlink(self: &Arc<Self>, cleanup: HeapCleanupRecord) -> HeapUnlinkGuard {
+        debug_assert!(
+            cleanup.unlink_prev_page != PageId::INVALID,
+            "only an unlink takes its page out of its chain"
+        );
+        let page_id = cleanup.page_id;
+        let previous = self.pending_heap_unlinks.lock().insert(page_id, cleanup);
+        assert!(
+            previous.is_none(),
+            "duplicate in-flight heap unlink for {page_id}"
+        );
+        HeapUnlinkGuard {
+            buffer_pool: Arc::clone(self),
+            page_id,
+            table: PendingTable::HeapUnlink,
+            completed: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Cleanup/free pairs that must be appended after the next checkpoint
+    /// begin, making them visible to recovery even when the original records
+    /// precede that begin. Callers hold the `page_allocator` lock across this
+    /// read and the re-append.
+    pub fn pending_btree_merges(&self) -> Vec<(BTreePageCleanupRecord, PageFreeV2Record)> {
+        self.pending_btree_merges.lock().values().cloned().collect()
+    }
+
+    /// Heap unlinks whose `HeapCleanup` and `PageFree` must be appended after
+    /// the next checkpoint begin, for the same reason and under the same lock
+    /// as [`Self::pending_btree_merges`].
+    pub fn pending_heap_unlinks(&self) -> Vec<HeapCleanupRecord> {
+        self.pending_heap_unlinks.lock().values().cloned().collect()
+    }
+
+    /// Return the allocation LSN of a page's current tenant, or `None` when
+    /// the allocator has no recoverable generation for it.
+    pub fn page_generation(&self, page_id: PageId) -> Option<u64> {
+        self.page_allocator.lock().page_generation(page_id)
     }
 
     /// Allocate a new page and return it pinned for writing.

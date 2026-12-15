@@ -1830,6 +1830,53 @@ pub fn expected_params_of(
     })
 }
 
+/// The meta page, every directory-chain page and every node page a directory
+/// entry names, for the index rooted at `meta_page_id`. DROP uses this
+/// quiescent snapshot for physical relation cleanup.
+///
+/// A node page no directory entry names (the registered §8.2 crash-window
+/// orphan of a fresh page) is not reachable from the index structure and is
+/// not reported. Every page named is checked to be of its expected type, so
+/// a corrupt pointer cannot make cleanup hand a foreign page to the
+/// allocator: the call fails instead and the caller leaves the index leaked.
+pub fn relation_pages(buffer_pool: &BufferPool, meta_page_id: PageId) -> Result<Vec<PageId>> {
+    let fetch = |context: &'static str, page_id: PageId| -> Result<[u8; PAGE_SIZE]> {
+        let guard = buffer_pool
+            .pin(page_id)
+            .map_err(|e| crate::page::storage_err(context, e))?;
+        let page: &[u8; PAGE_SIZE] = guard
+            .page()
+            .try_into()
+            .expect("a buffer frame is PAGE_SIZE");
+        Ok(*page)
+    };
+    let dir_head =
+        crate::meta::read_meta(&fetch("relation_pages: pin meta page", meta_page_id)?)?.dir_head;
+    let chain = crate::dir::check_dir_chain(dir_head, |page_id| {
+        fetch("relation_pages: pin directory page", page_id)
+    })?;
+    let mut pages = vec![meta_page_id];
+    pages.extend(chain.pages.iter().copied());
+    let mut node_pages = std::collections::BTreeSet::new();
+    for &dir_page in &chain.pages {
+        let page = fetch("relation_pages: pin directory page", dir_page)?;
+        for idx in 0..crate::page::dir_count(&page) {
+            let (node_page, _) = crate::dir::dir_entry(&page, idx)?;
+            if node_pages.insert(node_page) {
+                let node = fetch("relation_pages: pin node page", node_page)?;
+                if crate::page::page_type(&node) != crate::page::PAGE_TYPE_NODE {
+                    return Err(HnswError::Corrupted(format!(
+                        "relation_pages: directory entry {idx} of page {} names {node_page}, which is not a node page",
+                        dir_page.0
+                    )));
+                }
+            }
+        }
+    }
+    pages.extend(node_pages);
+    Ok(pages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2850,6 +2897,57 @@ mod tests {
         assert_eq!(
             paged_topology(engine.buffer_pool(), &index),
             memory_topology(&mem)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DROP reclaims an index through [`relation_pages`]. For a clean index
+    /// it names exactly the pages the index allocated — the meta page, the
+    /// directory chain and every node page — across directory-page overflow;
+    /// a directory entry that names a page of another kind is refused rather
+    /// than handed to the allocator.
+    #[test]
+    fn relation_pages_names_every_page_of_a_clean_index() {
+        let dir = fresh_dir("relation-pages");
+        let config = StorageConfig::new(&dir);
+        let engine = StorageEngine::open(&dir, &config).unwrap();
+        let first = engine.page_allocator().lock().next_page_id();
+        let index = create(
+            engine.buffer_pool(),
+            engine.wal_writer(),
+            HnswParams::new(2, 2, 4, 2).unwrap(),
+            1,
+            Metric::L2,
+            NeighborSelection::Heuristic,
+            0xBEEF,
+        )
+        .unwrap();
+        for v in det_vectors(0xFACE, 900, 1) {
+            index
+                .insert(engine.buffer_pool(), engine.wal_writer(), &v)
+                .unwrap();
+        }
+        assert_eq!(index.dir_pages.read().len(), 2);
+        let allocated: Vec<PageId> = (first.0..engine.page_allocator().lock().next_page_id().0)
+            .map(PageId)
+            .collect();
+        let mut pages = relation_pages(engine.buffer_pool(), index.meta_page_id()).unwrap();
+        pages.sort_unstable();
+        assert_eq!(pages, allocated, "a clean index has no unnamed page");
+
+        // Point entry 0 of the directory head at the meta page.
+        let head = index.dir_pages.read()[0];
+        {
+            let mut guard = engine.buffer_pool().pin_mut(head).unwrap();
+            let page: &mut [u8; PAGE_SIZE] = guard.page_mut().try_into().unwrap();
+            let off = pg_storage::page::PAGE_HEADER_SIZE + crate::page::DIR_HEADER_SIZE;
+            page[off..off + 8].copy_from_slice(&index.meta_page_id().0.to_le_bytes());
+        }
+        let error = relation_pages(engine.buffer_pool(), index.meta_page_id()).unwrap_err();
+        assert!(
+            matches!(error, crate::error::HnswError::Corrupted(ref message) if message.contains("not a node page")),
+            "{error:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

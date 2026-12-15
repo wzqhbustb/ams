@@ -31,6 +31,8 @@ pg-am-hnsw = { path = "../pg-am-hnsw" }
 # Phase 3 Stage 0: frozen analyzer/watermark contracts shared with the
 # inverted-index registry and planner. The dependency points only this way.
 pg-am-inverted = { path = "../pg-am-inverted" }
+# Phase 5b-1 Stage A: GraphItem/key codec, side-file metadata, and graph AM OID.
+pg-am-graph = { path = "../pg-am-graph" }
 
 # error types
 thiserror = "2"
@@ -44,6 +46,7 @@ parking_lot = "0.12"
 
 # serialization
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 uuid = { version = "1", optional = true }
 
@@ -57,11 +60,19 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"], o
 [dev-dependencies]
 # integration tests drive a real engine on a temp data dir
 tempfile = "3"
+# Stage E dataset/query hashes (already used by pg-am-inverted)
+sha2 = "0.11"
+# Stage E benchmark process CPU accounting on Unix
+libc = "0.2"
 
 # The HNSW crash tests (m5_ghost_trap / m5_hnsw_crash_rounds) arm the
 # crash-window probe — enable the test-harness feature (unified with the
 # plain dependency above on dev builds).
 pg-am-hnsw = { path = "../pg-am-hnsw", features = ["test-harness"] }
+
+# The GC heap-unlink crash tests arm its stop points — enable the test-hooks
+# feature (unified with the plain dependency above on dev builds).
+pg-am-heap = { path = "../pg-am-heap", features = ["test-hooks"] }
 
 # benchmarks
 criterion = "0.5"
@@ -88,3 +99,4 @@ harness = false
 
 [features]
 datafusion = ["dep:datafusion", "dep:async-trait", "dep:futures", "dep:tokio", "dep:uuid"]
+test-harness = []

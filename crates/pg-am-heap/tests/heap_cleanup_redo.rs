@@ -207,15 +207,15 @@ fn test_heap_cleanup_redo_converges() {
     }
 }
 
-/// `test_heap_cleanup_redo_idempotent`: replaying the same `HeapCleanup`
-/// record (plus a chain-unlink variant) ten times changes nothing after the
-/// first application — the `pd_lsn` guard makes every replay a no-op.
-#[test]
-fn test_heap_cleanup_redo_idempotent() {
-    let tmp = TempDir::new().unwrap();
-    let config = StorageConfig::new(tmp.path());
-    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+/// A chain of two pages — `prev_page` and its successor `page_id` — with
+/// four tuples seeded on the successor through the real insert redo path
+/// (lsns 100..=103).
+struct LinkedPages {
+    prev_page: PageId,
+    page_id: PageId,
+}
 
+fn linked_pages_with_four_tuples(engine: &StorageEngine) -> LinkedPages {
     let prev_page = {
         let mut guard = engine.buffer_pool().new_page().unwrap();
         let page: &mut [u8; PAGE_SIZE] = guard.page_mut().try_into().unwrap();
@@ -233,8 +233,6 @@ fn test_heap_cleanup_redo_idempotent() {
         SlottedPage::set_next_page(page, Some(page_id)).unwrap();
     }
 
-    // Seed four tuples through the real insert redo path (lsns 100..=103).
-    let clog = NoOpClogAccessor;
     let mut att = ActiveXactTable::new();
     let mut dpt = DirtyPageTable::new();
     let insert_handler = HeapInsertHandler;
@@ -247,41 +245,63 @@ fn test_heap_cleanup_redo_idempotent() {
         )
         .unwrap();
         rec.lsn = Lsn(100 + slot as u64);
-        let mut incomplete_splits = IncompleteSplitTracker::new();
-        let mut ctx = RedoContext {
-            buffer_pool: Some(engine.buffer_pool()),
-            page_allocator: engine.page_allocator(),
-            clog: &clog,
-            att: &mut att,
-            dpt: &mut dpt,
-            incomplete_splits: &mut incomplete_splits,
-        };
-        insert_handler.apply(&rec, &mut ctx).unwrap();
+        apply_redo_record(engine, &insert_handler, &mut att, &mut dpt, &rec).unwrap();
     }
+    LinkedPages { prev_page, page_id }
+}
 
-    // Compaction + unlink: kill slots 1 and 3, splice page_id out of the
-    // chain (it was prev_page's successor and had no successor itself).
-    let mut cleanup = WalRecord::heap_cleanup(
-        page_id,
-        vec![1, 3],
-        prev_page,
-        PageId::INVALID, // the unlinked page was the tail
-    )
-    .unwrap();
+/// Apply one record through a handler with a fresh redo context.
+fn apply_redo_record(
+    engine: &StorageEngine,
+    handler: &impl RedoHandler,
+    att: &mut ActiveXactTable,
+    dpt: &mut DirtyPageTable,
+    record: &WalRecord,
+) -> pg_storage::error::Result<()> {
+    let clog = NoOpClogAccessor;
+    let mut incomplete_splits = IncompleteSplitTracker::new();
+    let mut ctx = RedoContext {
+        buffer_pool: Some(engine.buffer_pool()),
+        page_allocator: engine.page_allocator(),
+        clog: &clog,
+        att,
+        dpt,
+        incomplete_splits: &mut incomplete_splits,
+    };
+    handler.apply(record, &mut ctx)
+}
+
+/// How often `page_id` is on the allocator's freelist.
+fn freelist_entries(engine: &StorageEngine, page_id: PageId) -> usize {
+    engine
+        .page_allocator()
+        .lock()
+        .freelist()
+        .iter()
+        .filter(|page| **page == page_id)
+        .count()
+}
+
+/// Replay the same `HeapCleanup` record ten times: only the first
+/// application changes anything — the `pd_lsn` guard makes every replay a
+/// no-op. Compaction only, so the page stays in its chain and allocated.
+#[test]
+fn test_heap_cleanup_redo_idempotent() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let LinkedPages { prev_page, page_id } = linked_pages_with_four_tuples(&engine);
+
+    // Compaction: kill slots 1 and 3, the page keeps slots 0 and 2.
+    let mut cleanup =
+        WalRecord::heap_cleanup(page_id, vec![1, 3], PageId::INVALID, PageId::INVALID).unwrap();
     cleanup.lsn = Lsn(200);
 
     let cleanup_handler = HeapCleanupRedoHandler;
+    let mut att = ActiveXactTable::new();
+    let mut dpt = DirtyPageTable::new();
     for _ in 0..10 {
-        let mut incomplete_splits = IncompleteSplitTracker::new();
-        let mut ctx = RedoContext {
-            buffer_pool: Some(engine.buffer_pool()),
-            page_allocator: engine.page_allocator(),
-            clog: &clog,
-            att: &mut att,
-            dpt: &mut dpt,
-            incomplete_splits: &mut incomplete_splits,
-        };
-        cleanup_handler.apply(&cleanup, &mut ctx).unwrap();
+        apply_redo_record(&engine, &cleanup_handler, &mut att, &mut dpt, &cleanup).unwrap();
     }
 
     let guard = engine.buffer_pool().pin(page_id).unwrap();
@@ -294,6 +314,45 @@ fn test_heap_cleanup_redo_idempotent() {
     assert_eq!(SlottedPage::tuple(page, 3).unwrap(), None);
     drop(guard);
 
+    // No unlink in the record: the predecessor keeps pointing at the page
+    // and the page is not released.
+    let guard = engine.buffer_pool().pin(prev_page).unwrap();
+    let prev: &[u8; PAGE_SIZE] = guard.page().try_into().unwrap();
+    assert_eq!(SlottedPage::next_page(prev).unwrap(), Some(page_id));
+    drop(guard);
+    assert_eq!(freelist_entries(&engine, page_id), 0);
+}
+
+/// Replay the unlink variant ten times: the page its kill list empties
+/// leaves the chain and is returned to the allocator by the record itself —
+/// exactly once, however often the record is replayed.
+#[test]
+fn test_heap_cleanup_unlink_redo_idempotent() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let LinkedPages { prev_page, page_id } = linked_pages_with_four_tuples(&engine);
+
+    // Compaction + unlink: every slot is killed and the page (the chain
+    // tail) is spliced out.
+    let mut cleanup =
+        WalRecord::heap_cleanup(page_id, vec![0, 1, 2, 3], prev_page, PageId::INVALID).unwrap();
+    cleanup.lsn = Lsn(200);
+
+    let cleanup_handler = HeapCleanupRedoHandler;
+    let mut att = ActiveXactTable::new();
+    let mut dpt = DirtyPageTable::new();
+    for _ in 0..10 {
+        apply_redo_record(&engine, &cleanup_handler, &mut att, &mut dpt, &cleanup).unwrap();
+    }
+
+    let guard = engine.buffer_pool().pin(page_id).unwrap();
+    let page: &[u8; PAGE_SIZE] = guard.page().try_into().unwrap();
+    assert_eq!(page_pd_lsn(page), Lsn(200));
+    for slot in 0..SlottedPage::slot_count(page) as u16 {
+        assert_eq!(SlottedPage::tuple(page, slot).unwrap(), None);
+    }
+    drop(guard);
     let guard = engine.buffer_pool().pin(prev_page).unwrap();
     let prev: &[u8; PAGE_SIZE] = guard.page().try_into().unwrap();
     assert_eq!(page_pd_lsn(prev), Lsn(200));
@@ -302,6 +361,93 @@ fn test_heap_cleanup_redo_idempotent() {
         None,
         "the predecessor's chain pointer is relinked past the spliced page"
     );
+    drop(guard);
+    assert_eq!(
+        freelist_entries(&engine, page_id),
+        1,
+        "the unlinked page is returned exactly once"
+    );
+}
+
+/// A checkpoint re-appends the pair of an unlink that is still in flight, so
+/// a replay meets the page its first copy already compacted, stamped below
+/// the new record's LSN. The second copy must recognise that state: `compact`
+/// rejects a kill list whose slots are already Unused.
+#[test]
+fn test_heap_cleanup_unlink_replay_accepts_an_already_compacted_page() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let LinkedPages { prev_page, page_id } = linked_pages_with_four_tuples(&engine);
+
+    let cleanup_handler = HeapCleanupRedoHandler;
+    let mut att = ActiveXactTable::new();
+    let mut dpt = DirtyPageTable::new();
+    let mut first =
+        WalRecord::heap_cleanup(page_id, vec![0, 1, 2, 3], prev_page, PageId::INVALID).unwrap();
+    first.lsn = Lsn(200);
+    apply_redo_record(&engine, &cleanup_handler, &mut att, &mut dpt, &first).unwrap();
+
+    // The re-appended copy: same content, a higher LSN.
+    let mut reappended =
+        WalRecord::heap_cleanup(page_id, vec![0, 1, 2, 3], prev_page, PageId::INVALID).unwrap();
+    reappended.lsn = Lsn(300);
+    apply_redo_record(&engine, &cleanup_handler, &mut att, &mut dpt, &reappended).unwrap();
+
+    let guard = engine.buffer_pool().pin(page_id).unwrap();
+    let page: &[u8; PAGE_SIZE] = guard.page().try_into().unwrap();
+    assert_eq!(page_pd_lsn(page), Lsn(300));
+    drop(guard);
+    assert_eq!(freelist_entries(&engine, page_id), 1);
+    assert_eq!(
+        SlottedPage::next_page(
+            engine
+                .buffer_pool()
+                .pin(prev_page)
+                .unwrap()
+                .page()
+                .try_into()
+                .unwrap()
+        )
+        .unwrap(),
+        None
+    );
+}
+
+/// Only a fully dead page is unlinked online. A record that unlinks a page
+/// its kill list leaves live is not one the online path can write: replay
+/// reports it, leaves the predecessor linked and the page allocated.
+#[test]
+fn test_heap_cleanup_unlink_with_a_live_slot_is_corruption() {
+    let tmp = TempDir::new().unwrap();
+    let config = StorageConfig::new(tmp.path());
+    let engine = StorageEngine::open(tmp.path(), &config).unwrap();
+    let LinkedPages { prev_page, page_id } = linked_pages_with_four_tuples(&engine);
+
+    // Slots 0 and 2 stay live, yet the record unlinks the page.
+    let mut cleanup =
+        WalRecord::heap_cleanup(page_id, vec![1, 3], prev_page, PageId::INVALID).unwrap();
+    cleanup.lsn = Lsn(200);
+
+    let cleanup_handler = HeapCleanupRedoHandler;
+    let mut att = ActiveXactTable::new();
+    let mut dpt = DirtyPageTable::new();
+    let error = apply_redo_record(&engine, &cleanup_handler, &mut att, &mut dpt, &cleanup)
+        .expect_err("an unlink that leaves live slots is corruption");
+    assert!(
+        matches!(error, pg_storage::error::StorageError::MetadataCorrupted(_)),
+        "{error:?}"
+    );
+
+    let guard = engine.buffer_pool().pin(prev_page).unwrap();
+    let prev: &[u8; PAGE_SIZE] = guard.page().try_into().unwrap();
+    assert_eq!(
+        SlottedPage::next_page(prev).unwrap(),
+        Some(page_id),
+        "the predecessor is not relinked"
+    );
+    drop(guard);
+    assert_eq!(freelist_entries(&engine, page_id), 0);
 }
 
 /// §4.6/R4 acceptance, insert path: compact() creates Unused middle slots,

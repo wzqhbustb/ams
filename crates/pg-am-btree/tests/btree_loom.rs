@@ -24,12 +24,14 @@
 //!   only). The pool is sized at 16 frames so the tiny tree NEVER evicts —
 //!   an evicted page would reload as zeros, since nothing is written;
 //! - setup-path fsyncs (`io::sync_dir`, `write_atomic`'s temp-file fsync,
-//!   the WAL segment preallocation fsync): a real F_FULLFSYNC per iteration
-//!   makes exploring thousands of interleavings prohibitively slow.
+//!   WAL segment preallocation, and page-allocator data-file growth): a real
+//!   F_FULLFSYNC per iteration makes exploring thousands of interleavings
+//!   prohibitively slow.
 //!
 //! # Sizing rationale (loom state space explodes — keep models TINY)
 //!
-//! Every trim below was measured, not guessed (Apple Silicon, debug build):
+//! Stage Q baseline trims below were measured, not guessed (Apple Silicon,
+//! debug build):
 //!
 //! - **Preemption bound**: the acceptance command sets
 //!   `LOOM_MAX_PREEMPTIONS=3`. The split model runs the full bound (~3.5
@@ -51,14 +53,18 @@
 //!   (tempdir + 64 KB WAL segment + 16-frame pool); setup runs on the lone
 //!   driver thread so it costs runtime but no extra states.
 //!
-//! Iteration counts (LOOM_LOG=info, `grep -c Iteration`; Apple Silicon,
-//! debug build — all interleavings passed: no lost keys, no TID mixups, no
-//! panic/deadlock):
+//! Stage Q baseline iteration counts (LOOM_LOG=info, `grep -c Iteration`;
+//! Apple Silicon, debug build — all interleavings passed: no lost keys, no TID
+//! mixups, no panic/deadlock):
 //!
 //! - `loom_two_writers_one_reader_linearizable` @ bound 2: **6,551**
 //!   interleavings (~75 s).
 //! - `loom_split_with_concurrent_writers` @ bound 3: **13,842**
 //!   interleavings (~3.5 min).
+//!
+//! Stage C final regression, after the later split-WAL changes: both models
+//! passed together at the CI bound of 2 in 217 s. Their iteration counts are
+//! not asserted to equal the Stage Q baseline above.
 
 use std::sync::Arc;
 

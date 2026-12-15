@@ -11,7 +11,7 @@
 //!    no-op).
 //! 2. `StorageEngine::open_with_redo_and_clog` — storage recovery with the
 //!    heap AM's, the txn layer's, and the B+Tree AM's redo handlers injected
-//!    (`heap_redo_handlers` + `txn_redo_handlers` + `btree_redo_handlers`,
+//!    (`heap_redo_handlers_with_generations` + `txn_redo_handlers` + `btree_redo_handlers`,
 //!    the last from Stage M wave 2) and the shared
 //!    `ClogBuffer` as the `ClogAccessor` that both recovery and
 //!    post-recovery visibility checks read.
@@ -117,6 +117,10 @@
 //! so a `DROP TABLE` racing them can still produce `TableNotFound` —
 //! unchanged from M2b.
 
+pub(crate) mod drop_cleanup;
+pub mod gc;
+pub(crate) mod graph;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -137,10 +141,13 @@ use pg_am_heap::line_pointer::LINE_POINTER_SIZE;
 use pg_am_heap::toast::{inline_size, toastable, ToastRelation, TOAST_TUPLE_THRESHOLD};
 use pg_am_heap::tuple::{decode_tuple, encode_tuple, ColumnType, Datum, TupleHeader};
 use pg_am_heap::{
-    heap_redo_handlers, AccessMethod, HeapAM, HeapUndoHandler, SlottedPage, UpdatableAM,
+    heap_redo_handlers_with_generations, AccessMethod, HeapAM, HeapUndoHandler, SlottedPage,
+    UpdatableAM,
 };
 use pg_am_inverted::Analyzer as _;
-use pg_catalog::builtin_types::{column_type_of_attr, BUILTIN_TYPES, FLOAT8_OID, VECTOR_OID};
+use pg_catalog::builtin_types::{
+    column_type_of_attr, BUILTIN_TYPES, FLOAT8_OID, JSONB_OID, VECTOR_OID,
+};
 use pg_catalog::system_tables::{
     SystemTableDef, BTREE_AM_OID, HEAP_AM_OID, HNSW_AM_OID, INVERTED_AM_OID, PG_ATTRIBUTE,
     PG_CLASS, PG_INDEX, PG_RELPAGES, RELKIND_INDEX, RELKIND_TABLE,
@@ -279,6 +286,13 @@ pub struct EngineConfig {
     /// Defaults to the built-in mixed analyzer; custom configurations are
     /// accepted only when the persisted identity matches exactly.
     pub inverted_analyzer: pg_am_inverted::AnalyzerConfig,
+    /// Hard result, visited-node, and projected-value-byte budgets for graph
+    /// traversal. Wire and ordinary SQL execution always use this config.
+    pub graph_traversal: pg_am_graph::GraphTraversalOptions,
+    /// Maximum pages inspected in one incremental GC batch, including clean pages.
+    pub gc_max_pages_per_batch: usize,
+    /// Maximum estimated page/dead-work bytes admitted to one incremental GC batch.
+    pub gc_max_estimated_bytes_per_batch: u64,
 }
 
 impl EngineConfig {
@@ -293,6 +307,9 @@ impl EngineConfig {
             inverted_merge_enabled: true,
             inverted_seal_batch_size: 128,
             inverted_analyzer: pg_am_inverted::AnalyzerConfig::builtin(),
+            graph_traversal: pg_am_graph::GraphTraversalOptions::default(),
+            gc_max_pages_per_batch: 64,
+            gc_max_estimated_bytes_per_batch: 1024 * 1024,
         }
     }
 }
@@ -354,6 +371,20 @@ pub enum Predicate {
         /// The value to compare against (type must match the column).
         value: Datum,
     },
+    /// Keep rows whose column `col_index` is greater than or equal to `value`.
+    GtEq {
+        /// 0-based column position in the table's schema.
+        col_index: usize,
+        /// The value to compare against (type must match the column).
+        value: Datum,
+    },
+    /// Keep rows whose column `col_index` is less than or equal to `value`.
+    LtEq {
+        /// 0-based column position in the table's schema.
+        col_index: usize,
+        /// The value to compare against (type must match the column).
+        value: Datum,
+    },
     /// Keep rows whose TEXT column matches the analyzed full-text query.
     FullText {
         /// 0-based column position in the table's schema.
@@ -372,6 +403,8 @@ impl Predicate {
             Predicate::Eq { col_index, .. }
             | Predicate::Lt { col_index, .. }
             | Predicate::Gt { col_index, .. }
+            | Predicate::GtEq { col_index, .. }
+            | Predicate::LtEq { col_index, .. }
             | Predicate::FullText { col_index, .. } => *col_index,
         }
     }
@@ -382,6 +415,8 @@ impl Predicate {
             Predicate::Eq { value, .. }
             | Predicate::Lt { value, .. }
             | Predicate::Gt { value, .. }
+            | Predicate::GtEq { value, .. }
+            | Predicate::LtEq { value, .. }
             | Predicate::FullText { value, .. } => value,
         }
     }
@@ -395,6 +430,8 @@ impl Predicate {
             Predicate::Eq { value, .. } => d == value,
             Predicate::Lt { value, .. } => d < value,
             Predicate::Gt { value, .. } => d > value,
+            Predicate::GtEq { value, .. } => d >= value,
+            Predicate::LtEq { value, .. } => d <= value,
             Predicate::FullText {
                 value: Datum::Text(query),
                 analyzer,
@@ -470,7 +507,8 @@ pub struct IndexEntry {
     pub column: String,
     /// The indexed column's codec type (the B+Tree key type). An HNSW index
     /// is marked by `ColumnType::Vector(dim)` (M6 Stage C); an inverted index
-    /// uses `ColumnType::Text` and never interprets it as a B+Tree key.
+    /// uses `ColumnType::Text` and never interprets it as a B+Tree key; Graph
+    /// indexes use `ColumnType::Bytea` for GraphKeyCodec-derived byte keys.
     pub key_type: ColumnType,
     /// The index's meta page (`pg_rust_relpages.first_page` of the index).
     pub meta_page: PageId,
@@ -696,6 +734,8 @@ pub struct Engine {
     deadlock_detector: DeadlockDetector,
     /// Name → table. Rebuilt from the catalog at open; kept in sync by DDL.
     registry: RwLock<HashMap<String, TableEntry>>,
+    /// User-visible graph name → graph metadata and its internal heap relation.
+    graphs: RwLock<HashMap<String, graph::GraphEntry>>,
     /// All live indexes (M2b Stage M wave 2). Rebuilt at open by scanning
     /// the `pg_index` heap chain; `create_index` appends. Indexes on dropped
     /// tables linger harmlessly: `index_lookup` resolves the table first.
@@ -753,7 +793,41 @@ pub struct Engine {
     inverted_merge_enabled: bool,
     /// Analyzer identity used when creating new inverted segments.
     inverted_analyzer: pg_am_inverted::AnalyzerConfig,
+    /// Graph traversal budgets supplied by [`EngineConfig`].
+    graph_traversal_options: pg_am_graph::GraphTraversalOptions,
+    /// Incremental multi-AM garbage collector and its optional worker.
+    gc: gc::GcCoordinator,
+    /// Durable, generation-checked retry for committed DROP page cleanup.
+    drop_cleanup: drop_cleanup::DropCleanup,
     sequences: SequenceManager,
+}
+
+/// Best-effort cleanup when an auto-commit operation unwinds. It is armed only
+/// around user/engine `op` execution, never after a commit has started.
+struct AutoCommitOpGuard<'a> {
+    engine: &'a Engine,
+    xid: TxnId,
+    armed: bool,
+}
+
+impl Drop for AutoCommitOpGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        apply_index_undo(
+            &self.engine.index_undo,
+            self.engine.storage.buffer_pool(),
+            self.engine.storage.wal_writer(),
+            &self.engine.hnsw_handles,
+            self.xid,
+        );
+        if let Err(error) = self.engine.txn.abort_txn(self.xid) {
+            tracing::warn!(%error, xid = self.xid.0, "auto-commit panic abort failed");
+        }
+        self.engine.pending_hnsw.lock().remove(&self.xid);
+        self.engine.lock_manager.release_all(self.xid);
+    }
 }
 
 /// A handle to an explicit transaction (§21 M2b API).
@@ -1171,10 +1245,10 @@ fn pending_map_remove(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-harness"))]
 type CommitFinishedHook = fn(&Engine, TxnId);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-harness"))]
 thread_local! {
     static BEFORE_AUTO_COMMIT_HOOK: std::cell::Cell<Option<fn()>> =
         std::cell::Cell::new(None);
@@ -1186,6 +1260,21 @@ thread_local! {
         std::cell::Cell::new(None);
     static BEFORE_INVERTED_SEAL_HOOK: std::cell::Cell<Option<fn(&Engine)>> =
         std::cell::Cell::new(None);
+    static AFTER_GRAPH_INDEX_CLEANUP_HOOK: std::cell::Cell<Option<fn()>> =
+        std::cell::Cell::new(None);
+}
+
+/// Exit the process immediately before the next auto-commit, leaving a loser
+/// transaction for recovery-time Graph index compensation tests.
+#[cfg(feature = "test-harness")]
+pub fn crash_before_auto_commit_for_test() {
+    BEFORE_AUTO_COMMIT_HOOK.with(|hook| hook.set(Some(|| std::process::exit(1))));
+}
+
+/// Exit the process after Graph index cleanup but before heap reclamation.
+#[cfg(feature = "test-harness")]
+pub fn crash_after_graph_index_cleanup_for_test() {
+    AFTER_GRAPH_INDEX_CLEANUP_HOOK.with(|hook| hook.set(Some(|| std::process::exit(1))));
 }
 
 impl Engine {
@@ -1204,6 +1293,11 @@ impl Engine {
                 "inverted_seal_batch_size must be greater than zero".to_string(),
             ));
         }
+        if config.gc_max_pages_per_batch == 0 || config.gc_max_estimated_bytes_per_batch == 0 {
+            return Err(EngineError::InvalidArgument(
+                "GC batch budgets must be greater than zero".to_string(),
+            ));
+        }
         // 1. Disk CLOG first: WAL replay during storage recovery records
         //    terminal states into it (idempotently).
         let clog = Arc::new(ClogBuffer::open(data_dir, config.clog_buffer_frames)?);
@@ -1214,7 +1308,11 @@ impl Engine {
         //    register through pg_am_hnsw::redo::hnsw_redo_handlers
         //    (tech-selection §2).
         let sequences = SequenceManager::default();
-        let mut redo_handlers = heap_redo_handlers();
+        let heap_generations = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        // Restore the checkpointed generations BEFORE replay: the replayed
+        // `GcGenerationUpdate` records merge on top (higher generation wins).
+        gc::load_heap_generations(data_dir, &heap_generations);
+        let mut redo_handlers = heap_redo_handlers_with_generations(Arc::clone(&heap_generations));
         redo_handlers.extend(txn_redo_handlers());
         redo_handlers.extend(btree_redo_handlers());
         redo_handlers.extend(pg_am_hnsw::redo::hnsw_redo_handlers());
@@ -1271,7 +1369,14 @@ impl Engine {
         let mut heap = HeapAM::new(
             Arc::clone(storage.buffer_pool()),
             Arc::clone(storage.wal_writer()),
-        );
+        )
+        .with_generation_state(heap_generations);
+        // Relation generations live only in `GcGenerationUpdate` records, which
+        // are recycled with their WAL segment. Persist the map with every
+        // checkpoint so a restart cannot reset a relation's generation.
+        storage
+            .checkpoint()
+            .set_heap_generations_source(heap.generation_state());
         // 5b. Row-lock waiter (M2c Stage P): with this installed, the heap
         //     AM runs the full §9.1 5-step protocol (wait on an in-progress
         //     t_xmax, `TupleConcurrentlyUpdated` on a committed one) instead
@@ -1335,6 +1440,7 @@ impl Engine {
             lock_manager,
             deadlock_detector,
             registry: RwLock::new(registry),
+            graphs: RwLock::new(HashMap::new()),
             indexes: RwLock::new(indexes),
             hnsw_handles: Arc::new(Mutex::new(std::collections::HashMap::new())),
             inverted_handles: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1353,9 +1459,31 @@ impl Engine {
             inverted_seal_batch_size: config.inverted_seal_batch_size,
             inverted_merge_enabled: config.inverted_merge_enabled,
             inverted_analyzer: config.inverted_analyzer,
+            graph_traversal_options: config.graph_traversal,
+            gc: gc::GcCoordinator::new(
+                config.gc_max_pages_per_batch,
+                config.gc_max_estimated_bytes_per_batch,
+            ),
+            drop_cleanup: drop_cleanup::DropCleanup::open(data_dir)?,
             sequences,
         };
+        engine
+            .drop_cleanup
+            .resolve(&engine.storage, &|relation_oid| {
+                engine
+                    .registry
+                    .read()
+                    .values()
+                    .any(|entry| entry.oid == relation_oid)
+            });
         engine.initialize_sequences()?;
+        let graphs = {
+            let tables = engine.registry.read();
+            let indexes = engine.indexes.read();
+            graph::recover_graph_registry(data_dir, &tables, &indexes, &engine.sequences)?
+        };
+        engine.graphs.write().extend(graphs);
+        graph::remove_orphan_graph_directories(data_dir, &engine.graphs.read());
 
         // 7b. Stage D migration for pre-TOAST directories. New tables already
         //     carry reltoastrelid; legacy TOASTable tables get the hidden heap
@@ -1671,6 +1799,7 @@ impl Engine {
                 BTREE_AM_OID => (AmKind::BTree, "btree"),
                 HNSW_AM_OID => (AmKind::Hnsw, "hnsw"),
                 INVERTED_AM_OID => (AmKind::Inverted, "inverted"),
+                pg_am_graph::GRAPH_AM_OID => (AmKind::Graph, "graph"),
                 other => {
                     return Err(EngineError::Corrupted(format!(
                         "index {index_oid}: unknown access method {other}"
@@ -1716,6 +1845,14 @@ impl Engine {
             } else {
                 None
             };
+            if matches!(kind, AmKind::Graph)
+                && (key_type != ColumnType::Bytea
+                    || graph::graph_key_kind_from_column(&attr.name).is_none())
+            {
+                return Err(EngineError::Corrupted(format!(
+                    "graph index {index_oid} has invalid key type or column"
+                )));
+            }
             indexes.push(IndexEntry {
                 kind,
                 inverted,
@@ -1799,13 +1936,21 @@ impl Engine {
     /// Gracefully shut down background threads (deadlock detector,
     /// checkpointer, WAL writer).
     pub fn shutdown(&self) {
-        // Stop the detector FIRST (M2c Stage R): it only reads the two
-        // managers, but stopping it here guarantees no tick can mark a
-        // victim while storage is tearing down underneath a wait loop.
+        // Stop the GC worker FIRST so no new batch can touch storage while it
+        // is being torn down. Then stop the detector and the storage workers.
+        self.gc.stop();
         self.deadlock_detector.stop();
         self.storage.shutdown();
     }
+}
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.gc.stop();
+    }
+}
+
+impl Engine {
     fn initialize_sequences(&self) -> Result<()> {
         self.ensure_sequence_relation(
             PG_RUST_SEQUENCES_OID,
@@ -2070,6 +2215,7 @@ impl Engine {
                 crate::sequence::SequenceState {
                     name: name.clone(),
                     high_water: *high_water,
+                    reserved_high_water: *high_water,
                 },
             );
             if let Some(recovered_high_water) = recovered.get(&oid).copied() {
@@ -2124,6 +2270,7 @@ impl Engine {
                     crate::sequence::SequenceState {
                         name: name.to_string(),
                         high_water: 0,
+                        reserved_high_water: 0,
                     },
                 );
                 Ok(())
@@ -2159,17 +2306,43 @@ impl Engine {
     }
 
     fn nextval_oid(&self, oid: Oid) -> Result<i64> {
+        self.nextval_oid_with_batch(oid, 1)
+    }
+
+    /// Issue one sequence value, durably reserving `batch` values when the
+    /// current reservation runs out. Ordinary sequences use a batch of one;
+    /// Graph edge IDs use a larger batch because rollback and crash holes are
+    /// explicitly allowed. The issued and reserved bounds are separate so a
+    /// cached value never needs its own WAL flush or catalog update.
+    fn nextval_oid_with_batch(&self, oid: Oid, batch: i64) -> Result<i64> {
         let mut states = self.sequences.states.lock();
-        let current = states
+        let (current, reserved) = states
             .get(&oid)
+            .map(|state| (state.high_water, state.reserved_high_water))
             .ok_or_else(|| {
                 EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
-            })?
-            .high_water;
+            })?;
         let next = current.checked_add(1).ok_or_else(|| {
             EngineError::InvalidArgument(format!("sequence OID {oid} exhausted Int64 values"))
         })?;
-        self.advance_sequence_to_locked(&mut states, oid, next)
+        if current < reserved {
+            states
+                .get_mut(&oid)
+                .expect("sequence state disappeared while its lock was held")
+                .high_water = next;
+            return Ok(next);
+        }
+
+        // A short final reservation is still progress: the last valid value
+        // must be issued before the sequence is reported as exhausted.
+        let reserve_to = current.saturating_add(batch.max(1));
+        self.persist_sequence_high_water_locked(&mut states, oid, reserve_to)?;
+        let state = states
+            .get_mut(&oid)
+            .expect("sequence state disappeared while its lock was held");
+        state.reserved_high_water = state.reserved_high_water.max(reserve_to);
+        state.high_water = next;
+        Ok(next)
     }
 
     fn advance_sequence_to(&self, oid: Oid, high_water: i64) -> Result<i64> {
@@ -2193,6 +2366,34 @@ impl Engine {
         })?;
         if high_water <= current.high_water {
             return Ok(current.high_water);
+        }
+        self.persist_sequence_high_water_locked(states, oid, high_water)?;
+        let state = states
+            .get_mut(&oid)
+            .expect("sequence state disappeared while its lock was held");
+        state.high_water = high_water;
+        state.reserved_high_water = state.reserved_high_water.max(high_water);
+        Ok(high_water)
+    }
+
+    /// Persist a monotonic reservation without publishing any unissued value.
+    /// The caller updates its in-memory bounds only after this succeeds.
+    fn persist_sequence_high_water_locked(
+        &self,
+        states: &mut HashMap<Oid, crate::sequence::SequenceState>,
+        oid: Oid,
+        high_water: i64,
+    ) -> Result<()> {
+        if high_water < 0 {
+            return Err(EngineError::InvalidArgument(
+                "sequence high water must be non-negative".to_string(),
+            ));
+        }
+        let current = states.get(&oid).ok_or_else(|| {
+            EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
+        })?;
+        if high_water <= current.reserved_high_water {
+            return Ok(());
         }
         let name = current.name.clone();
         self.auto_commit_with_hooks(
@@ -2226,15 +2427,9 @@ impl Engine {
                     ],
                 )
             },
-            || {
-                if let Some(state) = states.get_mut(&oid) {
-                    state.high_water = high_water;
-                }
-                Ok(())
-            },
+            || Ok(()),
             || {},
-        )?;
-        Ok(high_water)
+        )
     }
 
     fn sequence_row_len(
@@ -2636,6 +2831,7 @@ impl Engine {
                             crate::sequence::SequenceState {
                                 name: sequence_name.clone(),
                                 high_water: 0,
+                                reserved_high_water: 0,
                             },
                         );
                     }
@@ -2676,6 +2872,7 @@ impl Engine {
         schema: &[ColumnDef],
     ) -> Result<(PageId, Option<ToastRelation>)> {
         ensure_float8_storage_supported(self.catalog.type_by_oid(FLOAT8_OID).is_some(), schema)?;
+        ensure_jsonb_storage_supported(self.catalog.type_by_oid(JSONB_OID).is_some(), schema)?;
         let first_page = self.heap.create_heap(oid)?;
         let toast = toast_oid
             .map(|rel_oid| {
@@ -2757,6 +2954,15 @@ impl Engine {
             .get(name)
             .cloned()
             .ok_or_else(|| EngineError::TableNotFound(name.to_string()))?;
+        if graph::is_graph_relation(self, &entry) {
+            return Err(EngineError::Unsupported(
+                "graph relations cannot be dropped as ordinary tables".to_string(),
+            ));
+        }
+        let heap_undo = self.gc.cancel_relation(entry.oid);
+        let toast_undo = entry
+            .toast
+            .map(|toast| self.gc.cancel_relation(toast.rel_oid));
         let sequence_states = RefCell::new(None);
         let serial_sequences = RefCell::new(Vec::new());
 
@@ -2766,6 +2972,10 @@ impl Engine {
                 // SERIAL INSERT's RowExclusive -> nextval order. The mutex is
                 // then held through commit and pre-unlock in-memory cleanup.
                 self.lock_table(snap.current_xid(), &entry, LockMode::AccessExclusive)?;
+                // Phase one of the page release. The table is locked and the
+                // DROP can still abort: make its page list durable now, so
+                // that a crash right after the commit finds it.
+                self.stage_relation_pages(&entry)?;
                 let states = self.sequences.states.lock();
                 let sequences = entry
                     .defaults
@@ -2798,7 +3008,15 @@ impl Engine {
                 }
                 Ok(())
             },
-            || {},
+            || {
+                // The marker did not commit: the staged list must release
+                // nothing.
+                self.drop_cleanup.unstage(entry.oid);
+                self.gc.restore_relation(entry.oid, heap_undo);
+                if let Some(undo) = toast_undo {
+                    self.gc.restore_relation(entry.toast.unwrap().rel_oid, undo);
+                }
+            },
         )
     }
 
@@ -2899,12 +3117,158 @@ impl Engine {
         Ok(())
     }
 
-    /// Post-commit physical and in-memory cleanup, before the table lock is
+    /// Phase one of dropping `entry`: collect the pages of the relation and
+    /// of everything hanging off it, and make the list durable. The caller
+    /// holds the relation's `AccessExclusive` lock, so nothing of it changes
+    /// between here and the commit.
+    ///
+    /// Collecting is best effort — whatever cannot be walked only leaks — but
+    /// the list itself must be durable: an error here aborts the DROP before
+    /// its marker commits.
+    fn stage_relation_pages(&self, entry: &TableEntry) -> Result<()> {
+        let mut pages = Vec::new();
+        self.collect_relation_pages(entry, &mut pages);
+        let mut seen = HashSet::new();
+        let mut staged = Vec::new();
+        for page in pages {
+            if page == PageId::INVALID || !seen.insert(page) {
+                continue;
+            }
+            let generation = self
+                .storage
+                .buffer_pool()
+                .page_generation(page)
+                .unwrap_or(0);
+            staged.push((page, generation));
+        }
+        self.drop_cleanup.stage(entry.oid, staged)
+    }
+
+    /// Pages of `entry` and of everything hanging off it: its indexes — B+Tree
+    /// meta and tree, HNSW meta, directory and node pages, HNSW sidecar maps —
+    /// its heap chain and its TOAST chain. Best effort: a failure leaks the
+    /// pages it would have named and is only a warning.
+    fn collect_relation_pages(&self, entry: &TableEntry, pages: &mut Vec<PageId>) {
+        let index_entries: Vec<IndexEntry> = self
+            .indexes
+            .read()
+            .iter()
+            .filter(|index| index.table_oid == entry.oid)
+            .cloned()
+            .collect();
+        for index in &index_entries {
+            match index.kind {
+                crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                    match self.open_btree(index) {
+                        Ok(btree) => match btree.relation_pages() {
+                            Ok(index_pages) => pages.extend(index_pages),
+                            Err(error) => {
+                                tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to walk the pages of a dropped index; leaving them leaked")
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to open a dropped index; leaving its pages leaked")
+                        }
+                    }
+                }
+                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                    self.collect_hnsw_index_pages(entry.oid, index, pages);
+                }
+                _ => {}
+            }
+        }
+        for first_page in
+            std::iter::once(entry.first_page).chain(entry.toast.map(|toast| toast.first_page))
+        {
+            match self.walk_chain(first_page) {
+                Ok(chain) => pages.extend(chain),
+                Err(error) => {
+                    tracing::warn!(%error, relation = %entry.oid, "failed to walk the pages of a dropped relation; leaving them leaked")
+                }
+            }
+        }
+    }
+
+    /// Pages of an HNSW index: its meta page, directory chain and node pages,
+    /// plus the sidecar NodeId→ctid map B+Tree (meta and tree). Must run
+    /// while the index is still registered (`open_hnsw_map` looks its map
+    /// page up by index OID).
+    fn collect_hnsw_index_pages(&self, relation: Oid, index: &IndexEntry, pages: &mut Vec<PageId>) {
+        match self.open_hnsw_map(index.index_oid) {
+            Ok(Some(map)) => match map.relation_pages() {
+                Ok(map_pages) => pages.extend(map_pages),
+                Err(error) => {
+                    tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to walk the pages of a dropped HNSW map; leaving them leaked")
+                }
+            },
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to open a dropped HNSW map; leaving its pages leaked")
+            }
+        }
+        match pg_am_hnsw::relation_pages(self.storage.buffer_pool(), index.meta_page) {
+            Ok(index_pages) => pages.extend(index_pages),
+            Err(error) => {
+                tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to walk the pages of a dropped HNSW index; leaving them leaked")
+            }
+        }
+    }
+
+    /// Retire the generations of a dropped relation, of its TOAST relation
+    /// and of its indexes. Each is one WAL record and best effort: a failure
+    /// is a warning. Runs before the indexes leave the registry, because the
+    /// HNSW maps are opened by index OID.
+    fn retire_dropped_generations(&self, entry: &TableEntry, index_entries: &[IndexEntry]) {
+        for index in index_entries {
+            match index.kind {
+                crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                    if let Ok(mut btree) = self.open_btree(index) {
+                        if let Err(error) = btree.advance_relation_generation() {
+                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to advance the generation of a dropped index");
+                        }
+                    }
+                }
+                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                    if let Ok(Some(mut map)) = self.open_hnsw_map(index.index_oid) {
+                        if let Err(error) = map.advance_relation_generation() {
+                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to advance the generation of a dropped HNSW map");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for oid in std::iter::once(entry.oid).chain(entry.toast.map(|toast| toast.rel_oid)) {
+            if let Err(error) = self.heap.advance_relation_generation(oid) {
+                tracing::warn!(%error, relation = %entry.oid, %oid, "failed to advance the generation of a dropped relation");
+            }
+        }
+    }
+
+    /// Let the GC coordinator forget a dropped relation and its TOAST
+    /// relation. Runs at the very end of the physical cleanup, while the
+    /// table lock is still held.
+    fn forget_dropped_relation(&self, entry: &TableEntry) {
+        self.gc.forget_relation(entry.oid);
+        if let Some(toast) = entry.toast {
+            self.gc.forget_relation(toast.rel_oid);
+        }
+    }
+
+    /// Post-commit cleanup of a dropped table, before the table lock is
     /// released. No part of this runs when the commit fails.
+    ///
+    /// Nothing here can fail the DROP. The marker is already durable: an
+    /// error reported now would be a DROP that "failed" while its table is
+    /// gone after the next reopen — still registered and writable until
+    /// then, with rows written in between silently lost, and impossible to
+    /// drop again before the restart.
+    ///
+    /// The pages were staged before the commit ([`Self::stage_relation_pages`])
+    /// and are released here. Every live entry point goes before the first
+    /// page is released: whatever fails below can only leak pages, and no DML
+    /// can observe a live table with reclaimed pages.
     fn drop_table_storage(&self, name: &str, entry: &TableEntry) -> Result<()> {
-        // Remove every live entry point BEFORE freeing any page. If a later
-        // page walk/free fails, the table is already unreachable and pages
-        // merely leak; no DML can observe a live table with reclaimed pages.
         #[cfg(test)]
         Self::run_before_drop_cleanup_hook();
         let index_oids: HashSet<Oid> = self
@@ -2913,6 +3277,13 @@ impl Engine {
             .iter()
             .filter(|index| index.table_oid == entry.oid)
             .map(|index| index.index_oid)
+            .collect();
+        let index_entries: Vec<IndexEntry> = self
+            .indexes
+            .read()
+            .iter()
+            .filter(|index| index.table_oid == entry.oid)
+            .cloned()
             .collect();
         // Wait for in-flight consumers before removing segment files. Lock in
         // OID order, then remove every live registry entry before cleanup.
@@ -2928,11 +3299,9 @@ impl Engine {
             .iter()
             .map(|(_, handle)| handle.lock())
             .collect::<Vec<_>>();
-        self.heap.drop_relation(entry.oid);
-        self.heap.unregister_toast_relation(entry.oid);
-        if let Some(toast) = entry.toast {
-            self.heap.drop_relation(toast.rel_oid);
-        }
+
+        self.retire_dropped_generations(entry, &index_entries);
+
         self.registry.write().remove(name);
         self.indexes
             .write()
@@ -2952,29 +3321,17 @@ impl Engine {
         for index_oid in &index_oids {
             remove_inverted_directory(self.storage.data_dir(), *index_oid);
         }
-        let mut pages = match self.walk_chain(entry.first_page) {
-            Ok(pages) => pages,
-            Err(error) => {
-                tracing::warn!(%error, table = %name, "post-commit DROP page walk failed; leaving pages leaked");
-                Vec::new()
-            }
-        };
+        self.heap.drop_relation(entry.oid);
+        self.heap.unregister_toast_relation(entry.oid);
         if let Some(toast) = entry.toast {
-            match self.walk_chain(toast.first_page) {
-                Ok(toast_pages) => pages.extend(toast_pages),
-                Err(error) => {
-                    tracing::warn!(%error, table = %name, "post-commit DROP TOAST page walk failed; leaving pages leaked");
-                }
-            }
+            self.heap.drop_relation(toast.rel_oid);
         }
-        for page_id in pages {
-            if let Err(error) = self.storage.page_allocator().lock().free_page(page_id) {
-                tracing::warn!(%error, table = %name, ?page_id, "post-commit DROP page free failed; leaving page leaked");
-            }
-        }
-        // The marker is already durable and every live entry is gone. These
-        // cleanup failures are warnings, not a DROP failure: the table is
-        // dropped, and any unfreed pages are leaks by design.
+
+        // Phase two of the page release, then the coordinator lets go of the
+        // relation. Pages that cannot be released now stay listed and retry
+        // after the next reopen, guarded by their page generation.
+        self.drop_cleanup.release(&self.storage, "table DROP");
+        self.forget_dropped_relation(entry);
         Ok(())
     }
 
@@ -3008,6 +3365,11 @@ impl Engine {
     pub fn create_index(&self, table: &str, column: &str) -> Result<Oid> {
         let _ddl = self.ddl_lock.lock();
         let entry = self.table_entry(table)?;
+        if graph::is_graph_relation(self, &entry) {
+            return Err(EngineError::Unsupported(
+                "graph relations use only identity/out/in graph indexes".to_string(),
+            ));
+        }
         let col_index = entry
             .columns
             .iter()
@@ -3148,6 +3510,11 @@ impl Engine {
     ) -> Result<Oid> {
         let _ddl = self.ddl_lock.lock();
         let entry = self.table_entry(table)?;
+        if graph::is_graph_relation(self, &entry) {
+            return Err(EngineError::Unsupported(
+                "graph relations use only identity/out/in graph indexes".to_string(),
+            ));
+        }
         let col_index = entry
             .columns
             .iter()
@@ -3318,6 +3685,11 @@ impl Engine {
     ) -> Result<(Oid, PageId)> {
         let _ddl = self.ddl_lock.lock();
         let entry = self.table_entry(table)?;
+        if graph::is_graph_relation(self, &entry) {
+            return Err(EngineError::Unsupported(
+                "graph relations use only identity/out/in graph indexes".to_string(),
+            ));
+        }
         let col_index = entry
             .columns
             .iter()
@@ -4432,6 +4804,12 @@ impl Engine {
         Ok(None)
     }
 
+    /// Validate one B+Tree's structural invariants, including parent/child
+    /// range ordering. Intended for regression tests and diagnostics.
+    pub fn validate_index(&self, table: &str, column: &str) -> Result<()> {
+        Ok(self.btree_index(table, column)?.validate()?)
+    }
+
     /// Whether the heap tuple at `tid` is visible under `snap` (the
     /// `index_lookup` visibility mask): reads the tuple header directly
     /// from its page and runs the §7.2 judgment against the engine's CLOG.
@@ -4450,6 +4828,18 @@ impl Engine {
     pub(crate) fn heap_tuple_visible(&self, snap: &Snapshot, tid: Tid) -> Result<Option<Tid>> {
         let guard = self.storage.buffer_pool().pin(tid.page_id)?;
         let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+        self.heap_tuple_visible_on_page(snap, page, tid)
+    }
+
+    /// Visibility lookup for an already pinned heap page. Keeping this separate
+    /// from the pin lets Graph read the visible version's fixed-width fields
+    /// without immediately pinning the same page a second time.
+    fn heap_tuple_visible_on_page(
+        &self,
+        snap: &Snapshot,
+        page: &[u8; PAGE_SIZE],
+        tid: Tid,
+    ) -> Result<Option<Tid>> {
         let Some(bytes) = SlottedPage::tuple(page, tid.slot_id)? else {
             return Ok(None);
         };
@@ -4966,8 +5356,11 @@ impl Engine {
     }
 
     /// Return whether `tid` is still the visible version written by `xid`.
-    /// Superseded versions must not be detoasted: their chunks may have been
-    /// legally reclaimed, and later WAL records will converge to the new row.
+    /// A non-HOT superseded version must not be detoasted: its chunks may have
+    /// been legally reclaimed, and later WAL records converge to the new row.
+    /// A HOT descendant instead proves that every indexed column is unchanged,
+    /// so the chain root's original document remains valid and must not be
+    /// mistaken for a deleted document when its WAL is first replayed.
     fn inverted_version_is_current(
         &self,
         snap: &Snapshot,
@@ -4975,15 +5368,18 @@ impl Engine {
         tid: Tid,
         xid: TxnId,
     ) -> Result<bool> {
-        if self.heap_tuple_visible(snap, tid)? != Some(tid) {
+        let Some(visible_tid) = self.heap_tuple_visible(snap, tid)? else {
             return Ok(false);
-        }
+        };
         let guard = self.storage.buffer_pool().pin(tid.page_id)?;
         let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
         let Some(bytes) = SlottedPage::tuple(page, tid.slot_id)? else {
             return Ok(false);
         };
         let (header, _) = decode_tuple(bytes, col_types)?;
+        if visible_tid != tid && header.t_infomask2 & pg_am_heap::tuple::HEAP_HOT_UPDATED == 0 {
+            return Ok(false);
+        }
         Ok(header.t_xmin == xid)
     }
 
@@ -5299,6 +5695,11 @@ impl Engine {
     fn insert_inner(&self, snap: &Snapshot, entry: &TableEntry, values: &[Value]) -> Result<Tid> {
         let col_types = column_types(entry);
         let indexes = self.indexes_of(entry);
+        if indexes.iter().any(|(index, _)| index.kind == AmKind::Graph) {
+            return Err(EngineError::Unsupported(
+                "graph relations require GRAPH DML, not ordinary table INSERT".to_string(),
+            ));
+        }
 
         // M6 Stage C (tech-selection §7/§11): at most ONE hnsw index per
         // table (the row carries a single trailing NodeId, §7 (b)). The
@@ -5451,6 +5852,11 @@ impl Engine {
         let entry = self.table_entry(table)?;
         let col_types = column_types(&entry);
         let indexes = self.indexes_of(&entry);
+        if indexes.iter().any(|(index, _)| index.kind == AmKind::Graph) {
+            return Err(EngineError::Unsupported(
+                "graph relations require GRAPH DML, not ordinary table UPDATE/DELETE".to_string(),
+            ));
+        }
 
         // Read both forms: raw pointers may be reused by the new version,
         // while index maintenance and change detection need detoasted values.
@@ -5631,6 +6037,11 @@ impl Engine {
         let entry = self.table_entry(table)?;
         let col_types = column_types(&entry);
         let indexes = self.indexes_of(&entry);
+        if indexes.iter().any(|(index, _)| index.kind == AmKind::Graph) {
+            return Err(EngineError::Unsupported(
+                "graph relations require GRAPH DML, not ordinary table UPDATE/DELETE".to_string(),
+            ));
+        }
         let hnsw = indexes
             .iter()
             .find(|(idx, _)| matches!(idx.key_type, ColumnType::Vector(_)));
@@ -5782,22 +6193,32 @@ impl Engine {
             // Phase 3: read-only key extraction, BEFORE any physical rewrite.
             // Dead/loser rows cannot use query-snapshot detoast; their unique
             // valueids are resolved by the physical maintenance path instead.
-            let keys = self
-                .heap
-                .collect_index_keys(rel, &dead)?
-                .into_iter()
-                .map(|(tid, values)| {
-                    self.heap
-                        .detoast_values_physical(&rel, &values)
-                        .map(|values| (tid, values))
-                        .map_err(EngineError::from)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let keys = self.heap.collect_index_keys(rel, &dead)?;
             stats.index_keys = keys.len();
 
             // Phase 4: push-mode index cleanup, one descent per (key, tid)
             // per index (batch interfaces are Phase 5b, §4.3).
             for (idx, col_index) in &self.indexes_of(&entry) {
+                if matches!(idx.kind, AmKind::Graph) {
+                    let kind = graph::graph_key_kind_from_column(&idx.column).ok_or_else(|| {
+                        EngineError::Corrupted(format!(
+                            "graph index {} has unknown key column {:?}",
+                            idx.index_oid, idx.column
+                        ))
+                    })?;
+                    let mut index = self.open_btree(idx)?;
+                    for (tid, values) in &keys {
+                        let key = graph::graph_key_from_values(kind, values)?;
+                        match index.delete(&key, *tid) {
+                            Ok(()) => stats.index_entries_removed += 1,
+                            Err(BTreeError::EntryNotFound) => {
+                                stats.index_entries_already_gone += 1;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    continue;
+                }
                 // Inverted indexes are reclaimed by segment merge, never by
                 // opening their metadata as a B+Tree.
                 if matches!(idx.kind, AmKind::Inverted) {
@@ -5889,6 +6310,11 @@ impl Engine {
                     let Some(datum) = &values[*col_index] else {
                         continue;
                     };
+                    if matches!(datum, Datum::External(_)) {
+                        // Ordinary DML removes these entries eagerly. Physical
+                        // detoast would not find additional cleanup work.
+                        continue;
+                    }
                     let key = encode_key(datum)?;
                     match index.delete(&key, *tid) {
                         Ok(()) => stats.index_entries_removed += 1,
@@ -5899,6 +6325,15 @@ impl Engine {
                         Err(e) => return Err(e.into()),
                     }
                 }
+            }
+
+            #[cfg(any(test, feature = "test-harness"))]
+            if self
+                .indexes_of(&entry)
+                .iter()
+                .any(|(index, _)| index.kind == AmKind::Graph)
+            {
+                Self::run_after_graph_index_cleanup_hook();
             }
 
             // Phase 5: compaction + unlink + free (kill set re-derived
@@ -5930,7 +6365,7 @@ impl Engine {
 
     /// Open the B+Tree handle for a registry index entry.
     fn open_btree(&self, idx: &IndexEntry) -> Result<pg_am_btree::BTreeIndex> {
-        if !matches!(idx.kind, AmKind::BTree) {
+        if !matches!(idx.kind, AmKind::BTree | AmKind::Graph) {
             return Err(EngineError::InvalidArgument(format!(
                 "index {:?} is {:?}, not a B+Tree",
                 idx.index_oid, idx.kind
@@ -6270,6 +6705,24 @@ impl Engine {
             let old_values = self.read_row_by_tid_physical(entry, col_types, tid)?;
             let index_tid = self.hot_chain_root(tid)?;
             for (idx, col_index) in &indexes {
+                if matches!(idx.kind, AmKind::Graph) {
+                    let kind = graph::graph_key_kind_from_column(&idx.column).ok_or_else(|| {
+                        EngineError::Corrupted(format!(
+                            "graph index {} has unknown key column {:?}",
+                            idx.index_oid, idx.column
+                        ))
+                    })?;
+                    let item = graph::graph_item_from_values(&old_values)?;
+                    let key = pg_am_graph::GraphKeyCodec::encode(kind, &item)
+                        .map_err(|error| EngineError::Corrupted(error.to_string()))?;
+                    let mut index = self.open_btree(idx)?;
+                    if index.lookup_all(&key)?.contains(&index_tid) {
+                        continue;
+                    }
+                    index.insert_with_budget(&key, index_tid, UNDO_INSERT_RESTART_BUDGET)?;
+                    compensated += 1;
+                    continue;
+                }
                 // HNSW and inverted have their own recovery channels; never
                 // compensate them through this B+Tree-only loop.
                 if matches!(idx.kind, AmKind::Inverted) {
@@ -6384,7 +6837,7 @@ impl Engine {
     ) -> Result<QueryResult> {
         let started = Instant::now();
         let stmt = sql::parse(sql)?;
-        self.exec_parsed(session, txn, sql, started, stmt, None)
+        self.exec_parsed(session, txn, sql, started, stmt, None, None)
     }
 
     /// Execute an AP query synchronously without nesting a runtime on the current thread.
@@ -6518,7 +6971,28 @@ impl Engine {
     ) -> Result<QueryResult> {
         let started = Instant::now();
         let stmt = sql::parse(sql)?;
-        self.exec_parsed(session, txn, sql, started, stmt, Some(params))
+        self.exec_parsed(session, txn, sql, started, stmt, Some(params), None)
+    }
+
+    /// Execute one SQL statement with explicit Graph traversal budgets.
+    pub fn exec_with_options(
+        &self,
+        txn: Option<&TxnHandle>,
+        sql: &str,
+        graph_options: pg_am_graph::GraphTraversalOptions,
+    ) -> Result<QueryResult> {
+        let mut session = SqlSession::new(NEXT_SQL_SESSION_ID.fetch_add(1, Ordering::Relaxed));
+        let started = Instant::now();
+        let stmt = sql::parse(sql)?;
+        self.exec_parsed(
+            &mut session,
+            txn,
+            sql,
+            started,
+            stmt,
+            None,
+            Some(graph_options),
+        )
     }
 
     /// Infer the schema type of every parameter slot in `$1..$max` order.
@@ -6537,6 +7011,7 @@ impl Engine {
         Ok(inference.slots)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_parsed(
         &self,
         session: &mut SqlSession,
@@ -6545,18 +7020,19 @@ impl Engine {
         started: Instant,
         stmt: Statement,
         params: Option<&[Value]>,
+        graph_options: Option<pg_am_graph::GraphTraversalOptions>,
     ) -> Result<QueryResult> {
         let mut path = ExecutionPath::of(&stmt);
         let result = match params {
             Some(params) => self
                 .bind_parameters(stmt, params)
                 .and_then(|stmt| match txn {
-                    None => self.exec_auto(session, stmt, &mut path),
-                    Some(handle) => self.exec_txn(session, handle, stmt, &mut path),
+                    None => self.exec_auto(session, stmt, &mut path, graph_options),
+                    Some(handle) => self.exec_txn(session, handle, stmt, &mut path, graph_options),
                 }),
             None => match txn {
-                None => self.exec_auto(session, stmt, &mut path),
-                Some(handle) => self.exec_txn(session, handle, stmt, &mut path),
+                None => self.exec_auto(session, stmt, &mut path, graph_options),
+                Some(handle) => self.exec_txn(session, handle, stmt, &mut path, graph_options),
             },
         };
         // F2 (Stage E review): capacity 0 means "stats off" — skip the
@@ -6618,11 +7094,42 @@ impl Engine {
         })
     }
 
+    fn explain_graph(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+        let (algorithm, traversal) = match stmt {
+            Statement::GraphBfs(traversal) => ("BFS", traversal),
+            Statement::GraphDfs(traversal) => ("DFS", traversal),
+            _ => return None,
+        };
+        let graph = match self.graph_entry(&traversal.graph) {
+            Ok(graph) => graph,
+            Err(error) => return Some(Err(error)),
+        };
+        let requested_direction = match traversal.direction {
+            sql::GraphDirection::Out => "OUT",
+            sql::GraphDirection::In => "IN",
+            sql::GraphDirection::Both => "BOTH",
+        };
+        let effective_direction = if graph.metadata.directed {
+            requested_direction
+        } else {
+            "BOTH"
+        };
+        let plan = format!(
+            "GraphTraversal algorithm={algorithm} graph={} direction={effective_direction} requested_direction={requested_direction} max_depth={} indexes=identity,out,in est_candidates=unknown",
+            traversal.graph, traversal.max_depth
+        );
+        Some(Ok(QueryResult::Rows {
+            columns: vec!["plan".to_string()],
+            rows: vec![vec![Some(Datum::Text(plan))]],
+        }))
+    }
+
     fn exec_auto(
         &self,
         session: &mut SqlSession,
         stmt: Statement,
         path: &mut ExecutionPath,
+        graph_options: Option<pg_am_graph::GraphTraversalOptions>,
     ) -> Result<QueryResult> {
         match stmt {
             // Transaction control is programmatic only (Stage O review):
@@ -6641,6 +7148,9 @@ impl Engine {
                 self.sequence_query(session, function, &sequence)
             }
             Statement::Explain(inner) => {
+                if let Some(result) = self.explain_graph(&inner) {
+                    return result;
+                }
                 let Statement::Select {
                     table,
                     columns,
@@ -6899,6 +7409,15 @@ impl Engine {
                 })?;
                 Ok(QueryResult::Affected(count))
             }
+            graph @ (Statement::CreateGraph { .. }
+            | Statement::GraphAddNode { .. }
+            | Statement::GraphAddEdge { .. }
+            | Statement::GraphUpdateNode { .. }
+            | Statement::GraphDeleteNode { .. }
+            | Statement::GraphDeleteEdge { .. }
+            | Statement::GraphBfs(_)
+            | Statement::GraphDfs(_)) => self
+                .execute_graph_auto(graph, graph_options.unwrap_or(self.graph_traversal_options)),
         }
     }
 
@@ -6908,6 +7427,7 @@ impl Engine {
         handle: &TxnHandle,
         stmt: Statement,
         path: &mut ExecutionPath,
+        graph_options: Option<pg_am_graph::GraphTraversalOptions>,
     ) -> Result<QueryResult> {
         // A handle is bound to its creating engine (Stage O review): using
         // it against another instance would run statements against the wrong
@@ -6933,6 +7453,9 @@ impl Engine {
                 self.sequence_query(session, function, &sequence)
             }
             Statement::Explain(inner) => {
+                if let Some(result) = self.explain_graph(&inner) {
+                    return result;
+                }
                 let Statement::Select {
                     table,
                     columns,
@@ -6962,7 +7485,8 @@ impl Engine {
             }
             Statement::CreateTable { .. }
             | Statement::CreateIndex { .. }
-            | Statement::CreateSequence { .. } => {
+            | Statement::CreateSequence { .. }
+            | Statement::CreateGraph { .. } => {
                 drop(snap);
                 Err(EngineError::InvalidArgument(
                     "DDL inside explicit transactions is not supported in M2b; run DDL in auto-commit mode (exec(None, ...))".to_string(),
@@ -7082,6 +7606,18 @@ impl Engine {
                 }
                 Ok(QueryResult::Affected(count))
             }
+            graph @ (Statement::GraphAddNode { .. }
+            | Statement::GraphAddEdge { .. }
+            | Statement::GraphUpdateNode { .. }
+            | Statement::GraphDeleteNode { .. }
+            | Statement::GraphDeleteEdge { .. }
+            | Statement::GraphBfs(_)
+            | Statement::GraphDfs(_)) => self.execute_graph_txn(
+                &snap,
+                handle.xid(),
+                graph,
+                graph_options.unwrap_or(self.graph_traversal_options),
+            ),
         }
     }
 
@@ -7107,6 +7643,12 @@ impl Engine {
             if matches!(column.col_type, ColumnType::Vector(_)) {
                 return Err(EngineError::InvalidArgument(format!(
                     "ORDER BY VECTOR column {:?} is not supported; use a distance operator instead",
+                    ob.column
+                )));
+            }
+            if column.col_type == ColumnType::Jsonb {
+                return Err(EngineError::Unsupported(format!(
+                    "ORDER BY JSONB column {:?} is not supported",
                     ob.column
                 )));
             }
@@ -7341,12 +7883,11 @@ impl Engine {
     ///
     /// # Panic policy
     ///
-    /// A panic inside `op` skips `release_all` (and the abort path): the
-    /// transaction's XID and table locks leak. That is deliberate — a
-    /// panic mid-transaction leaves in-memory state no one can vouch for,
-    /// and the process-level failure policy (same as a WAL-fatal error)
-    /// applies rather than a best-effort cleanup that might make it worse.
-    #[cfg(test)]
+    /// A panic inside `op` activates `AutoCommitOpGuard`: index undo,
+    /// best-effort abort, pending-HNSW cleanup and table-lock release run
+    /// before unwinding continues. The guard is disarmed immediately when
+    /// `op` returns, so it can never abort a transaction after commit starts.
+    #[cfg(any(test, feature = "test-harness"))]
     fn run_before_auto_commit_hook() {
         BEFORE_AUTO_COMMIT_HOOK.with(|hook| {
             if let Some(hook) = hook.get() {
@@ -7355,7 +7896,16 @@ impl Engine {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-harness"))]
+    fn run_after_graph_index_cleanup_hook() {
+        AFTER_GRAPH_INDEX_CLEANUP_HOOK.with(|hook| {
+            if let Some(hook) = hook.get() {
+                hook();
+            }
+        });
+    }
+
+    #[cfg(any(test, feature = "test-harness"))]
     fn run_commit_finished_hook(&self, xid: TxnId) {
         COMMIT_FINISHED_HOOK.with(|hook| {
             if let Some(hook) = hook.get() {
@@ -7457,11 +8007,32 @@ impl Engine {
         self.auto_commit_with_hooks(op, || Ok(()), || {})
     }
 
+    /// Run a short prerequisite before registering the transaction snapshot.
+    /// GC uses this to take its table lock without pinning the vacuum horizon
+    /// while the lock wait lasts.
+    fn auto_commit_with_pre<R, T>(
+        &self,
+        pre: impl FnOnce(TxnId) -> Result<R>,
+        op: impl FnOnce(&Snapshot, R) -> Result<T>,
+    ) -> Result<T> {
+        self.auto_commit_with_hooks_and_pre(pre, op, || Ok(()), || {})
+    }
+
     /// `on_success` runs after a durable commit but before table locks are
     /// released; `on_error` runs before lock release on either failure path.
     fn auto_commit_with_hooks<T>(
         &self,
         op: impl FnOnce(&Snapshot) -> Result<T>,
+        on_success: impl FnOnce() -> Result<()>,
+        on_error: impl FnOnce(),
+    ) -> Result<T> {
+        self.auto_commit_with_hooks_and_pre(|_| Ok(()), |snap, ()| op(snap), on_success, on_error)
+    }
+
+    fn auto_commit_with_hooks_and_pre<R, T>(
+        &self,
+        pre: impl FnOnce(TxnId) -> Result<R>,
+        op: impl FnOnce(&Snapshot, R) -> Result<T>,
         on_success: impl FnOnce() -> Result<()>,
         on_error: impl FnOnce(),
     ) -> Result<T> {
@@ -7472,13 +8043,25 @@ impl Engine {
         // "someone older is still reading" and defer every map removal
         // forever (Stage D review P2).
         let op_result = {
-            let (mut snap, _snap_guard) = self.txn.snapshot(xid);
-            snap.advance_curcid();
-            op(&snap)
+            let mut unwind_guard = AutoCommitOpGuard {
+                engine: self,
+                xid,
+                armed: true,
+            };
+            let result = match pre(xid) {
+                Ok(prepared) => {
+                    let (mut snap, _snap_guard) = self.txn.snapshot(xid);
+                    snap.advance_curcid();
+                    op(&snap, prepared)
+                }
+                Err(error) => Err(error),
+            };
+            unwind_guard.armed = false;
+            result
         };
         match op_result {
             Ok(v) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-harness"))]
                 Self::run_before_auto_commit_hook();
                 let result = self.txn.commit_txn(xid);
                 if result.is_err() {
@@ -7501,7 +8084,7 @@ impl Engine {
                     }
                 }
                 let hook_result = if result.is_ok() {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-harness"))]
                     self.run_commit_finished_hook(xid);
                     // M6 Stage C: deferred post-commit graph actions run
                     // after the commit is durable AND before the table
@@ -7670,6 +8253,12 @@ impl Engine {
     /// commit/abort; 2PL, no downgrade). Re-acquisition upgrades in place,
     /// so calling this per statement is cheap and idempotent.
     ///
+    /// Snapshot contended table-lock queues for deterministic concurrency
+    /// diagnostics. Waiters are reported in FIFO order by the lock manager.
+    pub fn table_lock_states(&self) -> Vec<(Oid, pg_txn::TableLockState)> {
+        self.lock_manager.table_lock_states()
+    }
+
     /// Always the blocking `acquire`: there is no NOWAIT; a table-lock
     /// cycle is broken by the Stage R deadlock detector, which aborts the
     /// youngest participant with `LockError::DeadlockVictim`.
@@ -7714,6 +8303,34 @@ impl Engine {
         Ok(current)
     }
 
+    /// Acquire a table lock in FIFO order with a bounded wait. The registry
+    /// re-check is identical to `lock_table_entry`'s TOCTOU guard.
+    fn lock_table_entry_timeout(
+        &self,
+        xid: TxnId,
+        table: &str,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Result<Option<TableEntry>> {
+        let entry = self.table_entry(table)?;
+        if !self
+            .lock_manager
+            .acquire_timeout(xid, entry.oid, mode, timeout)?
+        {
+            return Ok(None);
+        }
+        let current = self
+            .registry
+            .read()
+            .get(table)
+            .cloned()
+            .ok_or_else(|| EngineError::TableNotFound(table.to_string()))?;
+        if current.oid != entry.oid {
+            return Err(EngineError::TableNotFound(table.to_string()));
+        }
+        Ok(Some(current))
+    }
+
     /// All live table names and entries, used by the optional AP router.
     pub fn table_entries(&self) -> Vec<(String, TableEntry)> {
         self.registry
@@ -7727,6 +8344,14 @@ impl Engine {
     /// building a [`RelationDesc`] to drive the heap AM directly).
     pub fn describe_table(&self, table: &str) -> Option<TableEntry> {
         self.registry.read().get(table).cloned()
+    }
+
+    /// Return a live graph's side-file metadata when `name` is registered.
+    pub fn describe_graph(&self, name: &str) -> Option<pg_am_graph::GraphMetadata> {
+        self.graphs
+            .read()
+            .get(name)
+            .map(|entry| entry.metadata.clone())
     }
 
     /// The storage engine handle (testing / advanced use).
@@ -7905,6 +8530,22 @@ fn ensure_float8_storage_supported(has_float8_type: bool, schema: &[ColumnDef]) 
     Ok(())
 }
 
+/// Refuse JSONB storage when a legacy catalog has no OID 114 row. Graph and
+/// ordinary JSONB columns share this gate; projected JSON text is unaffected.
+fn ensure_jsonb_storage_supported(has_jsonb_type: bool, schema: &[ColumnDef]) -> Result<()> {
+    if !has_jsonb_type
+        && schema
+            .iter()
+            .any(|column| column.col_type == ColumnType::Jsonb)
+    {
+        return Err(EngineError::Unsupported(
+            "legacy catalog has no JSONB pg_type row; JSONB column storage is unavailable in this catalog format"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Map a codec column type to its built-in `pg_type` OID and `attlen`
 /// (§5.1; the built-in set has exactly one type per codec type).
 fn type_oid_of(col_type: ColumnType) -> Result<(TypeOid, i32)> {
@@ -7948,6 +8589,12 @@ fn literal_to_value(lit: &Literal, col_type: ColumnType) -> Result<Value> {
         (Literal::Float(f), ColumnType::Float8) => Ok(Some(Datum::Float8(*f))),
         (Literal::Str(s), ColumnType::Text) => Ok(Some(Datum::Text(s.clone()))),
         (Literal::Str(s), ColumnType::Bytea) => Ok(Some(Datum::Bytea(s.clone().into_bytes()))),
+        (Literal::Str(s), ColumnType::Jsonb) => {
+            serde_json::from_str::<serde_json::Value>(s).map_err(|error| {
+                EngineError::InvalidArgument(format!("invalid JSONB literal: {error}"))
+            })?;
+            Ok(Some(Datum::Jsonb(s.clone())))
+        }
         // M6 Stage C: a vector literal must match the column's dim exactly
         // (encode_tuple's Vector arm re-checks, but the dim error is
         // clearer here).
@@ -8128,6 +8775,12 @@ pub(crate) fn filter_to_predicate_with_analyzer(
         },
         Literal::Str(s) => match col_type {
             ColumnType::Text => Datum::Text(s.clone()),
+            ColumnType::Jsonb => {
+                return Err(EngineError::InvalidPredicate(format!(
+                    "JSONB column {:?} does not support comparison predicates",
+                    filter.column
+                )))
+            }
             _ => {
                 return Err(EngineError::InvalidPredicate(format!(
                     "column {:?} is not text",
@@ -8161,6 +8814,8 @@ pub(crate) fn filter_to_predicate_with_analyzer(
         CmpOp::Eq => Predicate::Eq { col_index, value },
         CmpOp::Lt => Predicate::Lt { col_index, value },
         CmpOp::Gt => Predicate::Gt { col_index, value },
+        CmpOp::GtEq => Predicate::GtEq { col_index, value },
+        CmpOp::LtEq => Predicate::LtEq { col_index, value },
         CmpOp::FullText => Predicate::FullText {
             col_index,
             value,
@@ -8291,12 +8946,45 @@ fn infer_statement_parameters(
             let entry = engine.table_entry(table)?;
             infer_filter_parameter(&entry, filter, inference)?;
         }
+        Statement::GraphAddNode {
+            node_id,
+            properties,
+            ..
+        }
+        | Statement::GraphUpdateNode {
+            node_id,
+            properties,
+            ..
+        } => {
+            inference.infer(node_id, ColumnType::Int8)?;
+            inference.infer(properties, ColumnType::Jsonb)?;
+        }
+        Statement::GraphAddEdge {
+            source_node_id,
+            target_node_id,
+            properties,
+            ..
+        } => {
+            inference.infer(source_node_id, ColumnType::Int8)?;
+            inference.infer(target_node_id, ColumnType::Int8)?;
+            inference.infer(properties, ColumnType::Jsonb)?;
+        }
+        Statement::GraphDeleteNode { node_id, .. } => {
+            inference.infer(node_id, ColumnType::Int8)?;
+        }
+        Statement::GraphDeleteEdge { edge_id, .. } => {
+            inference.infer(edge_id, ColumnType::Int8)?;
+        }
+        Statement::GraphBfs(traversal) | Statement::GraphDfs(traversal) => {
+            inference.infer(&traversal.start_node_id, ColumnType::Int8)?;
+        }
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
         | Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::CreateSequence { .. }
+        | Statement::CreateGraph { .. }
         | Statement::SequenceQuery { .. } => {}
     }
     Ok(())
@@ -8393,8 +9081,17 @@ fn parameter_to_literal(
     let (actual, literal) = match datum {
         Datum::Int4(value) => (ColumnType::Int4, Literal::Int(i64::from(*value))),
         Datum::Int8(value) => (ColumnType::Int8, Literal::Int(*value)),
+        Datum::Timestamptz(value) => (ColumnType::Timestamptz, Literal::Int(*value)),
         Datum::Float8(value) => (ColumnType::Float8, Literal::Float(*value)),
         Datum::Text(value) => (ColumnType::Text, Literal::Str(value.clone())),
+        Datum::Jsonb(value) => {
+            serde_json::from_str::<serde_json::Value>(value).map_err(|error| {
+                EngineError::InvalidArgument(format!(
+                    "parameter ${index} has invalid JSONB: {error}"
+                ))
+            })?;
+            (ColumnType::Jsonb, Literal::Str(value.clone()))
+        }
         Datum::Vector(value) => {
             ensure_finite_vector_components(value, &format!("parameter ${index} vector"))?;
             let dim = u32::try_from(value.len()).map_err(|_| {
@@ -8471,12 +9168,45 @@ fn replace_parameters(stmt: &mut Statement, literals: &[Literal]) -> Result<()> 
                 replace_parameter(&mut filter.value, literals)?;
             }
         }
+        Statement::GraphAddNode {
+            node_id,
+            properties,
+            ..
+        }
+        | Statement::GraphUpdateNode {
+            node_id,
+            properties,
+            ..
+        } => {
+            replace_parameter(node_id, literals)?;
+            replace_parameter(properties, literals)?;
+        }
+        Statement::GraphAddEdge {
+            source_node_id,
+            target_node_id,
+            properties,
+            ..
+        } => {
+            replace_parameter(source_node_id, literals)?;
+            replace_parameter(target_node_id, literals)?;
+            replace_parameter(properties, literals)?;
+        }
+        Statement::GraphDeleteNode { node_id, .. } => {
+            replace_parameter(node_id, literals)?;
+        }
+        Statement::GraphDeleteEdge { edge_id, .. } => {
+            replace_parameter(edge_id, literals)?;
+        }
+        Statement::GraphBfs(traversal) | Statement::GraphDfs(traversal) => {
+            replace_parameter(&mut traversal.start_node_id, literals)?;
+        }
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
         | Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::CreateSequence { .. }
+        | Statement::CreateGraph { .. }
         | Statement::SequenceQuery { .. } => {}
     }
     Ok(())
@@ -8535,7 +9265,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_catalog_rejects_only_float8_column_storage() {
+    fn legacy_catalog_rejects_newer_type_storage() {
         let float8 = [ColumnDef {
             name: "distance".to_string(),
             col_type: ColumnType::Float8,
@@ -8544,11 +9274,20 @@ mod tests {
         assert!(matches!(err, EngineError::Unsupported(_)));
         ensure_float8_storage_supported(true, &float8).unwrap();
 
+        let jsonb = [ColumnDef {
+            name: "payload".to_string(),
+            col_type: ColumnType::Jsonb,
+        }];
+        let err = ensure_jsonb_storage_supported(false, &jsonb).unwrap_err();
+        assert!(matches!(err, EngineError::Unsupported(_)));
+        ensure_jsonb_storage_supported(true, &jsonb).unwrap();
+
         let ordinary = [ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
         }];
         ensure_float8_storage_supported(false, &ordinary).unwrap();
+        ensure_jsonb_storage_supported(false, &ordinary).unwrap();
     }
 
     use tempfile::TempDir;
@@ -8557,6 +9296,36 @@ mod tests {
         let mut config = EngineConfig::new(dir);
         config.inverted_seal_batch_size = 1;
         Engine::open(dir, config).unwrap()
+    }
+
+    #[test]
+    fn auto_commit_panic_aborts_and_releases_table_locks() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine
+            .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
+            .unwrap();
+        let xid = std::cell::Cell::new(TxnId::INVALID);
+        let result: std::result::Result<
+            std::result::Result<(), EngineError>,
+            Box<dyn std::any::Any + Send>,
+        > = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.auto_commit(|snap| {
+                xid.set(snap.current_xid());
+                engine
+                    .lock_table_entry(snap.current_xid(), "t", LockMode::AccessExclusive)
+                    .unwrap();
+                panic!("auto-commit unwind probe");
+            })
+        }));
+        assert!(result.is_err());
+        assert!(!engine.txn.is_active(xid.get()));
+        let entry = engine.describe_table("t").unwrap();
+        assert!(!engine
+            .lock_manager
+            .is_granted(xid.get(), entry.oid, LockMode::AccessExclusive));
+        engine.exec(None, "INSERT INTO t VALUES (1, 'ok')").unwrap();
+        engine.shutdown();
     }
 
     fn create_l2_table(engine: &Engine) {
@@ -8998,6 +9767,51 @@ mod tests {
         assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
         let after = engine.storage().page_allocator().lock().next_page_id();
         assert_eq!(before, after);
+
+        let guard = engine.storage.buffer_pool().pin(def.first_page).unwrap();
+        let page: &[u8; PAGE_SIZE] = guard.page().try_into().unwrap();
+        let mut jsonb_tid = None;
+        for slot in 0..SlottedPage::slot_count(page) as u16 {
+            let Some(bytes) = SlottedPage::tuple(page, slot).unwrap() else {
+                continue;
+            };
+            let (_, values) = decode_tuple(bytes, &columns).unwrap();
+            if matches!(values.first(), Some(Some(Datum::Int8(114)))) {
+                jsonb_tid = Some(Tid {
+                    page_id: def.first_page,
+                    slot_id: slot,
+                });
+                break;
+            }
+        }
+        drop(guard);
+        let jsonb_tid = jsonb_tid.expect("fresh catalog contains JSONB");
+        let mut guard = engine
+            .storage
+            .buffer_pool()
+            .pin_mut(jsonb_tid.page_id)
+            .unwrap();
+        let page: &mut [u8; PAGE_SIZE] = guard.page_mut().try_into().unwrap();
+        SlottedPage::delete_tuple(page, jsonb_tid.slot_id).unwrap();
+        drop(guard);
+        engine.checkpoint().unwrap();
+        engine.shutdown();
+
+        let engine = open(tmp.path());
+        assert!(engine.catalog.type_by_oid(JSONB_OID).is_none());
+        let before = engine.storage().page_allocator().lock().next_page_id();
+        let err = engine
+            .create_table(
+                "legacy_jsonb",
+                &[ColumnDef {
+                    name: "payload".to_string(),
+                    col_type: ColumnType::Jsonb,
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+        let after = engine.storage().page_allocator().lock().next_page_id();
+        assert_eq!(before, after);
         engine.shutdown();
     }
 
@@ -9032,6 +9846,451 @@ mod tests {
         ));
         assert!(engine.indexes().is_empty());
         assert!(engine.hnsw_handles.lock().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn drop_cleanup_failure_after_commit_never_reports_a_failed_drop() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        create_l2_table(&engine);
+        let map_page = engine
+            .indexes()
+            .iter()
+            .find_map(|index| index.map_page)
+            .expect("the HNSW index has a sidecar map");
+        // The sidecar map's meta page cannot be opened while the committed
+        // marker is cleaned up.
+        {
+            let mut guard = engine.storage.buffer_pool().pin_mut(map_page).unwrap();
+            guard.page_mut().fill(0);
+        }
+        // The marker is durable whatever the cleanup runs into. Reporting an
+        // error here handed back a DROP that "failed" while its table stayed
+        // registered and writable — gone, with everything written meanwhile,
+        // at the next reopen, and impossible to drop again before that.
+        engine
+            .drop_table("t")
+            .expect("a cleanup failure after the commit is only a warning");
+        assert!(matches!(
+            engine.scan("t", None),
+            Err(EngineError::TableNotFound(_))
+        ));
+        assert!(engine.indexes().is_empty());
+        assert!(engine.hnsw_handles.lock().is_empty());
+        engine.shutdown();
+
+        let engine = open(tmp.path());
+        assert!(matches!(
+            engine.scan("t", None),
+            Err(EngineError::TableNotFound(_))
+        ));
+        assert!(engine.indexes().is_empty());
+        assert!(engine.hnsw_handles.lock().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn drop_table_reclaims_the_hnsw_index_and_its_sidecar_map() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        let first = engine.storage.page_allocator().lock().next_page_id().0;
+        create_l2_table(&engine);
+        for i in 0..500 {
+            engine
+                .exec(
+                    None,
+                    &format!(
+                        "INSERT INTO t VALUES ({i}, [{}, {}])",
+                        i as f32,
+                        (i % 7) as f32
+                    ),
+                )
+                .unwrap();
+        }
+        let allocated = {
+            let allocator = engine.storage.page_allocator().lock();
+            allocator.next_page_id().0 - first
+        };
+        // Heap, TOAST, the HNSW meta page, a directory page, node pages and a
+        // sidecar map that no longer fits one leaf.
+        assert!(allocated > 10, "{allocated} pages");
+        let leaked = |engine: &Engine| -> Vec<PageId> {
+            let free: HashSet<PageId> = engine
+                .storage
+                .page_allocator()
+                .lock()
+                .freelist()
+                .iter()
+                .copied()
+                .collect();
+            (first..first + allocated)
+                .map(PageId)
+                .filter(|page| !free.contains(page))
+                .collect()
+        };
+        engine.drop_table("t").unwrap();
+        assert!(
+            leaked(&engine).is_empty(),
+            "DROP TABLE leaked pages {:?}",
+            leaked(&engine)
+        );
+        engine.shutdown();
+
+        let engine = open(tmp.path());
+        assert!(
+            leaked(&engine).is_empty(),
+            "DROP TABLE leaked pages {:?}",
+            leaked(&engine)
+        );
+        engine.shutdown();
+    }
+
+    /// What the commit hook observed: the durable page lists and the pages
+    /// the allocator had taken back at that moment.
+    type DropListsAtCommit = (Vec<(Oid, Vec<(PageId, u64)>)>, HashSet<PageId>);
+
+    thread_local! {
+        static DROP_LISTS_DIR: RefCell<Option<std::path::PathBuf>> =
+            const { RefCell::new(None) };
+        static ALLOCATOR_AT_COMMIT: RefCell<
+            Option<Arc<pg_storage::sync::Mutex<pg_storage::page_allocator::PageAllocator>>>,
+        > = const { RefCell::new(None) };
+        static DROP_LISTS_AT_COMMIT: RefCell<Option<DropListsAtCommit>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Runs on the DROP's thread, right before its commit: what is on disk
+    /// by then, and what the allocator has taken back.
+    fn read_drop_lists_at_commit() {
+        let Some(dir) = DROP_LISTS_DIR.with(|dir| dir.borrow().clone()) else {
+            return;
+        };
+        let free = ALLOCATOR_AT_COMMIT.with(|allocator| {
+            allocator
+                .borrow()
+                .as_ref()
+                .map(|allocator| allocator.lock().freelist().iter().copied().collect())
+        });
+        DROP_LISTS_AT_COMMIT.with(|lists| {
+            *lists.borrow_mut() = Some((
+                drop_cleanup::DropCleanup::stored(&dir),
+                free.unwrap_or_default(),
+            ));
+        });
+    }
+
+    fn freelist(engine: &Engine) -> HashSet<PageId> {
+        engine
+            .storage
+            .page_allocator()
+            .lock()
+            .freelist()
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// The DROP's page list is durable while the DROP can still abort, and
+    /// nothing is released before the commit. Persisting it only after the
+    /// commit left a window, as long as the page walk, in which a crash
+    /// orphaned every page of the table.
+    #[test]
+    fn drop_page_list_is_durable_before_the_drop_commits() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 2.0])")
+            .unwrap();
+        let entry = engine.describe_table("t").unwrap();
+        let index_pages: Vec<PageId> = engine
+            .indexes()
+            .iter()
+            .flat_map(|index| [Some(index.meta_page), index.map_page])
+            .flatten()
+            .collect();
+
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                BEFORE_AUTO_COMMIT_HOOK.with(|hook| hook.set(None));
+            }
+        }
+        let _reset = ResetHook;
+        DROP_LISTS_DIR.with(|dir| *dir.borrow_mut() = Some(tmp.path().to_path_buf()));
+        ALLOCATOR_AT_COMMIT.with(|allocator| {
+            *allocator.borrow_mut() = Some(Arc::clone(engine.storage().page_allocator()))
+        });
+        DROP_LISTS_AT_COMMIT.with(|lists| *lists.borrow_mut() = None);
+        BEFORE_AUTO_COMMIT_HOOK.with(|hook| hook.set(Some(read_drop_lists_at_commit)));
+        engine.drop_table("t").unwrap();
+
+        let (lists, free_at_commit) = DROP_LISTS_AT_COMMIT
+            .with(|lists| lists.borrow_mut().take())
+            .expect("the DROP reached its commit");
+        let (_, staged): (Oid, Vec<PageId>) = lists
+            .into_iter()
+            .map(|(oid, pages)| (oid, pages.into_iter().map(|(page, _)| page).collect()))
+            .find(|(oid, _)| *oid == entry.oid)
+            .expect("the table's page list was durable before the commit");
+        assert!(staged.contains(&entry.first_page));
+        for page in &index_pages {
+            assert!(
+                staged.contains(page),
+                "index page {page} is not on the list"
+            );
+        }
+        // Nothing had been released while the DROP could still abort ...
+        assert!(
+            free_at_commit.is_empty(),
+            "pages released before the commit: {free_at_commit:?}"
+        );
+        // ... and everything on the list is released once it committed.
+        for page in &staged {
+            assert!(
+                freelist(&engine).contains(page),
+                "page {page} was not released after the commit"
+            );
+        }
+        engine.shutdown();
+    }
+
+    struct SimulatedProcessLoss;
+    thread_local! {
+        static ABANDON_AT_DROP_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn abandon_at_drop_cleanup() {
+        if ABANDON_AT_DROP_CLEANUP.with(std::cell::Cell::get) {
+            std::panic::resume_unwind(Box::new(SimulatedProcessLoss));
+        }
+    }
+
+    /// The process is lost right after the DROP committed and before its
+    /// cleanup released a single page. The list staged before the commit is
+    /// what recovery then has to go by: it sees the relation is gone and
+    /// releases every page. With the list written only after the commit,
+    /// this crash orphaned the whole relation.
+    #[test]
+    fn crash_right_after_the_drop_commit_leaves_no_orphaned_pages() {
+        fn create(engine: &Engine) {
+            create_l2_table(engine);
+            engine
+                .exec(None, "INSERT INTO t VALUES (1, [1.0, 2.0])")
+                .unwrap();
+        }
+        fn is_gone(engine: &Engine) -> bool {
+            matches!(engine.scan("t", None), Err(EngineError::TableNotFound(_)))
+        }
+        assert_crash_right_after_drop_leaves_no_orphaned_pages(
+            create,
+            |engine| engine.drop_table("t"),
+            is_gone,
+        );
+    }
+
+    /// Same crash for a graph: its heap, TOAST and three B+Tree indexes are
+    /// on the staged list, and recovery must also see the graph's catalog
+    /// marker — without it the graph comes back as live with no side file.
+    #[test]
+    fn crash_right_after_the_graph_drop_commit_leaves_no_orphaned_pages() {
+        fn create(engine: &Engine) {
+            engine.exec(None, "CREATE GRAPH memory").unwrap();
+            let large = format!("{{\"pad\":\"{}\"}}", "x".repeat(20_000));
+            for id in 1..=3 {
+                engine
+                    .exec(
+                        None,
+                        &format!("GRAPH ADD NODE memory {id} PROPERTIES '{large}'"),
+                    )
+                    .unwrap();
+            }
+        }
+        fn is_gone(engine: &Engine) -> bool {
+            matches!(
+                engine.graph_entry("memory"),
+                Err(EngineError::GraphNotFound(_))
+            )
+        }
+        assert_crash_right_after_drop_leaves_no_orphaned_pages(
+            create,
+            |engine| engine.drop_graph("memory"),
+            is_gone,
+        );
+    }
+
+    fn assert_crash_right_after_drop_leaves_no_orphaned_pages(
+        create: fn(&Engine),
+        drop: fn(&Engine) -> Result<()>,
+        is_gone: fn(&Engine) -> bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        let first = engine.storage().page_allocator().lock().next_page_id().0;
+        create(&engine);
+        let last = engine.storage().page_allocator().lock().next_page_id().0;
+        assert!(last - first >= 5, "the relation owns a few pages");
+
+        ABANDON_AT_DROP_CLEANUP.with(|flag| flag.set(true));
+        BEFORE_DROP_CLEANUP_HOOK.with(|hook| hook.set(Some(abandon_at_drop_cleanup)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(&engine)));
+        ABANDON_AT_DROP_CLEANUP.with(|flag| flag.set(false));
+        BEFORE_DROP_CLEANUP_HOOK.with(|hook| hook.set(None));
+        let payload = outcome.expect_err("the DROP must be abandoned at its cleanup");
+        assert!(
+            payload.downcast_ref::<SimulatedProcessLoss>().is_some(),
+            "unexpected panic payload"
+        );
+        // On disk: the marker is committed, the page list is there, and no
+        // page has been released. The engine is leaked like a lost process.
+        assert_eq!(
+            drop_cleanup::DropCleanup::stored(tmp.path()).len(),
+            1,
+            "the page list must be durable by the time the commit returns"
+        );
+        assert!(freelist(&engine).is_empty());
+        std::mem::forget(engine);
+
+        let engine = open(tmp.path());
+        assert!(is_gone(&engine));
+        assert!(engine.indexes().is_empty());
+        let free = freelist(&engine);
+        let orphaned: Vec<PageId> = (first..last)
+            .map(PageId)
+            .filter(|page| !free.contains(page))
+            .collect();
+        assert!(
+            orphaned.is_empty(),
+            "pages orphaned by the crash: {orphaned:?}"
+        );
+        assert!(drop_cleanup::DropCleanup::stored(tmp.path()).is_empty());
+        engine.shutdown();
+    }
+
+    static GC_BATCH_PAST_LOCK: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static GC_BATCH_RELEASE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn pause_first_gc_batch_past_its_lock() {
+        if GC_BATCH_PAST_LOCK.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        while !GC_BATCH_RELEASE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A GC batch of a table is dequeued, releases the table lock, and is
+    /// paused before it settles — with a cursor for the next page in hand.
+    /// The DROP of that table completes in the meantime. The relation's
+    /// quarantine has to outlast the batch, or the batch requeues its cursor
+    /// under a name that may be live again; once the batch settles, nothing
+    /// of the dropped relation may remain.
+    #[test]
+    fn dropped_relation_is_forgotten_once_its_in_flight_gc_batch_settles() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = EngineConfig::new(tmp.path());
+        config.inverted_seal_batch_size = 1;
+        // One page per batch, so the paused batch leaves a cursor behind.
+        config.gc_max_pages_per_batch = 1;
+        let engine = Arc::new(Engine::open(tmp.path(), config).unwrap());
+        create_l2_table(&engine);
+        for start in (0..600).step_by(100) {
+            let values = (start..start + 100)
+                .map(|id| format!("({id}, [{}, {}])", id as f32, (id % 7) as f32))
+                .collect::<Vec<_>>()
+                .join(", ");
+            engine
+                .exec(None, &format!("INSERT INTO t VALUES {values}"))
+                .unwrap();
+        }
+        engine.exec(None, "DELETE FROM t WHERE id >= 300").unwrap();
+        let entry = engine.describe_table("t").unwrap();
+        let (oid, toast) = (entry.oid, entry.toast.unwrap().rel_oid);
+        assert!(entry.first_page.0 + 1 < engine.storage().page_allocator().lock().next_page_id().0);
+
+        GC_BATCH_PAST_LOCK.store(false, Ordering::SeqCst);
+        GC_BATCH_RELEASE.store(false, Ordering::SeqCst);
+        let gc_engine = Arc::clone(&engine);
+        let cycle = std::thread::spawn(move || {
+            gc::AFTER_GC_BATCH_HOOK.with(|hook| hook.set(Some(pause_first_gc_batch_past_its_lock)));
+            gc_engine.gc_once()
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !GC_BATCH_PAST_LOCK.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "GC never released its first batch's table lock"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        engine.drop_table("t").unwrap();
+        // The table's own batch is still in flight: its quarantine stays,
+        // because that is what keeps the batch from requeueing itself.
+        assert!(
+            engine.gc_failed_relations().contains(&oid),
+            "quarantine removed while a batch of the relation is in flight"
+        );
+        // The TOAST relation has no batch in flight and is forgotten at once.
+        assert!(!engine.gc_failed_relations().contains(&toast));
+
+        GC_BATCH_RELEASE.store(true, Ordering::SeqCst);
+        let first_cycle = cycle.join().unwrap().unwrap();
+        // The settled batch was neither requeued nor recorded as a failure.
+        assert_eq!(first_cycle.work_items, 1, "{first_cycle:?}");
+        assert!(engine.gc_failed_relations().is_empty());
+        assert!(engine.gc_last_cycle_errors().is_empty());
+        assert!(engine.gc_is_idle());
+
+        // A new relation under the same name is collected on its own terms.
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 0.0])")
+            .unwrap();
+        engine.exec(None, "DELETE FROM t WHERE id = 1").unwrap();
+        let stats = engine.gc_once().unwrap();
+        assert_eq!(stats.dead_tuples, 1, "{stats:?}");
+        assert!(engine.gc_failed_relations().is_empty());
+        engine.shutdown();
+    }
+
+    /// Work is keyed by relation OID but locked by name. A stale item that is
+    /// dequeued only after a new relation took the dropped one's name must be
+    /// discarded as gone — not run, and not quarantined as corrupted.
+    #[test]
+    fn stale_gc_work_naming_a_reused_table_is_discarded() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 0.0])")
+            .unwrap();
+        let old = engine.describe_table("t").unwrap();
+        engine.drop_table("t").unwrap();
+
+        create_l2_table(&engine);
+        engine
+            .exec(None, "INSERT INTO t VALUES (1, [1.0, 0.0])")
+            .unwrap();
+        engine.exec(None, "DELETE FROM t WHERE id = 1").unwrap();
+        assert_ne!(engine.describe_table("t").unwrap().oid, old.oid);
+        engine.queue_gc_for_test(old.oid, old.first_page, "t");
+        let stats = engine.gc_once().unwrap();
+
+        // Only the new relation's own batch ran — the stale item was
+        // discarded, not run a second time over the new table under its old
+        // OID — and nothing was quarantined.
+        assert_eq!(stats.dead_tuples, 1, "{stats:?}");
+        assert_eq!(stats.work_items, 1, "{stats:?}");
+        assert!(
+            engine.gc_failed_relations().is_empty(),
+            "a stale item was quarantined: {:?}",
+            engine.gc_failed_errors()
+        );
+        assert!(engine.gc_last_cycle_errors().is_empty());
         engine.shutdown();
     }
 
@@ -9080,11 +10339,23 @@ mod tests {
         engine
             .exec(None, "INSERT INTO t VALUES (1, [1,0])")
             .unwrap();
+        let entry = engine.describe_table("t").unwrap();
+        let oid = entry.oid;
         let hook = CommitFailGuard::arm();
         let result = engine.drop_table("t");
         drop(hook);
         assert!(result.is_err());
         assert_eq!(engine.scan("t", None).unwrap().len(), 1);
+        assert!(!engine.gc_failed_relations().contains(&oid));
+        // The page list staged before the commit is gone again, and no page
+        // of the table was released.
+        assert!(drop_cleanup::DropCleanup::stored(tmp.path()).is_empty());
+        assert!(!engine
+            .storage
+            .page_allocator()
+            .lock()
+            .freelist()
+            .contains(&entry.first_page));
         assert!(matches!(
             engine.exec(None, "CREATE TABLE t (id INT4)"),
             Err(EngineError::TableExists(_))
@@ -9112,6 +10383,71 @@ mod tests {
         assert!(engine.hnsw_handles.lock().is_empty());
         create_l2_table(&engine);
         assert_eq!(engine.indexes().len(), 1);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn drop_graph_commit_failure_restores_gc_and_allows_retry() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine.exec(None, "CREATE GRAPH memory").unwrap();
+        let graph = engine.graph_entry("memory").unwrap();
+        let toast = graph.table.toast.unwrap().rel_oid;
+        let hook = CommitFailGuard::arm();
+        let result = engine.drop_graph("memory");
+        drop(hook);
+        assert!(result.is_err());
+        assert!(engine.graph_entry("memory").is_ok());
+        assert!(!engine.gc_failed_relations().contains(&graph.metadata.oid));
+        assert!(!engine.gc_failed_relations().contains(&toast));
+        // The list staged before the commit is gone again, and no page of
+        // the graph was released.
+        assert!(drop_cleanup::DropCleanup::stored(tmp.path()).is_empty());
+        assert!(!engine
+            .storage
+            .page_allocator()
+            .lock()
+            .freelist()
+            .contains(&graph.table.first_page));
+
+        engine.drop_graph("memory").unwrap();
+        assert!(matches!(
+            engine.graph_entry("memory"),
+            Err(EngineError::GraphNotFound(_))
+        ));
+        engine.shutdown();
+
+        // The committed DROP survives the reopen: only with its catalog
+        // marker would the graph be gone here rather than back as a live
+        // relation without its side file.
+        let engine = open(tmp.path());
+        assert!(matches!(
+            engine.graph_entry("memory"),
+            Err(EngineError::GraphNotFound(_))
+        ));
+        assert!(engine.table_entries().is_empty());
+        assert!(engine.indexes().is_empty());
+        let free = freelist(&engine);
+        assert!(
+            free.contains(&graph.table.first_page),
+            "the graph heap page was not released"
+        );
+        engine.exec(None, "CREATE GRAPH memory").unwrap();
+        assert_ne!(
+            engine.graph_entry("memory").unwrap().metadata.oid,
+            graph.metadata.oid
+        );
+        for entry in engine.indexes() {
+            let index = pg_am_btree::BTreeIndex::open(
+                Arc::clone(engine.storage().buffer_pool()),
+                Arc::clone(engine.storage().wal_writer()),
+                entry.index_oid,
+                entry.meta_page,
+                ColumnType::Bytea,
+            )
+            .unwrap();
+            index.validate().unwrap();
+        }
         engine.shutdown();
     }
 
@@ -10176,6 +11512,72 @@ mod tests {
     }
 
     #[test]
+    fn inverted_hot_chain_survives_gc() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine
+            .exec(None, "CREATE TABLE t (id INT8, content TEXT, payload TEXT)")
+            .unwrap();
+        engine
+            .exec(
+                None,
+                "CREATE INDEX content_idx ON t USING inverted (content)",
+            )
+            .unwrap();
+        let index_oid = engine.indexes()[0].index_oid;
+        engine
+            .exec(
+                None,
+                &format!(
+                    "INSERT INTO t VALUES (1, 'rust graph', '{}')",
+                    "x".repeat(2_500)
+                ),
+            )
+            .unwrap();
+        let old = engine.begin_txn().unwrap();
+        for suffix in ["hot-1", "hot-2"] {
+            engine
+                .exec(
+                    None,
+                    &format!(
+                        "UPDATE t SET payload = '{}{suffix}' WHERE id = 1",
+                        "y".repeat(2_500)
+                    ),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            engine
+                .exec(None, "SELECT id FROM t WHERE content @@ 'rust'")
+                .unwrap(),
+            QueryResult::Rows {
+                columns: vec!["id".to_string()],
+                rows: vec![vec![Some(Datum::Int8(1))]],
+            }
+        );
+        assert_eq!(engine.gc_once().unwrap().dead_tuples, 0);
+        old.abort().unwrap();
+        engine.gc_once().unwrap();
+        let hits = engine
+            .inverted_handle(index_oid)
+            .unwrap()
+            .lock()
+            .search_text("rust", None)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "HOT root disappeared from inverted index");
+        assert_eq!(
+            engine
+                .exec(None, "SELECT id FROM t WHERE content @@ 'rust'")
+                .unwrap(),
+            QueryResult::Rows {
+                columns: vec!["id".to_string()],
+                rows: vec![vec![Some(Datum::Int8(1))]],
+            }
+        );
+        engine.shutdown();
+    }
+
+    #[test]
     fn inverted_internal_markers_do_not_skip_concurrent_commits() {
         fn inject_commit(engine: &Engine) {
             engine
@@ -10897,6 +12299,96 @@ mod tests {
         });
         let stats = engine.vacuum("t").unwrap();
         assert_eq!(stats.index_entries_removed, 0);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn jsonb_columns_roundtrip_through_params_and_toast() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine
+            .exec(None, "CREATE TABLE events (id INT4, payload JSONB)")
+            .unwrap();
+        let json = format!("{{\"text\":\"{}\",\"ok\":true}}", "x".repeat(3_000));
+        engine
+            .exec_with_params(
+                None,
+                "INSERT INTO events VALUES (1, $1)",
+                &[Some(Datum::Jsonb(json.clone()))],
+            )
+            .unwrap();
+        let result = engine
+            .exec(None, "SELECT payload FROM events WHERE id = 1")
+            .unwrap();
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected JSONB rows")
+        };
+        assert_eq!(rows, vec![vec![Some(Datum::Jsonb(json))]]);
+        assert!(engine
+            .exec(None, "INSERT INTO events VALUES (2, 'not json')")
+            .is_err());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn jsonb_order_by_is_explicitly_unsupported() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine
+            .exec(None, "CREATE TABLE events (id INT4, payload JSONB)")
+            .unwrap();
+        assert!(matches!(
+            engine.exec(None, "SELECT payload FROM events ORDER BY payload"),
+            Err(EngineError::Unsupported(_))
+        ));
+        let error = engine
+            .exec(None, "SELECT payload FROM events WHERE payload = '{}'")
+            .unwrap_err();
+        assert!(matches!(error, EngineError::InvalidPredicate(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("JSONB column \"payload\" does not support comparison predicates"),
+            "{error}"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn graph_parameters_and_explain_are_frozen_without_execution() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        let stmt = sql::parse("GRAPH ADD NODE g $1 PROPERTIES $2").unwrap();
+        assert_eq!(
+            engine.parameter_types(&stmt).unwrap(),
+            vec![Some(ColumnType::Int8), Some(ColumnType::Jsonb)]
+        );
+        engine.exec(None, "CREATE GRAPH g").unwrap();
+        engine
+            .exec(None, "GRAPH ADD NODE g 1 PROPERTIES '{}'")
+            .unwrap();
+        let result = engine
+            .exec(None, "EXPLAIN GRAPH BFS g 1 OUT MAX_DEPTH 3")
+            .unwrap();
+        let QueryResult::Rows { columns, rows } = result else {
+            panic!("expected Graph EXPLAIN")
+        };
+        assert_eq!(columns, vec!["plan"]);
+        let Some(Datum::Text(plan)) = &rows[0][0] else {
+            panic!("expected plan text")
+        };
+        assert!(plan.contains("algorithm=BFS"));
+        assert!(plan.contains("direction=OUT"));
+        assert!(plan.contains("max_depth=3"));
+        assert!(plan.contains("indexes=identity,out,in"));
+        assert!(plan.contains("est_candidates=unknown"));
+        let traversal = engine.exec(None, "GRAPH BFS g 1 OUT MAX_DEPTH 3").unwrap();
+        let QueryResult::Rows { columns, rows } = traversal else {
+            panic!("expected Graph traversal")
+        };
+        assert_eq!(columns, ["node_id", "depth", "path"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Some(Datum::Int8(1)));
         engine.shutdown();
     }
 }

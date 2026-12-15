@@ -296,6 +296,14 @@ impl RedoRegistry {
         }
     }
 
+    /// Register `handler` only when `kind` is not already registered. Used for
+    /// AM-specific handlers that replace a default fallback without disabling
+    /// the duplicate-registration guard for the rest of the registry.
+    pub fn register_if_absent(&mut self, handler: Box<dyn RedoHandler>) {
+        let kind = handler.kind();
+        self.handlers.entry(kind).or_insert(handler);
+    }
+
     /// Dispatch `record` to its handler.
     ///
     /// # Errors

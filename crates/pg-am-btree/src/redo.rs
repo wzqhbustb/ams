@@ -46,27 +46,45 @@
 //! page from the record's `level`/`flags` fields — this is how a new root
 //! created by a root split recovers without any separate init record.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+
 use pg_am_heap::slotted_page::SlottedPage;
-use pg_storage::buffer_pool::BufferPool;
+use pg_storage::buffer_pool::{BufferPool, PageGuardMut};
 use pg_storage::error::{Result, StorageError};
 use pg_storage::page::{page_pd_lsn, set_page_pd_lsn};
 use pg_storage::recovery::{RedoContext, RedoHandler};
-use pg_storage::types::{Lsn, PAGE_SIZE};
+use pg_storage::types::{Lsn, Oid, PageId, PAGE_SIZE};
 use pg_storage::wal::record::{
-    BTreeDeleteRecord, BTreeInsertRecord, BTreeSplitCLRRecord, BTreeSplitCommitRecord,
-    BTreeSplitCopyRecord, BTreeSplitPrepareRecord, WalRecord,
+    BTreeDeleteRecord, BTreeInsertRecord, BTreeMetaUpdateRecord, BTreePageCleanupRecord,
+    BTreeSplitCLRRecord, BTreeSplitCommitRecord, BTreeSplitCopyRecord, BTreeSplitPrepareRecord,
+    PageFreeV2Record, WalRecord,
 };
 use pg_storage::wal::WalRecordType;
 
 use crate::error::BTreeError;
-use crate::index::{apply_split_clr, apply_split_copy};
-use crate::page::{self, BtreePage};
+use crate::index::{
+    apply_split_clr, apply_split_copy, internal_lower_bound, read_relation_meta_at,
+    read_relation_meta_for_gc, remove_downlink, write_relation_generation_at, BTreeIndex,
+    GcRelationMeta,
+};
+use crate::page::{self, BtreePage, BTREE_FLAG_DELETED, BTREE_FLAG_LEAF};
+
+type MetaPageCache = Arc<StdMutex<HashMap<Oid, PageId>>>;
 
 /// The B+Tree redo handlers, ready for injection into the recovery registry
 /// before a crash-recovery replay (see `Engine::open_with_redo_handlers`).
 pub fn btree_redo_handlers() -> Vec<Box<dyn RedoHandler>> {
+    let meta_cache: MetaPageCache = Arc::new(StdMutex::new(HashMap::new()));
     vec![
         Box::new(BTreeInsertHandler),
+        Box::new(CachedBTreeMetaUpdateHandler {
+            meta_cache: Arc::clone(&meta_cache),
+        }),
+        Box::new(CachedBTreePageCleanupHandler {
+            meta_cache: Arc::clone(&meta_cache),
+        }),
+        Box::new(CachedPageFreeV2Handler { meta_cache }),
         Box::new(BTreeDeleteHandler),
         Box::new(BTreeSplitPrepareHandler),
         Box::new(BTreeSplitCopyHandler),
@@ -101,6 +119,427 @@ impl RedoHandler for BTreeInsertHandler {
         stamp_pd_lsn(page, record.lsn);
         Ok(())
     }
+}
+
+/// Redo handler for `BTreeMetaUpdate`: atomically replace the latest root and
+/// relation-generation record without growing the meta page.
+pub struct BTreeMetaUpdateHandler;
+
+impl RedoHandler for BTreeMetaUpdateHandler {
+    fn kind(&self) -> WalRecordType {
+        WalRecordType::BTreeMetaUpdate
+    }
+
+    fn apply(&self, record: &WalRecord, ctx: &mut RedoContext<'_>) -> Result<()> {
+        apply_btree_meta_update(record, ctx, None)
+    }
+}
+
+struct CachedBTreeMetaUpdateHandler {
+    meta_cache: MetaPageCache,
+}
+
+impl RedoHandler for CachedBTreeMetaUpdateHandler {
+    fn kind(&self) -> WalRecordType {
+        WalRecordType::BTreeMetaUpdate
+    }
+
+    fn apply(&self, record: &WalRecord, ctx: &mut RedoContext<'_>) -> Result<()> {
+        apply_btree_meta_update(record, ctx, Some(&self.meta_cache))
+    }
+}
+
+fn apply_btree_meta_update(
+    record: &WalRecord,
+    ctx: &mut RedoContext<'_>,
+    meta_cache: Option<&MetaPageCache>,
+) -> Result<()> {
+    let rec = BTreeMetaUpdateRecord::decode(&record.payload)?;
+    if let Some(cache) = meta_cache {
+        cache
+            .lock()
+            .expect("btree redo meta cache poisoned")
+            .insert(rec.relation_oid, rec.meta_page);
+    }
+    let pool = require_pool(ctx)?;
+    let mut guard = pool.pin_mut(rec.meta_page)?;
+    let page: &mut [u8; PAGE_SIZE] = guard.page_mut().try_into().expect("frame is PAGE_SIZE");
+    if page_pd_lsn(page) >= record.lsn {
+        return Ok(());
+    }
+    let bytes = page::encode_meta_record_v2(
+        rec.root_page_id,
+        rec.tree_level,
+        rec.relation_generation,
+        rec.relation_oid,
+    );
+    BTreeIndex::replace_latest_meta_record(page, &bytes).map_err(btree_to_storage)?;
+    stamp_pd_lsn(page, record.lsn);
+    Ok(())
+}
+
+/// Redo handler for `BTreePageCleanup`: replace the parent downlink, mark the
+/// empty leaf DELETED and — while the left sibling still links it — finish the
+/// sibling relink and the free, so a missing `PageFreeV2` cannot strand it.
+pub struct BTreePageCleanupHandler;
+
+impl RedoHandler for BTreePageCleanupHandler {
+    fn kind(&self) -> WalRecordType {
+        WalRecordType::BTreePageCleanup
+    }
+
+    fn apply(&self, record: &WalRecord, ctx: &mut RedoContext<'_>) -> Result<()> {
+        apply_btree_page_cleanup(record, ctx, None)
+    }
+}
+
+struct CachedBTreePageCleanupHandler {
+    meta_cache: MetaPageCache,
+}
+
+impl RedoHandler for CachedBTreePageCleanupHandler {
+    fn kind(&self) -> WalRecordType {
+        WalRecordType::BTreePageCleanup
+    }
+
+    fn apply(&self, record: &WalRecord, ctx: &mut RedoContext<'_>) -> Result<()> {
+        apply_btree_page_cleanup(record, ctx, Some(&self.meta_cache))
+    }
+}
+
+fn apply_btree_page_cleanup(
+    record: &WalRecord,
+    ctx: &mut RedoContext<'_>,
+    meta_cache: Option<&MetaPageCache>,
+) -> Result<()> {
+    let rec = BTreePageCleanupRecord::decode(&record.payload)?;
+    let pool = require_pool(ctx)?;
+    let Some(meta) = lookup_gc_meta(
+        pool,
+        ctx.page_allocator,
+        rec.operation_id.relation_oid,
+        meta_cache,
+    )?
+    else {
+        // The owning relation was dropped and its meta page freed or reused.
+        // This stale record is obsolete and must not block recovery.
+        return Ok(());
+    };
+    let current = meta.generation;
+    if current != rec.base_generation && current != rec.post_unlink_generation {
+        // Another structural operation superseded this collect. Never
+        // reinterpret its pages as belonging to this stale operation.
+        return Ok(());
+    }
+    let target = rec.operation_id.page_id;
+
+    // 1. Parent: drop the downlink. Content-driven and idempotent, so a page
+    //    that already reflects the unlink (or a newer split) is left alone.
+    //    Nothing on the page is parsed before the pd_lsn test, the "still
+    //    linked" scan included: an image at least as new as this record
+    //    either already carries the unlink or belongs to a later tenant, and
+    //    a later tenant's page must be neither read nor judged as this
+    //    operation's parent.
+    let mut parent_guard = pool.pin_mut(rec.parent_page_id)?;
+    if page_pd_lsn(parent_guard.page()) < record.lsn {
+        let mut target_in_parent = false;
+        for slot in 0..SlottedPage::slot_count(as_page(&parent_guard)) as u16 {
+            let (_, child) = decode_internal_slot(as_page(&parent_guard), slot)?;
+            if child == target {
+                target_in_parent = true;
+                break;
+            }
+        }
+        if target_in_parent {
+            let page = as_page_mut(&mut parent_guard);
+            let (_, old_child) = decode_internal_slot(page, rec.parent_slot)?;
+            if old_child != target {
+                return Err(StorageError::MetadataCorrupted(format!(
+                    "BTreePageCleanup parent slot points at {old_child}, not {target}"
+                )));
+            }
+            if rec.new_child_page_id == PageId::INVALID {
+                // Same edit as the online merge, separator hand-over included.
+                remove_downlink(page, rec.parent_slot).map_err(btree_to_storage)?;
+            } else {
+                BtreePage::remove_entry_at(page, rec.parent_slot).map_err(btree_to_storage)?;
+                BtreePage::compact(page).map_err(btree_to_storage)?;
+            }
+            if rec.new_child_page_id != PageId::INVALID {
+                let entry =
+                    page::encode_internal_entry(&rec.new_separator_key, rec.new_child_page_id);
+                let slot = internal_lower_bound(page, &rec.new_separator_key, rec.new_child_page_id)
+                    .map_err(btree_to_storage)? as u16;
+                BtreePage::insert_entry_at(page, slot, &entry).map_err(btree_to_storage)?;
+            }
+            stamp_pd_lsn(page, record.lsn);
+            for slot in 0..SlottedPage::slot_count(as_page(&parent_guard)) as u16 {
+                let (_, child) = decode_internal_slot(as_page(&parent_guard), slot)?;
+                if child == target {
+                    return Err(StorageError::MetadataCorrupted(format!(
+                        "BTreePageCleanup parent {} still links to deleted leaf {target}",
+                        rec.parent_page_id
+                    )));
+                }
+            }
+        }
+    }
+    drop(parent_guard);
+
+    // 2. Complete the unlink from the target's own image. The right sibling is
+    //    not in the payload, so it can only be read off the target, and that
+    //    is legitimate only while the target verifiably still is this
+    //    operation's leaf: the left sibling links to it AND its image predates
+    //    this record. A PageId that a later tenant already owns, or a leaf a
+    //    previous replay of this record unlinked, fails that test and is left
+    //    alone — the PageFreeV2 record names both siblings and completes the
+    //    chain from its payload alone.
+    //
+    //    Finishing the whole unlink here (chain, DELETED mark, free) is what
+    //    makes a crash between the two records harmless: without it the leaf
+    //    stayed linked from its siblings forever and was never reclaimed.
+    if rec.new_child_page_id == PageId::INVALID {
+        let mut sibling_guard = pool.pin_mut(rec.sibling_page_id)?;
+        // The left sibling still links the target: the target is this
+        // relation's leaf right now, so its image may be read.
+        let relink = page_pd_lsn(sibling_guard.page()) < record.lsn
+            && BtreePage::next(as_page(&sibling_guard)).map_err(btree_to_storage)? == target;
+        let mut target_guard = pool.pin_mut(target)?;
+        if page_pd_lsn(target_guard.page()) < record.lsn && page_is_empty_leaf(&target_guard) {
+            let right = BtreePage::next(as_page(&target_guard)).map_err(btree_to_storage)?;
+            {
+                let page = as_page_mut(&mut target_guard);
+                BtreePage::set_flag(page, BTREE_FLAG_DELETED, true).map_err(btree_to_storage)?;
+                stamp_pd_lsn(page, record.lsn);
+            }
+            drop(target_guard);
+            if relink {
+                {
+                    let page = as_page_mut(&mut sibling_guard);
+                    BtreePage::set_next(page, right);
+                    stamp_pd_lsn(page, record.lsn);
+                }
+                if right != PageId::INVALID {
+                    let mut right_guard = pool.pin_mut(right)?;
+                    if page_pd_lsn(right_guard.page()) < record.lsn {
+                        let page = as_page_mut(&mut right_guard);
+                        BtreePage::set_prev(page, rec.sibling_page_id);
+                        stamp_pd_lsn(page, record.lsn);
+                    }
+                }
+                release_unlinked_leaf(ctx, target);
+            }
+        }
+    }
+
+    // 3. Publish the post-unlink generation. PageFreeV2, which normally
+    //    follows, is then a no-op except for its own generation publication.
+    write_relation_generation_at(
+        pool,
+        meta,
+        rec.operation_id.relation_oid,
+        rec.post_unlink_generation,
+        record.lsn,
+    )
+    .map_err(btree_to_storage)
+}
+
+/// Decode the internal entry at `slot`, mapping unreadable slots to a
+/// metadata error.
+fn decode_internal_slot(page: &[u8; PAGE_SIZE], slot: u16) -> Result<(Vec<u8>, PageId)> {
+    let bytes = SlottedPage::tuple(page, slot)
+        .map_err(BTreeError::Heap)
+        .map_err(btree_to_storage)?
+        .ok_or_else(|| {
+            StorageError::MetadataCorrupted(format!(
+                "BTreePageCleanup parent slot {slot} is unreadable"
+            ))
+        })?;
+    let (key, child) = page::decode_internal_entry(bytes).map_err(btree_to_storage)?;
+    Ok((key.to_vec(), child))
+}
+
+/// True when the guard holds an empty B+Tree leaf (level 0, no live entries).
+fn page_is_empty_leaf(guard: &PageGuardMut<'_>) -> bool {
+    let page: &[u8; PAGE_SIZE] = match guard.page().try_into() {
+        Ok(page) => page,
+        Err(_) => return false,
+    };
+    match (BtreePage::level(page), BtreePage::flags(page)) {
+        (Ok(0), Ok(flags)) => flags & BTREE_FLAG_LEAF != 0 && SlottedPage::slot_count(page) == 0,
+        _ => false,
+    }
+}
+
+/// Return an unlinked leaf to the allocator, once per page.
+fn release_unlinked_leaf(ctx: &RedoContext<'_>, page_id: PageId) {
+    let mut allocator = ctx.page_allocator.lock();
+    if !allocator.freelist().contains(&page_id) {
+        allocator.apply_page_free(page_id);
+    }
+}
+
+/// Redo handler for `PageFreeV2`: relink both siblings from the payload,
+/// verify the cleanup marker, return the page to the allocator and publish the
+/// generation after free. Replays are idempotent by operation.
+pub struct PageFreeV2Handler;
+
+impl RedoHandler for PageFreeV2Handler {
+    fn kind(&self) -> WalRecordType {
+        WalRecordType::PageFree
+    }
+
+    fn apply(&self, record: &WalRecord, ctx: &mut RedoContext<'_>) -> Result<()> {
+        apply_page_free_v2(record, ctx, None)
+    }
+}
+
+struct CachedPageFreeV2Handler {
+    meta_cache: MetaPageCache,
+}
+
+impl RedoHandler for CachedPageFreeV2Handler {
+    fn kind(&self) -> WalRecordType {
+        WalRecordType::PageFree
+    }
+
+    fn apply(&self, record: &WalRecord, ctx: &mut RedoContext<'_>) -> Result<()> {
+        apply_page_free_v2(record, ctx, Some(&self.meta_cache))
+    }
+}
+
+fn apply_page_free_v2(
+    record: &WalRecord,
+    ctx: &mut RedoContext<'_>,
+    meta_cache: Option<&MetaPageCache>,
+) -> Result<()> {
+    let rec = match PageFreeV2Record::decode(&record.payload) {
+        Ok(record) => record,
+        Err(_) => {
+            // Preserve the legacy PageFree path when this AM-specific
+            // handler replaces the default fallback. The allocator's own
+            // replay still rejects malformed V2 payloads.
+            return ctx.page_allocator.lock().replay_record(record);
+        }
+    };
+    finalize_page_free_record(ctx, &rec, record.lsn, meta_cache)
+}
+
+fn finalize_page_free_record(
+    ctx: &mut RedoContext<'_>,
+    rec: &PageFreeV2Record,
+    lsn: Lsn,
+    meta_cache: Option<&MetaPageCache>,
+) -> Result<()> {
+    let pool = require_pool(ctx)?;
+    let Some(meta) = lookup_gc_meta(pool, ctx.page_allocator, rec.relation_oid, meta_cache)? else {
+        // The owning relation was dropped and its meta page freed or reused.
+        // Skip the obsolete PageFreeV2 instead of blocking database recovery.
+        return Ok(());
+    };
+    let current = meta.generation;
+
+    // 1. Left sibling: its forward link is the ground truth that the unlink
+    //    happened. A page that already skipped the target, or that a later
+    //    operation moved on, is left alone. Every page is parsed only when its
+    //    image predates this record: a newer image may already belong to a
+    //    later tenant and must be neither read nor judged as a B+Tree page.
+    let mut sibling_guard = pool.pin_mut(rec.prev_page_id)?;
+    if page_pd_lsn(sibling_guard.page()) < lsn {
+        let sibling_next = BtreePage::next(as_page(&sibling_guard)).map_err(btree_to_storage)?;
+        if sibling_next == rec.page_id {
+            let page = as_page_mut(&mut sibling_guard);
+            BtreePage::set_next(page, rec.next_page_id);
+            stamp_pd_lsn(page, lsn);
+        } else if sibling_next != rec.next_page_id {
+            return Err(StorageError::MetadataCorrupted(format!(
+                "PageFreeV2 sibling {} was not unlinked from {}",
+                rec.prev_page_id, rec.page_id
+            )));
+        }
+    }
+    drop(sibling_guard);
+
+    // 2. Right sibling: repoint its `prev` hint at the new left neighbour so a
+    //    later tenant of the freed PageId can never be walked as this leaf.
+    if rec.next_page_id != PageId::INVALID {
+        let mut right_guard = pool.pin_mut(rec.next_page_id)?;
+        if page_pd_lsn(right_guard.page()) < lsn {
+            let page = as_page_mut(&mut right_guard);
+            BtreePage::set_prev(page, rec.prev_page_id);
+            stamp_pd_lsn(page, lsn);
+        }
+        drop(right_guard);
+    }
+
+    // 3. Target identity: only this operation's unlinked leaf may be freed.
+    let guard = pool.pin_mut(rec.page_id)?;
+    if page_pd_lsn(guard.page()) >= lsn {
+        // The PageId has moved on past this record. A merge only ever stamps
+        // its target with the cleanup LSN, so a newer image is a later
+        // tenant's — the free completed before that tenant allocated the page,
+        // and its own PageAlloc record follows this one anyway.
+        return Ok(());
+    }
+    let identity_ok = page_is_empty_leaf(&guard)
+        && BtreePage::flags(as_page(&guard))
+            .map(|flags| flags & BTREE_FLAG_DELETED != 0)
+            .unwrap_or(false)
+        && BtreePage::next(as_page(&guard))
+            .map(|next| next == rec.next_page_id)
+            .unwrap_or(false);
+    if !identity_ok {
+        drop(guard);
+        if current > rec.post_unlink_generation {
+            // The operation completed earlier and the PageId was reused
+            // (reachable when a checkpoint re-appended the pair).
+            return Ok(());
+        }
+        return Err(StorageError::MetadataCorrupted(format!(
+            "PageFreeV2 target {} is not the unlinked empty leaf of this operation",
+            rec.page_id
+        )));
+    }
+    drop(guard);
+
+    let already_free = ctx.page_allocator.lock().freelist().contains(&rec.page_id);
+    if already_free {
+        if current < rec.post_unlink_generation {
+            return Err(StorageError::RecoveryRequired(format!(
+                "PageFreeV2 relation {} generation went backwards: {current} < {}",
+                rec.relation_oid, rec.post_unlink_generation
+            )));
+        }
+        if current == rec.post_unlink_generation {
+            write_relation_generation_at(
+                pool,
+                meta,
+                rec.relation_oid,
+                rec.post_unlink_generation + 1,
+                lsn,
+            )
+            .map_err(btree_to_storage)?;
+        }
+        return Ok(());
+    }
+    if current < rec.post_unlink_generation {
+        return Err(StorageError::RecoveryRequired(format!(
+            "PageFreeV2 relation {} generation changed: expected {}, got {current}",
+            rec.relation_oid, rec.post_unlink_generation
+        )));
+    }
+    ctx.page_allocator.lock().apply_page_free(rec.page_id);
+    if current == rec.post_unlink_generation {
+        write_relation_generation_at(
+            pool,
+            meta,
+            rec.relation_oid,
+            rec.post_unlink_generation + 1,
+            lsn,
+        )
+        .map_err(btree_to_storage)?;
+    }
+    Ok(())
 }
 
 /// Redo handler for `BTreeDelete`: physical removal of one index entry.
@@ -420,6 +859,45 @@ impl RedoHandler for BTreeSplitClrRedoHandler {
     }
 }
 
+/// Look up a relation's live meta record for GC recovery, hitting the
+/// replay-local cache in O(1) whenever possible and falling back to a single
+/// non-freelist scan. Returns `Ok(None)` when the owning relation has been
+/// dropped and its meta page freed or reused.
+fn lookup_gc_meta(
+    pool: &BufferPool,
+    page_allocator: &pg_storage::sync::Mutex<pg_storage::page_allocator::PageAllocator>,
+    relation_oid: Oid,
+    meta_cache: Option<&MetaPageCache>,
+) -> Result<Option<GcRelationMeta>> {
+    if let Some(cache) = meta_cache {
+        let cached = cache
+            .lock()
+            .expect("btree redo meta cache poisoned")
+            .get(&relation_oid)
+            .copied();
+        if let Some(meta_page) = cached {
+            if let Some(meta) = read_relation_meta_at(pool, page_allocator, meta_page, relation_oid)
+                .map_err(btree_to_storage)?
+            {
+                return Ok(Some(meta));
+            }
+            cache
+                .lock()
+                .expect("btree redo meta cache poisoned")
+                .remove(&relation_oid);
+        }
+    }
+    let found =
+        read_relation_meta_for_gc(pool, page_allocator, relation_oid).map_err(btree_to_storage)?;
+    if let (Some(meta), Some(cache)) = (found, meta_cache) {
+        cache
+            .lock()
+            .expect("btree redo meta cache poisoned")
+            .insert(relation_oid, meta.page_id);
+    }
+    Ok(found)
+}
+
 /// Recovery always opens the buffer pool before replay (Stage I reorder), so
 /// a missing pool is a programming error rather than a recoverable
 /// condition.
@@ -429,6 +907,16 @@ fn require_pool<'a>(ctx: &RedoContext<'a>) -> Result<&'a BufferPool> {
             "btree redo requires a buffer pool in RedoContext".to_string(),
         )
     })
+}
+
+/// Reinterpret a read guard's bytes as a fixed-size B+Tree page.
+fn as_page<'g>(guard: &'g PageGuardMut<'_>) -> &'g [u8; PAGE_SIZE] {
+    guard.page().try_into().expect("frame is PAGE_SIZE")
+}
+
+/// Reinterpret a write guard's bytes as a fixed-size B+Tree page.
+fn as_page_mut<'g>(guard: &'g mut PageGuardMut<'_>) -> &'g mut [u8; PAGE_SIZE] {
+    guard.page_mut().try_into().expect("frame is PAGE_SIZE")
 }
 
 /// Advance the page's authoritative `pd_lsn` to `max(lsn, current)`.

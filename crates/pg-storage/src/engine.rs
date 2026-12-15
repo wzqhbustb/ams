@@ -18,7 +18,7 @@ use crate::clog::{ClogAccessor, NoOpClogAccessor, TxnState};
 use crate::config::StorageConfig;
 use crate::data_dir_lock::DataDirLock;
 use crate::error::{Result, StorageError};
-use crate::freelist_meta::FreelistMeta;
+use crate::freelist_meta::{FreelistMeta, PageGenerationsMeta};
 use crate::io::ensure_data_dir;
 use crate::page_allocator::PageAllocator;
 use crate::positioned_file::PositionedFile;
@@ -338,6 +338,55 @@ impl StorageEngine {
             Err(e) => return Err(e),
         }
 
+        // 3b. Load the page allocation generations. Unlike the freelist they
+        //     have no WAL fallback: replay starts at `checkpoint_lsn`, so for
+        //     every page allocated before it the snapshot is the only source,
+        //     and a skipped seed makes that page permanently unmergeable.
+        //
+        //     The checkpoint writes this file BEFORE the superblock, so a
+        //     crash between the two leaves a snapshot that names a LATER
+        //     checkpoint than the superblock does. It is still valid: that
+        //     checkpoint never reached its WAL recycle step, replay from
+        //     `checkpoint_lsn` re-applies every allocator record the snapshot
+        //     already reflects (both replayers are idempotent) and then
+        //     everything after it. Only an OLDER snapshot is rejected — WAL
+        //     between it and the redo point may already be recycled, and a
+        //     stale generation could later match a retrying DROP's memo.
+        //
+        //     This is deliberately independent of the freelist snapshot
+        //     above: either file can be missing, corrupt or stale on its own
+        //     (they are written one after another).
+        match PageGenerationsMeta::read(&PageGenerationsMeta::path(&data_dir)) {
+            Ok(gen_snap) if gen_snap.checkpoint_lsn >= checkpoint_lsn => {
+                debug!(
+                    %checkpoint_lsn,
+                    snapshot_lsn = %gen_snap.checkpoint_lsn,
+                    count = gen_snap.entries.len(),
+                    "seeding page allocation generations from snapshot"
+                );
+                page_allocator
+                    .lock()
+                    .seed_allocation_generations(&gen_snap.entries);
+            }
+            Ok(gen_snap) => {
+                warn!(
+                    snapshot_lsn = %gen_snap.checkpoint_lsn,
+                    superblock_lsn = %checkpoint_lsn,
+                    "page-generations snapshot is older than the superblock; skipping seed — \
+                     pages allocated before the checkpoint lose their provenance (never merged, not corruption)"
+                );
+            }
+            Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!(
+                    "no page-generations.meta found; pre-checkpoint pages keep unknown provenance"
+                );
+            }
+            Err(StorageError::MetadataCorrupted(msg)) => {
+                warn!(error = %msg, "page-generations.meta corrupted; skipping seed");
+            }
+            Err(e) => return Err(e),
+        }
+
         // 4. Open the buffer pool before replay so redo handlers can route
         //    through it. Its checkpoint_lsn starts invalid, which keeps pin_mut
         //    from emitting FPIs during redo (no WAL recursion).
@@ -627,7 +676,6 @@ impl StorageEngine {
         // `extra_redo_handlers`.
         let mut registry = RedoRegistry::new();
         registry.register(Box::new(PageAllocRedoHandler));
-        registry.register(Box::new(PageFreeRedoHandler));
         registry.register(Box::new(FullPageImageRedoHandler::new(Arc::clone(
             &data_file,
         ))));
@@ -635,9 +683,13 @@ impl StorageEngine {
             WalRecordType::CheckpointBegin,
         )));
         registry.register(Box::new(NoOpRedoHandler::new(WalRecordType::CheckpointEnd)));
+
         for handler in extra_redo_handlers {
             registry.register(handler);
         }
+        // An AM may provide a generation-aware PageFree handler. Keep the
+        // legacy fallback only when no such handler was supplied.
+        registry.register_if_absent(Box::new(PageFreeRedoHandler));
 
         let mut att = ActiveXactTable::new();
         let mut dpt = DirtyPageTable::new();

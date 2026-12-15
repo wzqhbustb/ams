@@ -2775,14 +2775,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg-am-graph"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "crc32fast",
+ "pg-am-btree",
+ "pg-am-heap",
+ "pg-storage",
+ "pg-txn",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "pg-am-heap"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "pg-am-heap",
  "pg-storage",
  "pg-txn",
  "proptest",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tracing",
@@ -2847,8 +2865,10 @@ dependencies = [
  "criterion",
  "datafusion",
  "futures",
+ "libc",
  "parking_lot",
  "pg-am-btree",
+ "pg-am-graph",
  "pg-am-heap",
  "pg-am-hnsw",
  "pg-am-inverted",
@@ -2856,6 +2876,8 @@ dependencies = [
  "pg-storage",
  "pg-txn",
  "serde",
+ "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2901,6 +2923,7 @@ dependencies = [
  "pg-catalog",
  "pg-engine",
  "postgres",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tracing",

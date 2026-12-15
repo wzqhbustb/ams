@@ -25,7 +25,8 @@
 //!
 //! - leaf entry:     `key_bytes ++ tid(page_id: u64 LE, slot_id: u16 LE)` (10B tail)
 //! - internal entry: `key_bytes ++ child_page_id(u64 LE)`                 (8B tail)
-//! - meta record:    `root_page_id(u64 LE) ++ tree_level(u16 LE)`         (10B total)
+//! - legacy meta:    `root_page_id(u64 LE) ++ tree_level(u16 LE)`         (10B total)
+//! - V2 meta:        legacy ++ relation_generation(u64) ++ relation_oid(u64) (26B total)
 //!
 //! Keys may repeat; the full sort order of a page is `(key_bytes, trailer)`
 //! lexicographic, so duplicate keys are disambiguated by the heap TID (leaf)
@@ -48,7 +49,7 @@
 use pg_am_heap::line_pointer::{LinePointer, LpFlags, LINE_POINTER_SIZE};
 use pg_am_heap::slotted_page::{debug_assert_invariants, SlottedPage, HEAP_SPECIAL_SIZE};
 use pg_storage::page::{PageHeader, PAGE_HEADER_SIZE};
-use pg_storage::types::{PageId, Tid, PAGE_SIZE};
+use pg_storage::types::{Oid, PageId, Tid, PAGE_SIZE};
 
 use crate::error::{BTreeError, Result};
 
@@ -63,8 +64,8 @@ pub const BTREE_FLAG_LEAF: u8 = 0x1;
 /// `btpo_flags`: page is the tree root. Advisory in M2b — the meta page is
 /// authoritative for root identity — but maintained so M2c can rely on it.
 pub const BTREE_FLAG_ROOT: u8 = 0x2;
-/// `btpo_flags`: page is deleted (half-dead in Blink terms). Never set in
-/// M2b (no page merge); reserved by §13.1.
+/// `btpo_flags`: page was unlinked by a Stage D empty-leaf merge and is
+/// eligible only for the matching `PageFreeV2`, never for ordinary access.
 pub const BTREE_FLAG_DELETED: u8 = 0x4;
 /// `btpo_flags`: the page's split started (`BTreeSplitPrepare`) but its
 /// downlink has not been committed (`BTreeSplitCommit`). Cleared by Commit.
@@ -77,8 +78,10 @@ const FLAGS_SHIFT: u16 = 12;
 pub const LEAF_TRAILER_SIZE: usize = 10;
 /// Byte length of the internal-entry trailer (`child_page_id: u64`).
 pub const INTERNAL_TRAILER_SIZE: usize = 8;
-/// Byte length of a meta-page record (`root_page_id: u64 + tree_level: u16`).
-pub const META_RECORD_SIZE: usize = 10;
+/// Byte length of a legacy meta-page record (`root_page_id: u64 + tree_level: u16`).
+pub const LEGACY_META_RECORD_SIZE: usize = 10;
+/// Byte length of a V2 meta-page record, which also carries the relation generation and owner.
+pub const META_RECORD_V2_SIZE: usize = 26;
 
 /// Slotted-page operations with B+Tree semantics on a raw page buffer.
 ///
@@ -300,6 +303,35 @@ impl BtreePage {
         Ok(())
     }
 
+    /// Compact all live entries into a fresh page body while preserving the
+    /// page's level, flags, siblings, and `pd_lsn`. The caller must WAL-log
+    /// the compacted full-page image immediately afterwards; a pre-compact
+    /// image alone can make later insert redo fail on the old layout.
+    pub fn compact(page: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        let header = Self::checked_header(page)?;
+        let level = Self::level(page)?;
+        let flags = Self::flags(page)?;
+        let prev = Self::prev(page)?;
+        let next = Self::next(page)?;
+        let count = (header.pd_lower as usize - PAGE_HEADER_SIZE) / LINE_POINTER_SIZE;
+        let mut entries = Vec::with_capacity(count);
+        for slot in 0..count as u16 {
+            let bytes = SlottedPage::tuple(page, slot)?.ok_or_else(|| {
+                BTreeError::Corrupted(format!("missing live entry at slot {slot}"))
+            })?;
+            entries.push(bytes.to_vec());
+        }
+        let lsn = header.pd_lsn;
+        Self::init(page, level, flags);
+        Self::set_prev(page, prev);
+        Self::set_next(page, next);
+        for (slot, entry) in entries.iter().enumerate() {
+            Self::insert_entry_at(page, slot as u16, entry)?;
+        }
+        page[0..8].copy_from_slice(&lsn.0.to_le_bytes());
+        Ok(())
+    }
+
     /// Drop every slot at index `>= keep` by shrinking the LP array (split
     /// copy step: the entries were moved to the right sibling). The tuple
     /// bytes stay as dead space, so the moved content remains readable from
@@ -422,25 +454,61 @@ pub fn decode_internal_entry(bytes: &[u8]) -> Result<(&[u8], PageId)> {
     Ok((key, PageId(u64::from_le_bytes(tail.try_into().unwrap()))))
 }
 
-/// Encode a meta-page record: `root_page_id(u64 LE) ++ tree_level(u16 LE)`.
+/// Encode a legacy meta-page record with relation generation zero.
 pub fn encode_meta_record(root: PageId, tree_level: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(META_RECORD_SIZE);
+    let mut out = Vec::with_capacity(LEGACY_META_RECORD_SIZE);
     out.extend_from_slice(&root.0.to_le_bytes());
     out.extend_from_slice(&tree_level.to_le_bytes());
     out
 }
 
-/// Decode a meta-page record into `(root_page_id, tree_level)`.
+/// Encode a V2 meta-page record: `root_page_id(u64 LE) ++ tree_level(u16 LE)
+/// ++ relation_generation(u64 LE) ++ relation_oid(u64 LE)`.
+pub fn encode_meta_record_v2(
+    root: PageId,
+    tree_level: u16,
+    relation_generation: u64,
+    relation_oid: Oid,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(META_RECORD_V2_SIZE);
+    out.extend_from_slice(&root.0.to_le_bytes());
+    out.extend_from_slice(&tree_level.to_le_bytes());
+    out.extend_from_slice(&relation_generation.to_le_bytes());
+    out.extend_from_slice(&relation_oid.0.to_le_bytes());
+    out
+}
+
+/// Decode a legacy or V2 meta-page record into `(root_page_id, tree_level)`.
 pub fn decode_meta_record(bytes: &[u8]) -> Result<(PageId, u16)> {
-    if bytes.len() != META_RECORD_SIZE {
-        return Err(BTreeError::Corrupted(format!(
-            "meta record of {} bytes, expected {META_RECORD_SIZE}",
-            bytes.len()
-        )));
-    }
+    let (root, level, _, _) = decode_meta_record_with_owner(bytes)?;
+    Ok((root, level))
+}
+
+/// Decode a legacy or V2 meta-page record, including its relation generation.
+/// Legacy 10-byte records predate generation tracking and decode as zero.
+pub fn decode_meta_record_with_generation(bytes: &[u8]) -> Result<(PageId, u16, u64)> {
+    let (root, level, generation, _) = decode_meta_record_with_owner(bytes)?;
+    Ok((root, level, generation))
+}
+
+/// Decode a legacy or V2 meta-page record, including its relation generation
+/// and owner. Legacy records have no owner and decode as `Oid::INVALID`.
+pub fn decode_meta_record_with_owner(bytes: &[u8]) -> Result<(PageId, u16, u64, Oid)> {
+    let (generation, relation_oid) = match bytes.len() {
+        LEGACY_META_RECORD_SIZE => (0, Oid::INVALID),
+        META_RECORD_V2_SIZE => (
+            u64::from_le_bytes(bytes[10..18].try_into().unwrap()),
+            Oid(u64::from_le_bytes(bytes[18..26].try_into().unwrap())),
+        ),
+        other => {
+            return Err(BTreeError::Corrupted(format!(
+                "meta record of {other} bytes, expected {LEGACY_META_RECORD_SIZE} or {META_RECORD_V2_SIZE}"
+            )));
+        }
+    };
     let root = PageId(u64::from_le_bytes(bytes[0..8].try_into().unwrap()));
     let level = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-    Ok((root, level))
+    Ok((root, level, generation, relation_oid))
 }
 
 #[cfg(test)]
@@ -607,6 +675,32 @@ mod tests {
     }
 
     #[test]
+    fn compact_reclaims_dead_space_and_preserves_links() {
+        let mut page = fresh_page(0, BTREE_FLAG_LEAF);
+        BtreePage::set_prev(&mut page, PageId(11));
+        BtreePage::set_next(&mut page, PageId(22));
+        page[0..8].copy_from_slice(&42u64.to_le_bytes());
+        for (i, k) in [b"a", b"b", b"c"].iter().enumerate() {
+            let e = encode_leaf_entry(*k, tid(i as u64, 0));
+            BtreePage::insert_entry_at(&mut page, i as u16, &e).unwrap();
+        }
+        BtreePage::remove_entry_at(&mut page, 1).unwrap();
+        let upper_before = SlottedPage::header(&page).pd_upper;
+        BtreePage::compact(&mut page).unwrap();
+        assert!(SlottedPage::header(&page).pd_upper > upper_before);
+        assert_eq!(
+            SlottedPage::header(&page).pd_lsn,
+            pg_storage::types::Lsn(42)
+        );
+        assert_eq!(BtreePage::prev(&page).unwrap(), PageId(11));
+        assert_eq!(BtreePage::next(&page).unwrap(), PageId(22));
+        let (k0, _) = decode_leaf_entry(SlottedPage::tuple(&page, 0).unwrap().unwrap()).unwrap();
+        let (k1, _) = decode_leaf_entry(SlottedPage::tuple(&page, 1).unwrap().unwrap()).unwrap();
+        assert_eq!(k0, b"a");
+        assert_eq!(k1, b"c");
+    }
+
+    #[test]
     fn truncate_slots_drops_tail() {
         let mut page = fresh_page(0, BTREE_FLAG_LEAF);
         for i in 0..4u16 {
@@ -641,7 +735,24 @@ mod tests {
     fn meta_record_round_trip() {
         let rec = encode_meta_record(PageId(77), 3);
         assert_eq!(decode_meta_record(&rec).unwrap(), (PageId(77), 3));
+        assert_eq!(
+            decode_meta_record_with_generation(&rec).unwrap(),
+            (PageId(77), 3, 0)
+        );
         assert!(decode_meta_record(&rec[..9]).is_err());
+
+        let v2 = encode_meta_record_v2(PageId(88), 4, 42, Oid(16_400));
+        assert_eq!(v2.len(), META_RECORD_V2_SIZE);
+        assert_eq!(decode_meta_record(&v2).unwrap(), (PageId(88), 4));
+        assert_eq!(
+            decode_meta_record_with_generation(&v2).unwrap(),
+            (PageId(88), 4, 42)
+        );
+        assert_eq!(
+            decode_meta_record_with_owner(&v2).unwrap(),
+            (PageId(88), 4, 42, Oid(16_400))
+        );
+        assert!(decode_meta_record_with_generation(&v2[..17]).is_err());
     }
 
     #[test]

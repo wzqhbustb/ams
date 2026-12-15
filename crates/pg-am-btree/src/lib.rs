@@ -40,7 +40,7 @@ pub mod undo;
 
 pub use am::BTreeAM;
 pub use error::{BTreeError, Result};
-pub use index::{BTreeIndex, SplitState};
+pub use index::{BTreeIndex, DeleteHint, SplitState};
 pub use key::{
     decode_i32, decode_i64, decode_key, encode_i32, encode_i64, encode_key, is_supported_key_type,
     MAX_INDEX_KEY_BYTES,

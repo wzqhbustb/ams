@@ -69,7 +69,10 @@ pub const DIR_OFF_NEXT: usize = PAGE_HEADER_SIZE + 16;
 /// [`HnswError::Storage`] variant; Stage C (write path) may refine the
 /// mapping, this is the loud baseline.
 pub(crate) fn storage_err(context: &str, e: pg_storage::error::StorageError) -> HnswError {
-    HnswError::Storage(format!("{context}: {e}"))
+    HnswError::Storage {
+        context: context.to_string(),
+        source: e,
+    }
 }
 
 /// Initialize `page` as an HNSW NODE page (32B slotted header +
