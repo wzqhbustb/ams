@@ -67,7 +67,11 @@ fn test_pd_lsn_authoritative() {
         let _ = pool.new_page().unwrap();
     }
 
-    // Simulate a checkpoint: the next modification must write an FPI.
+    // Simulate a checkpoint: the next modification must write an FPI. A new
+    // WAL starts with synced_lsn = INVALID until the worker's first flush;
+    // make the checkpoint boundary valid deterministically instead of racing
+    // that background worker (the FPI gate rejects an INVALID checkpoint).
+    wal.flush().unwrap();
     pool.set_checkpoint_lsn(wal.synced_lsn());
 
     let (pd_in_memory, fpi_lsn) = {
