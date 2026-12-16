@@ -74,6 +74,10 @@ fn test_pd_lsn_authoritative() {
         let mut guard = pool.pin_mut(page_id).unwrap();
         guard.page_mut()[PAGE_HEADER_SIZE] = 0x43;
         let pd = page_pd_lsn(guard.page());
+        // `pin_mut` appends the FPI, but the WAL writer is allowed to keep it
+        // buffered. Flush before reading the log back or this assertion is
+        // timing-dependent.
+        wal.flush().unwrap();
         let fpi = newest_fpi_lsn(tmp.path(), cfg.wal_segment_size, page_id)
             .expect("pin_mut must have written an FPI for the page");
         (pd, fpi)

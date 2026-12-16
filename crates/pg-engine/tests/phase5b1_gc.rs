@@ -1195,16 +1195,21 @@ fn background_gc_makes_progress_with_back_to_back_writers() {
     let second_engine = std::sync::Arc::clone(&engine);
     let second =
         std::thread::spawn(move || second_engine.exec(None, "INSERT INTO t VALUES (2, 'b')"));
-    while waiters(&engine).len() != 2 {
+    // The GC lock wait can time out and requeue. Wait for one consistent
+    // snapshot instead of indexing into a queue that may have changed.
+    while !matches!(
+        waiters(&engine).as_slice(),
+        [
+            (_, pg_txn::LockMode::AccessExclusive),
+            (_, pg_txn::LockMode::RowExclusive)
+        ]
+    ) {
         assert!(
             Instant::now() < deadline,
-            "second writer never queued behind GC"
+            "second writer never queued behind GC in FIFO order"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    let queued = waiters(&engine);
-    assert_eq!(queued[0].1, pg_txn::LockMode::AccessExclusive);
-    assert_eq!(queued[1].1, pg_txn::LockMode::RowExclusive);
 
     first.commit().unwrap();
     assert_eq!(second.join().unwrap().unwrap(), QueryResult::Affected(1));
