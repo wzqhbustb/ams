@@ -211,6 +211,9 @@ pub enum SeqScanReason {
     /// The snapshot is too old for an eager-removal B+Tree to be a complete
     /// candidate source, so execution must use the heap instead.
     SnapshotFallback,
+    /// The current transaction has writes on this table, so the WAL-backed
+    /// inverted index does not contain the transaction's own new versions.
+    OwnInvertedWrites,
     /// The query literal exceeds the index entry size limit, but is a valid
     /// heap predicate boundary and must use SeqScan instead.
     KeyTooLarge,

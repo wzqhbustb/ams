@@ -115,7 +115,7 @@ fn page_count(engine: &Engine) -> usize {
     engine.heap().relation_pages(&rel).unwrap().len()
 }
 
-fn allocated_pages(engine: &Engine) -> u64 {
+fn allocator_high_water(engine: &Engine) -> u64 {
     engine.storage().page_allocator().lock().next_page_id().0
 }
 
@@ -257,7 +257,7 @@ fn run_churn(dir: &Path, rounds: u32) {
         let e = engine.as_ref().unwrap();
         e.exec(None, "CREATE TABLE t (k INT, v INT, pad TEXT)")
             .unwrap();
-        e.create_index("t", "k").unwrap();
+        e.create_index(None, "t", "k").unwrap();
     }
 
     let mut model: BTreeMap<i32, i32> = BTreeMap::new();
@@ -269,7 +269,7 @@ fn run_churn(dir: &Path, rounds: u32) {
         &mut next_key,
         LIVE_ROWS,
     );
-    let alloc_after_preload = allocated_pages(engine.as_ref().unwrap());
+    let alloc_after_preload = allocator_high_water(engine.as_ref().unwrap());
 
     // The two crash rounds (deterministically placed inside the run).
     let crash_window_round = rounds / 3;
@@ -307,7 +307,7 @@ fn run_churn(dir: &Path, rounds: u32) {
                 "all pre-crash deletes replayed"
             );
             pages_after_vacuum.push(page_count(e));
-            alloc_after_vacuum.push(allocated_pages(e));
+            alloc_after_vacuum.push(allocator_high_water(e));
             continue;
         }
         if round == crash_inflight_round {
@@ -327,7 +327,7 @@ fn run_churn(dir: &Path, rounds: u32) {
             loser_entries_removed_total += stats.index_entries_removed;
             assert_eq!(reclaimable_now(e), 0);
             pages_after_vacuum.push(page_count(e));
-            alloc_after_vacuum.push(allocated_pages(e));
+            alloc_after_vacuum.push(allocator_high_water(e));
             continue;
         }
 
@@ -340,7 +340,7 @@ fn run_churn(dir: &Path, rounds: u32) {
                 "round {round}: reclaimable garbage survives vacuum"
             );
             pages_after_vacuum.push(page_count(e));
-            alloc_after_vacuum.push(allocated_pages(e));
+            alloc_after_vacuum.push(allocator_high_water(e));
         }
     }
 

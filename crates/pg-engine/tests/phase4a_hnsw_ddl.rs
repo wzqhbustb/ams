@@ -204,7 +204,7 @@ fn relation_names_are_unique_across_tables_indexes_and_system_relations() {
 
     // Drop markers are not live relations and must not block reuse.
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
-    engine.drop_table("d").unwrap();
+    engine.drop_table(None, "d").unwrap();
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
 }
@@ -242,12 +242,12 @@ fn dropped_table_names_can_be_reused_after_reopen() {
     // The open-time catalog still contains the pre-DROP version. Name
     // validation must trust the fresh MVCC read for user relations.
     let engine = open(tmp.path());
-    engine.drop_table("d").unwrap();
+    engine.drop_table(None, "d").unwrap();
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
 
     let engine = open(tmp.path());
-    engine.drop_table("d").unwrap();
+    engine.drop_table(None, "d").unwrap();
     engine.shutdown();
     let engine = open(tmp.path());
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
@@ -265,7 +265,7 @@ fn dropped_table_frees_hnsw_index_name_for_reuse_and_reopen() {
             "CREATE INDEX ann_idx ON t USING hnsw (v vector_l2_ops)",
         )
         .unwrap();
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     engine.shutdown();
 
     let engine = open(tmp.path());
@@ -276,7 +276,7 @@ fn dropped_table_frees_hnsw_index_name_for_reuse_and_reopen() {
             "CREATE INDEX ann_idx ON t USING hnsw (v vector_l2_ops)",
         )
         .unwrap();
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     engine.shutdown();
 
     let engine = open(tmp.path());

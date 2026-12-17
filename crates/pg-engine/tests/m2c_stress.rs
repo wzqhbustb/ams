@@ -369,7 +369,7 @@ fn m2c_mixed_stress() {
         }
     }
     preload.commit().unwrap();
-    engine.create_index("stress", "id").unwrap();
+    engine.create_index(None, "stress", "id").unwrap();
 
     // Background checkpoints under write load.
     let stop = Arc::new(AtomicBool::new(false));

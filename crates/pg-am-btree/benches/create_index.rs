@@ -95,15 +95,18 @@ fn fixture() -> (TempDir, f64) {
     let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "k".to_string(),
                     col_type: ColumnType::Int8,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::Int8,
+                    ..Default::default()
                 },
             ],
         )
@@ -130,7 +133,7 @@ fn bench_create_index(c: &mut Criterion) {
             },
             |clone: TempDir| {
                 let engine = Engine::open(clone.path(), EngineConfig::new(clone.path())).unwrap();
-                engine.create_index("t", "k").unwrap();
+                engine.create_index(None, "t", "k").unwrap();
                 engine.shutdown();
             },
             BatchSize::PerIteration,

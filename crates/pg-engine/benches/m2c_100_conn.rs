@@ -86,7 +86,7 @@ fn setup(threads: usize) -> Fixture {
     }
     preload.commit().unwrap();
     // The indexed column: every timed insert/delete maintains the B+Tree.
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     Fixture { _tmp: tmp, engine }
 }
 

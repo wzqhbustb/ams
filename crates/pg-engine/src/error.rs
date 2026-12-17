@@ -95,4 +95,17 @@ pub enum EngineError {
     /// `index_lookup` named a (table, column) pair with no index.
     #[error("no index on {0}")]
     IndexNotFound(String),
+
+    /// A table constraint rejected a write or its DDL definition.
+    #[error("constraint violation ({sqlstate}) on {table}.{constraint}: {message}")]
+    ConstraintViolation {
+        /// SQLSTATE code used by EAM's adapter mapping.
+        sqlstate: &'static str,
+        /// Human-readable violation detail.
+        message: String,
+        /// Constraint that rejected the operation.
+        constraint: String,
+        /// Table that owns the constraint.
+        table: String,
+    },
 }

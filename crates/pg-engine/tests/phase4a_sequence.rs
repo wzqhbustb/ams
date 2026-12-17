@@ -26,7 +26,7 @@ fn open(dir: &std::path::Path) -> Engine {
 fn nextval_and_currval_survive_reopen_without_inserts() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 2);
@@ -43,7 +43,7 @@ fn nextval_and_currval_survive_reopen_without_inserts() {
 fn nextval_only_crash_does_not_reissue_values() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
     std::mem::forget(engine);
@@ -62,7 +62,7 @@ fn nextval_only_crash_does_not_reissue_values() {
 fn outer_rollback_does_not_reclaim_sequence_values() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     let txn = engine.begin_txn().unwrap();
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
@@ -76,7 +76,7 @@ fn outer_rollback_does_not_reclaim_sequence_values() {
 fn concurrent_nextval_is_unique_and_contiguous() {
     let tmp = TempDir::new().unwrap();
     let engine = Arc::new(open(tmp.path()));
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut workers = Vec::new();
     for id in 0..4 {
         let engine = Arc::clone(&engine);
@@ -235,7 +235,7 @@ fn serial_rollback_preserves_value_and_currval() {
 fn redo_only_high_water_is_repaired_before_checkpoint() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    let sequence_oid = engine.create_sequence("s").unwrap();
+    let sequence_oid = engine.create_sequence(None, "s").unwrap();
     let xid = engine.txn_manager().begin_txn();
     let record =
         pg_storage::wal::record::WalRecord::sequence_advance(sequence_oid, 41, xid).unwrap();
@@ -267,9 +267,9 @@ fn create_sequence_and_serial_commit_failures_allow_retry() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     pg_txn::manager::test_hooks::set_commit_txn_force_fail(true);
-    assert!(engine.create_sequence("s").is_err());
+    assert!(engine.create_sequence(None, "s").is_err());
     pg_txn::manager::test_hooks::set_commit_txn_force_fail(false);
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
     engine.shutdown();
@@ -379,7 +379,7 @@ fn nextval_remains_bounded_after_many_updates() {
         .unwrap_or_else(|error| error.into_inner());
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     for expected in 1..=1_000 {
         assert_eq!(engine.nextval(&mut session, "s").unwrap(), expected);
@@ -483,7 +483,7 @@ fn deleted_and_aborted_internal_rows_are_rebuilt_from_mvcc() {
     engine.shutdown();
 
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
     engine.shutdown();
@@ -509,7 +509,7 @@ fn nextval_flush_failure_does_not_publish_value() {
     let _reset = ResetSequenceHooks;
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     pg_engine::sequence::test_hooks::set_fail_nextval_flush(true);
     assert!(engine.nextval(&mut session, "s").is_err());
@@ -525,7 +525,7 @@ fn nextval_flush_hook_is_thread_local() {
     let _reset = ResetSequenceHooks;
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     pg_engine::sequence::test_hooks::set_fail_nextval_flush(true);
 
     std::thread::scope(|scope| {
@@ -552,7 +552,7 @@ fn compaction_failure_is_retryable_without_duplicate_values() {
     let _reset = ResetSequenceHooks;
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
     pg_engine::sequence::test_hooks::set_fail_compaction(true);
@@ -581,7 +581,7 @@ fn internal_catalog_write_failure_retries_on_next_open() {
     assert!(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).is_err());
     pg_engine::sequence::test_hooks::set_fail_internal_catalog_write(false);
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
     engine.shutdown();
@@ -596,7 +596,7 @@ fn very_long_sequence_names_do_not_brick_reopen() {
     let tmp = TempDir::new().unwrap();
     let name = "s".repeat(3_000);
     let engine = open(tmp.path());
-    engine.create_sequence(&name).unwrap();
+    engine.create_sequence(None, &name).unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, &name).unwrap(), 1);
     assert_eq!(engine.nextval(&mut session, &name).unwrap(), 2);
@@ -681,10 +681,12 @@ fn sequence_internal_catalog_names_are_reserved() {
     for name in ["pg_rust_sequences", "pg_rust_attrdefaults"] {
         assert!(engine
             .create_table(
+                None,
                 name,
                 &[pg_engine::ColumnDef {
                     name: "v".to_string(),
                     col_type: pg_engine::ColumnType::Text,
+                    ..Default::default()
                 }],
             )
             .is_err());
@@ -696,7 +698,7 @@ fn sequence_internal_catalog_names_are_reserved() {
 fn parameterized_nextval_is_loudly_rejected() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
     let error = engine
         .exec_with_params(None, "SELECT nextval($1)", &[Some(Datum::Text("s".into()))])
         .unwrap_err();
@@ -710,7 +712,7 @@ fn parameterized_nextval_is_loudly_rejected() {
 fn concurrent_sequence_creation_and_nextval_do_not_deadlock() {
     let tmp = TempDir::new().unwrap();
     let engine = Arc::new(open(tmp.path()));
-    engine.create_sequence("s").unwrap();
+    engine.create_sequence(None, "s").unwrap();
 
     let mut workers = Vec::new();
     for worker in 0..4 {
@@ -734,7 +736,7 @@ fn concurrent_sequence_creation_and_nextval_do_not_deadlock() {
     workers.push(std::thread::spawn(move || {
         for id in 0..5 {
             engine2
-                .create_sequence(&format!("s{id}"))
+                .create_sequence(None, &format!("s{id}"))
                 .unwrap_or_else(|error| panic!("create_sequence s{id}: {error}"));
         }
         Vec::new()
@@ -763,7 +765,7 @@ fn serial_drop_is_transactional_and_allows_recreate() {
     assert_eq!(engine.nextval(&mut session, "t_id_seq").unwrap(), 1);
 
     pg_txn::manager::test_hooks::set_commit_txn_force_fail(true);
-    assert!(engine.drop_table("t").is_err());
+    assert!(engine.drop_table(None, "t").is_err());
     pg_txn::manager::test_hooks::set_commit_txn_force_fail(false);
     assert_eq!(engine.nextval(&mut session, "t_id_seq").unwrap(), 2);
     engine.shutdown();
@@ -771,7 +773,7 @@ fn serial_drop_is_transactional_and_allows_recreate() {
     // Aborted DROP markers and metadata deletes must not hide the sequence.
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, "t_id_seq").unwrap(), 3);
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
 
     // Name reuse is immediate, and the replacement starts its own sequence.
     engine.exec(None, "CREATE TABLE t (id SERIAL)").unwrap();
@@ -782,7 +784,7 @@ fn serial_drop_is_transactional_and_allows_recreate() {
         engine.scan("t", None).unwrap()[0].1[0],
         Some(Datum::Int4(1))
     );
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     engine.shutdown();
 
     // A committed DROP must not resurrect the old sequence on reopen.

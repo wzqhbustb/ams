@@ -34,6 +34,7 @@ fn column(name: &str, col_type: ColumnType) -> ColumnDef {
     ColumnDef {
         name: name.to_string(),
         col_type,
+        ..Default::default()
     }
 }
 
@@ -113,6 +114,7 @@ fn chunk_tid(engine: &Engine, entry: &pg_engine::TableEntry, valueid: u32, wante
 fn create_items(engine: &Engine) {
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -221,6 +223,7 @@ fn complex_filters_aliases_aggregates_and_joins_work() {
 
     engine
         .create_table(
+            None,
             "u",
             &[
                 column("id", ColumnType::Int8),
@@ -258,6 +261,7 @@ fn jsonb_stays_jsonb_over_utf8_arrow_transport() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "events",
             &[
                 column("id", ColumnType::Int8),
@@ -286,6 +290,7 @@ fn jsonb_stays_jsonb_over_utf8_arrow_transport() {
     ));
     engine
         .create_table(
+            None,
             "other",
             &[
                 column("id", ColumnType::Int8),
@@ -323,6 +328,7 @@ fn jsonb_stays_jsonb_over_utf8_arrow_transport() {
     }
     engine
         .create_table(
+            None,
             "users",
             &[
                 column("payload", ColumnType::Text),
@@ -452,6 +458,7 @@ fn old_snapshot_stream_survives_update_and_vacuum() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -493,6 +500,7 @@ fn guard_is_released_after_execution_error() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -561,7 +569,7 @@ fn drop_waits_for_explicit_ap_reader() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let dropping = Arc::clone(&engine);
     let handle = std::thread::spawn(move || {
-        dropping.drop_table("t").unwrap();
+        dropping.drop_table(None, "t").unwrap();
         sender.send(()).unwrap();
     });
     std::thread::sleep(Duration::from_millis(50));
@@ -581,6 +589,7 @@ fn arrow_types_and_null_vector_roundtrip() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("i4", ColumnType::Int4),
@@ -651,6 +660,7 @@ fn uuid_aliases_join_null_and_text_collisions_preserve_physical_types() {
     for table in ["t", "other"] {
         engine
             .create_table(
+                None,
                 table,
                 &[
                     column("id", ColumnType::Int8),
@@ -735,6 +745,7 @@ fn uuid_string_predicates_support_equality_nested_join_and_null_semantics() {
     for table in ["t", "other"] {
         engine
             .create_table(
+                None,
                 table,
                 &[
                     column("id", ColumnType::Int8),
@@ -920,6 +931,7 @@ fn timestamp_literals_and_reversed_comparisons_work() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -960,9 +972,9 @@ fn old_snapshot_ap_with_in_flight_writer_uses_btree_fallback() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     engine
-        .create_table("t", &[column("id", ColumnType::Int8)])
+        .create_table(None, "t", &[column("id", ColumnType::Int8)])
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     for id in 1..=3 {
         engine.insert("t", &[Some(Datum::Int8(id))]).unwrap();
     }
@@ -999,7 +1011,7 @@ fn limit_zero_and_count_on_empty_table() {
     assert!(rows.is_empty());
 
     engine
-        .create_table("empty", &[column("id", ColumnType::Int8)])
+        .create_table(None, "empty", &[column("id", ColumnType::Int8)])
         .unwrap();
     assert_eq!(
         ids(engine
@@ -1035,6 +1047,7 @@ fn or_filter_and_join_duplicate_columns_preserve_rows() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -1056,6 +1069,7 @@ fn or_filter_and_join_duplicate_columns_preserve_rows() {
 
     engine
         .create_table(
+            None,
             "u",
             &[
                 column("id", ColumnType::Int8),

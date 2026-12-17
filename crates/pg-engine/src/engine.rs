@@ -120,6 +120,7 @@
 pub(crate) mod drop_cleanup;
 pub mod gc;
 pub(crate) mod graph;
+pub mod phase_e;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -293,6 +294,11 @@ pub struct EngineConfig {
     pub gc_max_pages_per_batch: usize,
     /// Maximum estimated page/dead-work bytes admitted to one incremental GC batch.
     pub gc_max_estimated_bytes_per_batch: u64,
+    /// Number of pages recorded in one DDL in-progress manifest chunk.
+    pub ddl_manifest_chunk_pages: usize,
+    /// Base lower bound for the filtered approximate-ANN `ef` cap.
+    /// The effective cap is `max(filtered_ann_max_ef_base, 64 * k)`.
+    pub filtered_ann_max_ef_base: usize,
 }
 
 impl EngineConfig {
@@ -310,17 +316,34 @@ impl EngineConfig {
             graph_traversal: pg_am_graph::GraphTraversalOptions::default(),
             gc_max_pages_per_batch: 64,
             gc_max_estimated_bytes_per_batch: 1024 * 1024,
+            ddl_manifest_chunk_pages: 256,
+            filtered_ann_max_ef_base: 1024,
         }
     }
 }
 
 /// A column definition supplied to [`Engine::create_table`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     /// Column name (`pg_attribute.attname`).
     pub name: String,
     /// The heap tuple codec type; mapped to a built-in `pg_type` OID on DDL.
     pub col_type: ColumnType,
+    /// Whether the column rejects SQL NULL.
+    pub not_null: bool,
+    /// Optional constant or sequence-backed default value.
+    pub default: Option<phase_e::DefaultValue>,
+}
+
+impl Default for ColumnDef {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            col_type: ColumnType::Text,
+            not_null: false,
+            default: None,
+        }
+    }
 }
 
 /// A single column value supplied to / returned by the DML API.
@@ -770,6 +793,9 @@ pub struct Engine {
     /// Serializes `create_table` / `drop_table` (see the module docs for the
     /// DDL-vs-DML concurrency scope).
     ddl_lock: Mutex<()>,
+    /// Deterministic DDL crash stop points (tests only).
+    #[cfg(any(test, feature = "test-harness"))]
+    ddl_probe: phase_e::DdlProbeState,
     /// This engine's identity (see `NEXT_ENGINE_INSTANCE_ID`).
     instance_id: u64,
     /// Per-transaction index undo log, keyed by XID (Stage O review: index
@@ -1452,6 +1478,8 @@ impl Engine {
             inverted_visibility_samples: Arc::new(Mutex::new(HashMap::new())),
             pending_hnsw: Arc::new(Mutex::new(HashMap::new())),
             ddl_lock: Mutex::new(()),
+            #[cfg(any(test, feature = "test-harness"))]
+            ddl_probe: phase_e::DdlProbeState::default(),
             instance_id: NEXT_ENGINE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             index_undo: Arc::new(Mutex::new(HashMap::new())),
             query_stats: QueryStats::new(config.query_stats_capacity),
@@ -1678,6 +1706,7 @@ impl Engine {
                 columns.push(ColumnDef {
                     name: attr.name.clone(),
                     col_type,
+                    ..Default::default()
                 });
             }
             let toast = match values.get(4) {
@@ -2228,7 +2257,13 @@ impl Engine {
     }
 
     /// Create one sequence with an initial high-water mark of zero.
-    pub fn create_sequence(&self, name: &str) -> Result<Oid> {
+    ///
+    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
+    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    pub fn create_sequence(&self, _txn: Option<&TxnHandle>, name: &str) -> Result<Oid> {
+        if _txn.is_some() {
+            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
+        }
         if name.is_empty() {
             return Err(EngineError::InvalidArgument(
                 "sequence name must not be empty".to_string(),
@@ -2713,13 +2748,31 @@ impl Engine {
             .map(|column| ColumnDef {
                 name: column.name,
                 col_type: column.col_type,
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         self.create_table_with_defaults(name, &schema, &defaults, &sequences)
     }
 
     /// Create a table and persist its schema in the catalog.
-    pub fn create_table(&self, name: &str, schema: &[ColumnDef]) -> Result<Oid> {
+    ///
+    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
+    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    pub fn create_table(
+        &self,
+        _txn: Option<&TxnHandle>,
+        name: &str,
+        schema: &[ColumnDef],
+    ) -> Result<Oid> {
+        if _txn.is_some() {
+            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
+        }
+        if schema.iter().any(|column| column.not_null) {
+            return Err(EngineError::Unsupported("Phase E Stage 12a".to_string()));
+        }
+        if schema.iter().any(|column| column.default.is_some()) {
+            return Err(EngineError::Unsupported("Phase E Stage 6".to_string()));
+        }
         self.create_table_with_defaults(name, schema, &vec![None; schema.len()], &[])
     }
 
@@ -2930,6 +2983,9 @@ impl Engine {
     /// Drop a table: write `relkind = 'd'`, then perform physical cleanup
     /// only after the commit is durable.
     ///
+    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
+    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    ///
     /// The marker is an MVCC **update through the heap AM**, not a physical
     /// row removal. Physical page freeing, heap/table/index registry removal
     /// and HNSW handle cleanup run in `auto_commit_with_hooks`'s
@@ -2946,7 +3002,10 @@ impl Engine {
     ///
     /// Fails with [`EngineError::TableNotFound`] if the table does not
     /// exist.
-    pub fn drop_table(&self, name: &str) -> Result<()> {
+    pub fn drop_table(&self, _txn: Option<&TxnHandle>, name: &str) -> Result<()> {
+        if _txn.is_some() {
+            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
+        }
         let _ddl = self.ddl_lock.lock();
         let entry = self
             .registry
@@ -3338,6 +3397,9 @@ impl Engine {
     /// Create a B+Tree index on `table(column)` (M2b Stage M wave 2,
     /// blocking build) and return the index relation's OID.
     ///
+    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
+    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    ///
     /// Steps: scan the table through the heap AM (visible rows only),
     /// extract and encode the key column (SQL NULLs are **not indexed** —
     /// an M2b simplification, matching "single-column non-null keys" scope),
@@ -3362,7 +3424,10 @@ impl Engine {
     ///
     /// Fails with [`EngineError::IndexExists`] if (table, column) already
     /// has an index (M2b: one index per column, no `DROP INDEX`).
-    pub fn create_index(&self, table: &str, column: &str) -> Result<Oid> {
+    pub fn create_index(&self, _txn: Option<&TxnHandle>, table: &str, column: &str) -> Result<Oid> {
+        if _txn.is_some() {
+            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
+        }
         let _ddl = self.ddl_lock.lock();
         let entry = self.table_entry(table)?;
         if graph::is_graph_relation(self, &entry) {
@@ -3649,6 +3714,9 @@ impl Engine {
 
     /// Create an HNSW index ON a table column (M6 Stage C, tech-selection
     /// §7/§11): the table-linked form of [`Self::create_hnsw_index`].
+    ///
+    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
+    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
     /// Validates the column is `VECTOR(dim)` with the same dim, creates the
     /// graph and the sidecar NodeId→ctid map, registers the catalog rows
     /// (pg_class/pg_attribute/pg_index/relpages with `last_page` = map),
@@ -3656,6 +3724,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn create_hnsw_index_on(
         &self,
+        _txn: Option<&TxnHandle>,
         table: &str,
         column: &str,
         params: pg_am_hnsw::HnswParams,
@@ -3664,6 +3733,9 @@ impl Engine {
         selection: pg_am_hnsw::NeighborSelection,
         rng_seed: u64,
     ) -> Result<(Oid, PageId)> {
+        if _txn.is_some() {
+            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
+        }
         self.create_hnsw_index_on_named(
             table, column, None, params, dim, metric, selection, rng_seed,
         )
@@ -4049,14 +4121,21 @@ impl Engine {
     /// locates the index again.
     ///
     /// Returns `(index_oid, meta_page_id)`.
+    ///
+    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
+    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
     pub fn create_hnsw_index(
         &self,
+        _txn: Option<&TxnHandle>,
         params: pg_am_hnsw::HnswParams,
         dim: u16,
         metric: pg_am_hnsw::Metric,
         selection: pg_am_hnsw::NeighborSelection,
         rng_seed: u64,
     ) -> Result<(Oid, PageId)> {
+        if _txn.is_some() {
+            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
+        }
         let _ddl = self.ddl_lock.lock();
         let index = pg_am_hnsw::index::create(
             self.storage.buffer_pool(),
@@ -7142,7 +7221,7 @@ impl Engine {
                 "no transaction in progress".to_string(),
             )),
             Statement::CreateSequence { name } => {
-                self.create_sequence(&name).map(|_| QueryResult::Ok)
+                self.create_sequence(None, &name).map(|_| QueryResult::Ok)
             }
             Statement::SequenceQuery { function, sequence } => {
                 self.sequence_query(session, function, &sequence)
@@ -7260,7 +7339,7 @@ impl Engine {
                         "a vector opclass is only valid with USING hnsw".to_string(),
                     ));
                 }
-                self.create_index(&table, &column)?;
+                self.create_index(None, &table, &column)?;
                 Ok(QueryResult::Ok)
             }
             Statement::Insert {
@@ -9269,6 +9348,7 @@ mod tests {
         let float8 = [ColumnDef {
             name: "distance".to_string(),
             col_type: ColumnType::Float8,
+            ..Default::default()
         }];
         let err = ensure_float8_storage_supported(false, &float8).unwrap_err();
         assert!(matches!(err, EngineError::Unsupported(_)));
@@ -9277,6 +9357,7 @@ mod tests {
         let jsonb = [ColumnDef {
             name: "payload".to_string(),
             col_type: ColumnType::Jsonb,
+            ..Default::default()
         }];
         let err = ensure_jsonb_storage_supported(false, &jsonb).unwrap_err();
         assert!(matches!(err, EngineError::Unsupported(_)));
@@ -9285,6 +9366,7 @@ mod tests {
         let ordinary = [ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         }];
         ensure_float8_storage_supported(false, &ordinary).unwrap();
         ensure_jsonb_storage_supported(false, &ordinary).unwrap();
@@ -9631,6 +9713,7 @@ mod tests {
             .unwrap();
         let hook = CommitFailGuard::arm();
         let result = engine.create_hnsw_index_on(
+            None,
             "t",
             "v",
             pg_am_hnsw::HnswParams::default(),
@@ -9646,6 +9729,7 @@ mod tests {
 
         engine
             .create_hnsw_index_on(
+                None,
                 "t",
                 "v",
                 pg_am_hnsw::HnswParams::default(),
@@ -9666,12 +9750,12 @@ mod tests {
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (id INT4)").unwrap();
         let hook = CommitFailGuard::arm();
-        let result = engine.create_index("t", "id");
+        let result = engine.create_index(None, "t", "id");
         drop(hook);
         assert!(result.is_err());
         assert!(engine.indexes().is_empty());
 
-        engine.create_index("t", "id").unwrap();
+        engine.create_index(None, "t", "id").unwrap();
         assert_eq!(engine.indexes().len(), 1);
         engine.shutdown();
     }
@@ -9757,10 +9841,12 @@ mod tests {
         let before = engine.storage().page_allocator().lock().next_page_id();
         let err = engine
             .create_table(
+                None,
                 "legacy_float8",
                 &[ColumnDef {
                     name: "distance".to_string(),
                     col_type: ColumnType::Float8,
+                    ..Default::default()
                 }],
             )
             .unwrap_err();
@@ -9802,10 +9888,12 @@ mod tests {
         let before = engine.storage().page_allocator().lock().next_page_id();
         let err = engine
             .create_table(
+                None,
                 "legacy_jsonb",
                 &[ColumnDef {
                     name: "payload".to_string(),
                     col_type: ColumnType::Jsonb,
+                    ..Default::default()
                 }],
             )
             .unwrap_err();
@@ -9829,7 +9917,7 @@ mod tests {
             .lock()
             .free_page(entry.first_page)
             .unwrap();
-        let result = engine.drop_table("t");
+        let result = engine.drop_table(None, "t");
         assert!(result.is_ok(), "post-commit cleanup is only a warning");
         assert!(matches!(
             engine.scan("t", None),
@@ -9870,7 +9958,7 @@ mod tests {
         // registered and writable — gone, with everything written meanwhile,
         // at the next reopen, and impossible to drop again before that.
         engine
-            .drop_table("t")
+            .drop_table(None, "t")
             .expect("a cleanup failure after the commit is only a warning");
         assert!(matches!(
             engine.scan("t", None),
@@ -9929,7 +10017,7 @@ mod tests {
                 .filter(|page| !free.contains(page))
                 .collect()
         };
-        engine.drop_table("t").unwrap();
+        engine.drop_table(None, "t").unwrap();
         assert!(
             leaked(&engine).is_empty(),
             "DROP TABLE leaked pages {:?}",
@@ -10024,7 +10112,7 @@ mod tests {
         });
         DROP_LISTS_AT_COMMIT.with(|lists| *lists.borrow_mut() = None);
         BEFORE_AUTO_COMMIT_HOOK.with(|hook| hook.set(Some(read_drop_lists_at_commit)));
-        engine.drop_table("t").unwrap();
+        engine.drop_table(None, "t").unwrap();
 
         let (lists, free_at_commit) = DROP_LISTS_AT_COMMIT
             .with(|lists| lists.borrow_mut().take())
@@ -10085,7 +10173,7 @@ mod tests {
         }
         assert_crash_right_after_drop_leaves_no_orphaned_pages(
             create,
-            |engine| engine.drop_table("t"),
+            |engine| engine.drop_table(None, "t"),
             is_gone,
         );
     }
@@ -10227,7 +10315,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        engine.drop_table("t").unwrap();
+        engine.drop_table(None, "t").unwrap();
         // The table's own batch is still in flight: its quarantine stays,
         // because that is what keeps the batch from requeueing itself.
         assert!(
@@ -10269,7 +10357,7 @@ mod tests {
             .exec(None, "INSERT INTO t VALUES (1, [1.0, 0.0])")
             .unwrap();
         let old = engine.describe_table("t").unwrap();
-        engine.drop_table("t").unwrap();
+        engine.drop_table(None, "t").unwrap();
 
         create_l2_table(&engine);
         engine
@@ -10311,7 +10399,7 @@ mod tests {
         SlottedPage::set_next_page(page, Some(entry.first_page)).unwrap();
         drop(guard);
 
-        let result = engine.drop_table("t");
+        let result = engine.drop_table(None, "t");
         assert!(result.is_ok(), "post-commit page walk is only a warning");
         assert!(matches!(
             engine.scan("t", None),
@@ -10342,7 +10430,7 @@ mod tests {
         let entry = engine.describe_table("t").unwrap();
         let oid = entry.oid;
         let hook = CommitFailGuard::arm();
-        let result = engine.drop_table("t");
+        let result = engine.drop_table(None, "t");
         drop(hook);
         assert!(result.is_err());
         assert_eq!(engine.scan("t", None).unwrap().len(), 1);
@@ -10369,7 +10457,7 @@ mod tests {
             Err(EngineError::TableExists(_))
         ));
 
-        engine.drop_table("t").unwrap();
+        engine.drop_table(None, "t").unwrap();
         assert!(matches!(
             engine.scan("t", None),
             Err(EngineError::TableNotFound(_))
@@ -10509,6 +10597,7 @@ mod tests {
             let _hook = CommitFailGuard::arm();
             BEFORE_AUTO_COMMIT_HOOK.with(|hook| hook.set(Some(wait_for_writer_ready)));
             creator_engine.create_hnsw_index_on(
+                None,
                 "t",
                 "v",
                 pg_am_hnsw::HnswParams::default(),
@@ -10719,7 +10808,7 @@ mod tests {
         let drop_engine = Arc::clone(&engine);
         let drop_thread = std::thread::spawn(move || {
             BEFORE_DROP_CLEANUP_HOOK.with(|hook| hook.set(Some(signal_drop_cleanup)));
-            drop_engine.drop_table("t")
+            drop_engine.drop_table(None, "t")
         });
         while !DROP_CLEANUP_STARTED.load(Ordering::SeqCst) {
             assert!(
@@ -11387,7 +11476,7 @@ mod tests {
         engine
             .exec(None, "INSERT INTO t VALUES (1, 'oldterm')")
             .unwrap();
-        engine.drop_table("t").unwrap();
+        engine.drop_table(None, "t").unwrap();
         assert!(!old_dir.exists());
         engine
             .exec(None, "CREATE TABLE t (id INT4, content TEXT)")
@@ -11932,7 +12021,7 @@ mod tests {
             config.inverted_analyzer = analyzer.clone();
             let engine = Engine::open(tmp.path(), config.clone()).unwrap();
             engine.exec(None, "CREATE TABLE t (content TEXT)").unwrap();
-            engine.create_index("t", "content").unwrap();
+            engine.create_index(None, "t", "content").unwrap();
             let index_oid = engine.indexes()[0].index_oid;
             set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
             write_inverted_metadata_with_analyzer_for_test(
@@ -12004,7 +12093,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (content TEXT)").unwrap();
-        engine.create_index("t", "content").unwrap();
+        engine.create_index(None, "t", "content").unwrap();
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
@@ -12026,7 +12115,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (content TEXT)").unwrap();
-        engine.create_index("t", "content").unwrap();
+        engine.create_index(None, "t", "content").unwrap();
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
@@ -12057,7 +12146,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (content TEXT)").unwrap();
-        engine.create_index("t", "content").unwrap();
+        engine.create_index(None, "t", "content").unwrap();
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         engine.shutdown();
@@ -12076,7 +12165,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (content TEXT)").unwrap();
-        engine.create_index("t", "content").unwrap();
+        engine.create_index(None, "t", "content").unwrap();
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
@@ -12105,7 +12194,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (id INT4)").unwrap();
-        engine.create_index("t", "id").unwrap();
+        engine.create_index(None, "t", "id").unwrap();
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         delete_am_row_for_test(&engine, INVERTED_AM_OID);
@@ -12122,7 +12211,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (content TEXT)").unwrap();
-        engine.create_index("t", "content").unwrap();
+        engine.create_index(None, "t", "content").unwrap();
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
@@ -12140,7 +12229,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (id INT4)").unwrap();
-        engine.create_index("t", "id").unwrap();
+        engine.create_index(None, "t", "id").unwrap();
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         engine.shutdown();
@@ -12159,7 +12248,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (content TEXT)").unwrap();
-        engine.create_index("t", "content").unwrap();
+        engine.create_index(None, "t", "content").unwrap();
         engine
             .insert("t", &[Some(Datum::Text("before".to_string()))])
             .unwrap();

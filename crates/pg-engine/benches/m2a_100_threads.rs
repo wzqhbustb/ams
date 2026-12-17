@@ -51,15 +51,18 @@ fn setup() -> Fixture {
     let engine = Arc::new(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap());
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "name".to_string(),
                     col_type: ColumnType::Text,
+                    ..Default::default()
                 },
             ],
         )

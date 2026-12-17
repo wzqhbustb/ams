@@ -1066,6 +1066,7 @@ mod tests {
                 columns: vec![crate::engine::ColumnDef {
                     name: "value".to_string(),
                     col_type,
+                    ..Default::default()
                 }],
                 defaults: vec![None],
                 toast: None,
@@ -1101,10 +1102,12 @@ mod tests {
                 crate::engine::ColumnDef {
                     name: "payload".to_string(),
                     col_type: ColumnType::Jsonb,
+                    ..Default::default()
                 },
                 crate::engine::ColumnDef {
                     name: "content".to_string(),
                     col_type: ColumnType::Text,
+                    ..Default::default()
                 },
             ],
             defaults: vec![None, None],

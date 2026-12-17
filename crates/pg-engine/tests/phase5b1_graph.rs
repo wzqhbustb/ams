@@ -170,11 +170,11 @@ fn graph_dml_and_reopen_preserve_items_indexes_and_sequence() {
     ));
     let internal_table = graph_table(&engine);
     assert!(matches!(
-        engine.create_index(&internal_table, "id"),
+        engine.create_index(None, &internal_table, "id"),
         Err(EngineError::Unsupported(_))
     ));
     assert!(matches!(
-        engine.drop_table(&internal_table),
+        engine.drop_table(None, &internal_table),
         Err(EngineError::Unsupported(_))
     ));
     assert_eq!(
@@ -1079,7 +1079,7 @@ fn drop_graph_forgets_gc_and_removes_all_lifecycle_state() {
         );
     }
     engine
-        .create_sequence(&format!("__graph_{oid}_edges"))
+        .create_sequence(None, &format!("__graph_{oid}_edges"))
         .unwrap();
 
     assert!(matches!(

@@ -225,6 +225,7 @@ impl Engine {
                     .map(|(name, col_type)| crate::ColumnDef {
                         name: name.to_string(),
                         col_type,
+                        ..Default::default()
                     })
                     .collect::<Vec<_>>();
                 let (first_page, toast) = self.create_table_inner(

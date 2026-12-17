@@ -74,6 +74,7 @@ fn build_prefix() -> (
     let engine = Engine::open(&dir, EngineConfig::new(&dir)).unwrap();
     let (oid, meta) = engine
         .create_hnsw_index(
+            None,
             HnswParams::default(),
             DIM,
             Metric::L2,

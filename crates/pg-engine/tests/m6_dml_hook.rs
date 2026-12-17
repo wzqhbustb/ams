@@ -18,19 +18,22 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         },
         ColumnDef {
             name: "v".to_string(),
             col_type: ColumnType::vector(DIM as u32).unwrap(),
+            ..Default::default()
         },
     ]
 }
 
 fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -286,9 +289,10 @@ fn insert_commit_keeps_the_node_live() {
 fn create_index_on_nonempty_table_refused() {
     let tmp = TempDir::new().unwrap();
     let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     insert(&engine, 1, Some(vec![1.0, 2.0, 3.0]));
     let r = engine.create_hnsw_index_on(
+        None,
         "t",
         "v",
         HnswParams::default(),
@@ -313,21 +317,25 @@ fn second_hnsw_index_on_same_table_refused() {
     // column, so only the table-level arm can fire.
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::vector(DIM as u32).unwrap(),
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "w".to_string(),
                     col_type: ColumnType::vector(DIM as u32).unwrap(),
+                    ..Default::default()
                 },
             ],
         )
         .unwrap();
     engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -338,6 +346,7 @@ fn second_hnsw_index_on_same_table_refused() {
         )
         .unwrap();
     let r = engine.create_hnsw_index_on(
+        None,
         "t",
         "w",
         HnswParams::default(),

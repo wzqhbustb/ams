@@ -72,7 +72,7 @@ fn indexed_table_concurrent_dml_aborts_and_checkpoints() {
     let tmp = TempDir::new().unwrap();
     let engine = Arc::new(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap());
     engine.exec(None, "CREATE TABLE t (id INT, v INT)").unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     // Committed pre-existing rows (the M3 delete-abort thread's targets).
     for i in 0..preloaded as i32 {
         engine

@@ -15,6 +15,7 @@ const DIM: u16 = 64;
 fn create(engine: &Engine) -> (pg_storage::types::Oid, PageId) {
     engine
         .create_hnsw_index(
+            None,
             HnswParams::default(),
             DIM,
             Metric::L2,
