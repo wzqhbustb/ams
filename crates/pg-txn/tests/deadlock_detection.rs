@@ -507,7 +507,10 @@ fn test_shared_victim_double_ring() {
     const T_A: Oid = Oid(50_000);
     const T_B: Oid = Oid(50_001);
     const T_C: Oid = Oid(50_002);
-    let rig = rig(Duration::from_millis(10));
+    let mut rig = rig(Duration::from_millis(10));
+    // Stop the detector until both rings are complete. Otherwise its first
+    // tick can interrupt C before the test observes C's table-lock queue.
+    rig.detector.stop();
     let a = rig.mgr.begin_txn();
     let b = rig.mgr.begin_txn();
     let c = rig.mgr.begin_txn(); // youngest → shared victim of both rings
@@ -553,6 +556,12 @@ fn test_shared_victim_double_ring() {
     // directly; the detector reads only the registry). NOW both rings are
     // complete, sharing victim C.
     rig.mgr.register_row_wait(c, b);
+    rig.detector = DeadlockDetector::start(
+        Arc::clone(&rig.mgr),
+        Arc::clone(&rig.lm),
+        Arc::clone(&rig.victims),
+        Duration::from_millis(10),
+    );
 
     // While C is blocked: only C may ever be marked, never A or B.
     let deadline = Instant::now() + Duration::from_secs(15);

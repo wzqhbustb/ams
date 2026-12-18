@@ -881,7 +881,7 @@ mod tests {
             .exec(None, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
             .unwrap();
         if with_index {
-            engine.create_index("t", "id").unwrap();
+            engine.create_index(None, "t", "id").unwrap();
         }
         (tmp, engine)
     }
@@ -1122,7 +1122,7 @@ mod tests {
         let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
         engine.exec(None, "CREATE TABLE t (v TEXT)").unwrap();
         engine.exec(None, "INSERT INTO t VALUES ('a')").unwrap();
-        engine.create_index("t", "v").unwrap();
+        engine.create_index(None, "t", "v").unwrap();
         (tmp, engine)
     }
 
@@ -1324,21 +1324,24 @@ mod tests {
         let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
         engine
             .create_table(
+                None,
                 "t",
                 &[
                     crate::engine::ColumnDef {
                         name: "ID".to_string(),
                         col_type: ColumnType::Int8,
+                        ..Default::default()
                     },
                     crate::engine::ColumnDef {
                         name: "v".to_string(),
                         col_type: ColumnType::Text,
+                        ..Default::default()
                     },
                 ],
             )
             .unwrap();
         engine.exec(None, "INSERT INTO t VALUES (1, 'a')").unwrap();
-        engine.create_index("t", "ID").unwrap();
+        engine.create_index(None, "t", "ID").unwrap();
 
         let result = engine.exec(None, "SELECT * FROM t WHERE id = 1").unwrap();
         assert!(matches!(result, QueryResult::Rows { rows, .. } if rows.len() == 1));
@@ -1379,7 +1382,7 @@ mod tests {
         engine
             .exec(None, "INSERT INTO hook_t VALUES (1, 'a')")
             .unwrap();
-        engine.create_index("hook_t", "id").unwrap();
+        engine.create_index(None, "hook_t", "id").unwrap();
         let entry = engine.describe_table("hook_t").unwrap();
         let (snap, _guard) = engine
             .txn_manager()

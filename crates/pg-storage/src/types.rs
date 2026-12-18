@@ -123,6 +123,14 @@ impl TxnId {
     pub const FIRST: TxnId = TxnId(1);
 }
 
+/// XID reserved exclusively for bootstrap catalog tuples.
+pub const BOOTSTRAP_TXN_ID: TxnId = TxnId::FIRST;
+
+/// First XID that may be allocated to non-bootstrap work. Engine
+/// initialization may allocate several internal DDL transactions before the
+/// first user-visible `begin_txn`.
+pub const FIRST_NON_BOOTSTRAP_TXN_ID: TxnId = TxnId(BOOTSTRAP_TXN_ID.0 + 1);
+
 impl fmt::Display for TxnId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "TxnId({})", self.0)

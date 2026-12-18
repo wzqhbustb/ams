@@ -74,7 +74,7 @@ fn run() -> Result<(), String> {
             &format!("CREATE TABLE {table} (id INT8, payload TEXT)"),
         )?;
         engine
-            .create_index(table, "id")
+            .create_index(None, table, "id")
             .map_err(|error| error.to_string())?;
     }
 

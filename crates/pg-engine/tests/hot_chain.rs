@@ -32,7 +32,7 @@ fn open_with_indexed_row() -> (TempDir, Engine) {
     let engine = open(tmp.path());
     engine.exec(None, "CREATE TABLE t (k1 INT, v INT)").unwrap();
     engine.exec(None, "INSERT INTO t VALUES (1, 0)").unwrap();
-    engine.create_index("t", "k1").unwrap();
+    engine.create_index(None, "t", "k1").unwrap();
     (tmp, engine)
 }
 
@@ -151,7 +151,7 @@ fn create_index_over_hot_chains_then_delete_is_consistent() {
     }
     // An index on k1 exists BEFORE the HOT updates (so the updates skip
     // index maintenance and form real HOT chains).
-    engine.create_index("t", "k1").unwrap();
+    engine.create_index(None, "t", "k1").unwrap();
 
     // HOT-update every row (only the unindexed v changes), several times to
     // deepen the chains past trivial length.
@@ -169,7 +169,7 @@ fn create_index_over_hot_chains_then_delete_is_consistent() {
 
     // Bulk-load a SECOND index over the HOT chains (pre-H2 its entries
     // pointed at the chain tails).
-    engine.create_index("t", "k2").unwrap();
+    engine.create_index(None, "t", "k2").unwrap();
 
     // DELETE every row: retires (k1, root) from the first index and
     // (k2, root) from the second — pre-H2 the k2 delete walked
@@ -207,7 +207,7 @@ fn crash_recovery_uncommitted_hot_update_old_version_visible() {
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (k1 INT, v INT)").unwrap();
         engine.exec(None, "INSERT INTO t VALUES (1, 10)").unwrap();
-        engine.create_index("t", "k1").unwrap();
+        engine.create_index(None, "t", "k1").unwrap();
 
         let txn = engine.begin_txn().unwrap();
         // HOT update (v is not indexed), never committed.

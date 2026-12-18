@@ -33,6 +33,7 @@ fn create_register_reopen_open_roundtrip() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         let (oid, meta_page) = engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,
@@ -98,6 +99,7 @@ fn open_rejects_mismatch_and_warns_ef() {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
     let (_oid, meta_page) = engine
         .create_hnsw_index(
+            None,
             HnswParams::default(),
             DIM,
             Metric::L2,
@@ -147,6 +149,7 @@ fn hnsw_oids_do_not_collide_across_a_checkpointless_restart() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,
@@ -160,6 +163,7 @@ fn hnsw_oids_do_not_collide_across_a_checkpointless_restart() {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
     let (oid_b, meta_b) = engine
         .create_hnsw_index(
+            None,
             HnswParams::default(),
             DIM,
             Metric::L2,
@@ -211,6 +215,7 @@ fn hnsw_insert_survives_a_checkpointless_crash() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         let (oid, meta_page) = engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,
@@ -283,6 +288,7 @@ fn hnsw_search_is_bitwise_stable_across_a_crash() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         let (_oid, meta_page) = engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,

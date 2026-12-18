@@ -13,27 +13,33 @@ fn open(dir: &std::path::Path) -> Engine {
 fn create_items(engine: &Engine) {
     engine
         .create_table(
+            None,
             "items",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "big".to_string(),
                     col_type: ColumnType::Int8,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "score".to_string(),
                     col_type: ColumnType::Float8,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "name".to_string(),
                     col_type: ColumnType::Text,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::Vector(2),
+                    ..Default::default()
                 },
             ],
         )

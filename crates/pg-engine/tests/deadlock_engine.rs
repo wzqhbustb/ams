@@ -44,7 +44,7 @@ fn open_with_accounts() -> (TempDir, Arc<Engine>) {
     engine
         .exec(None, "INSERT INTO accounts VALUES (2, 20)")
         .unwrap();
-    engine.create_index("accounts", "id").unwrap();
+    engine.create_index(None, "accounts", "id").unwrap();
     (tmp, engine)
 }
 

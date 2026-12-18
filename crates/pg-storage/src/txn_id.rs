@@ -18,8 +18,8 @@ use crate::types::TxnId;
 ///
 /// Clones share the same underlying counter; [`alloc`](Self::alloc) is
 /// wait-free and safe to call from multiple threads concurrently. `0` is
-/// reserved for [`TxnId::INVALID`], so a fresh clock starts at
-/// [`TxnId::FIRST`].
+/// reserved for [`TxnId::INVALID`]; database startup passes the superblock's
+/// `next_txn_id` explicitly.
 #[derive(Debug, Clone)]
 pub struct TxnIdClock {
     next: Arc<AtomicU64>,
@@ -29,7 +29,8 @@ impl TxnIdClock {
     /// Create a clock whose next [`alloc`](Self::alloc) returns `start`.
     ///
     /// `start` is normally the superblock's `next_txn_id`; a brand-new
-    /// database seeds it with [`TxnId::FIRST`].
+    /// database seeds it with `TxnId(2)`, reserving [`TxnId::FIRST`] for
+    /// bootstrap tuples.
     pub fn new(start: TxnId) -> Self {
         Self {
             next: Arc::new(AtomicU64::new(start.0)),

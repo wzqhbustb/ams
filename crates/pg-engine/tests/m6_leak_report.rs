@@ -16,21 +16,25 @@ fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::vector(u32::from(DIM)).unwrap(),
+                    ..Default::default()
                 },
             ],
         )
         .unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -170,10 +174,12 @@ fn report_validates_threshold_and_missing_index() {
 
     engine
         .create_table(
+            None,
             "plain",
             &[ColumnDef {
                 name: "id".to_string(),
                 col_type: ColumnType::Int4,
+                ..Default::default()
             }],
         )
         .unwrap();

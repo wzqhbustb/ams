@@ -40,6 +40,7 @@ fn column(name: &str, col_type: ColumnType) -> ColumnDef {
     ColumnDef {
         name: name.to_string(),
         col_type,
+        ..Default::default()
     }
 }
 
@@ -265,6 +266,7 @@ fn crash_uncommitted_toast_row(dir: &Path, with_main_row: bool) {
     let engine = open(dir);
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -323,6 +325,7 @@ fn large_text_roundtrip_reopen_and_oid_progress() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -355,7 +358,7 @@ fn large_text_roundtrip_reopen_and_oid_progress() {
     assert_eq!(scan(&engine, "t").len(), 2);
 
     engine
-        .create_table("other", &[column("v", ColumnType::Text)])
+        .create_table(None, "other", &[column("v", ColumnType::Text)])
         .unwrap();
     let other_toast_oid = engine
         .describe_table("other")
@@ -373,7 +376,7 @@ fn multi_attribute_and_vector_overflow_roundtrip() {
     let text_columns: Vec<ColumnDef> = std::iter::once(column("id", ColumnType::Int8))
         .chain((0..5).map(|i| column(&format!("v{i}"), ColumnType::Text)))
         .collect();
-    engine.create_table("multi", &text_columns).unwrap();
+    engine.create_table(None, "multi", &text_columns).unwrap();
     let values: Vec<Value> = std::iter::once(Some(Datum::Int8(1)))
         .chain((0..5).map(|i| Some(Datum::Text(char::from(b'a' + i).to_string().repeat(1_800)))))
         .collect();
@@ -385,6 +388,7 @@ fn multi_attribute_and_vector_overflow_roundtrip() {
 
     engine
         .create_table(
+            None,
             "vectors",
             &[
                 column("id", ColumnType::Int8),
@@ -414,6 +418,7 @@ fn update_shares_unchanged_group_and_old_snapshot_pins_old_group() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -476,6 +481,7 @@ fn aborted_insert_chunks_are_reclaimed() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -507,6 +513,7 @@ fn duplicate_visible_chunk_is_corrupted() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -546,6 +553,7 @@ fn missing_chunk_is_corrupted() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -614,6 +622,7 @@ fn pre_toast_catalog_is_migrated_on_open_and_survives_reopen() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -656,6 +665,7 @@ fn deleted_group_waits_for_old_snapshot_before_reclaim() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -691,6 +701,7 @@ fn aborted_update_reclaims_only_the_new_group() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -726,6 +737,7 @@ fn bytea_multi_chunk_roundtrip_and_reopen() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -758,6 +770,7 @@ fn inline_vector_header_bits_survive_external_text() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -781,6 +794,7 @@ fn all_vector_columns_are_externalized_together_and_reopen() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -839,6 +853,7 @@ fn toast_registration_failure_aborts_table_and_allows_retry() {
 
     let error = engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -857,6 +872,7 @@ fn toast_registration_failure_aborts_table_and_allows_retry() {
     assert!(engine.describe_table("t").is_none());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -882,6 +898,7 @@ fn inverted_superseded_toast_version_is_skipped_on_replay() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -927,6 +944,7 @@ fn inverted_inflight_toast_insert_and_abort_recover_cleanly() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -1017,6 +1035,7 @@ fn inverted_shared_toast_group_survives_non_hot_update() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -1033,7 +1052,7 @@ fn inverted_shared_toast_group_survives_non_hot_update() {
             ],
         )
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     engine
         .exec(
             None,
@@ -1066,6 +1085,7 @@ fn inverted_toast_corruption_stops_the_watermark() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -1121,6 +1141,7 @@ fn inverted_toast_delete_then_vacuum_still_stops_watermark() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -1182,6 +1203,7 @@ fn inverted_duplicate_ordering_and_oversized_chunks_stop_watermark() {
         let engine = open(tmp.path());
         engine
             .create_table(
+                None,
                 "t",
                 &[
                     column("id", ColumnType::Int8),
@@ -1228,6 +1250,7 @@ fn inverted_invalid_utf8_stops_watermark_before_publication() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -1299,6 +1322,7 @@ fn zero_length_values_still_require_their_empty_chunk() {
         let engine = open(tmp.path());
         engine
             .create_table(
+                None,
                 "t",
                 &[column("id", ColumnType::Int8), column("v", column_type)],
             )
@@ -1377,6 +1401,7 @@ fn create_table_commit_failure_leaves_no_table_and_allows_retry() {
     let _guard = arm_commit_failure();
     let error = engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),
@@ -1393,6 +1418,7 @@ fn create_table_commit_failure_leaves_no_table_and_allows_retry() {
     assert!(engine.describe_table("t").is_none());
     engine
         .create_table(
+            None,
             "t",
             &[
                 column("id", ColumnType::Int8),

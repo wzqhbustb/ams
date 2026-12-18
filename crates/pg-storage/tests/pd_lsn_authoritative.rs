@@ -67,13 +67,21 @@ fn test_pd_lsn_authoritative() {
         let _ = pool.new_page().unwrap();
     }
 
-    // Simulate a checkpoint: the next modification must write an FPI.
+    // Simulate a checkpoint: the next modification must write an FPI. A new
+    // WAL starts with synced_lsn = INVALID until the worker's first flush;
+    // make the checkpoint boundary valid deterministically instead of racing
+    // that background worker (the FPI gate rejects an INVALID checkpoint).
+    wal.flush().unwrap();
     pool.set_checkpoint_lsn(wal.synced_lsn());
 
     let (pd_in_memory, fpi_lsn) = {
         let mut guard = pool.pin_mut(page_id).unwrap();
         guard.page_mut()[PAGE_HEADER_SIZE] = 0x43;
         let pd = page_pd_lsn(guard.page());
+        // `pin_mut` appends the FPI, but the WAL writer is allowed to keep it
+        // buffered. Flush before reading the log back or this assertion is
+        // timing-dependent.
+        wal.flush().unwrap();
         let fpi = newest_fpi_lsn(tmp.path(), cfg.wal_segment_size, page_id)
             .expect("pin_mut must have written an FPI for the page");
         (pd, fpi)

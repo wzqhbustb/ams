@@ -2873,6 +2873,7 @@ dependencies = [
  "pg-am-hnsw",
  "pg-am-inverted",
  "pg-catalog",
+ "pg-engine",
  "pg-storage",
  "pg-txn",
  "serde",

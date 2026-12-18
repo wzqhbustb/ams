@@ -41,7 +41,7 @@ fn create_indexed(engine: &Engine) {
     engine
         .exec(None, "CREATE TABLE t (k INT, v INT, pad TEXT)")
         .unwrap();
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
 }
 
 fn insert_row(engine: &Engine, k: i32, v: i32, pad_len: usize) -> Tid {

@@ -299,7 +299,7 @@ fn m2c_deadlock_injection_stress() {
             .unwrap();
     }
     preload.commit().unwrap();
-    engine.create_index("dlock", "id").unwrap();
+    engine.create_index(None, "dlock", "id").unwrap();
 
     let mut cycles = 0u64;
     let mut controls = 0u64;

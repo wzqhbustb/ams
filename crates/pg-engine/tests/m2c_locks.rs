@@ -399,7 +399,7 @@ fn drop_table_blocks_on_reader_then_select_fails() {
     run_blocked_then(
         "DROP TABLE vs in-flight AccessShare reader",
         Duration::from_millis(300),
-        move || engine2.drop_table("counter"),
+        move || engine2.drop_table(None, "counter"),
         move || reader.commit().unwrap(),
     );
 
@@ -428,7 +428,7 @@ fn create_index_exclusive_blocks_on_writer() {
     run_blocked_then(
         "CREATE INDEX vs in-flight RowExclusive writer",
         Duration::from_millis(300),
-        move || engine2.create_index("counter", "id").map(|_| ()),
+        move || engine2.create_index(None, "counter", "id").map(|_| ()),
         move || writer.commit().unwrap(),
     );
 
@@ -535,7 +535,7 @@ fn drop_table_vs_insert_resolution_race_fails_cleanly() {
     let engine2 = Arc::clone(&engine);
     let (drop_tx, drop_rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = drop_tx.send(engine2.drop_table("counter"));
+        let _ = drop_tx.send(engine2.drop_table(None, "counter"));
     });
     wait_until("DROP's AccessExclusive queued", || {
         engine

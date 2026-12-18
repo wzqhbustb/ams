@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
 # M4 Stage D dataset fetcher (coding plan Stage D "数据集工具链" row).
 #
-# D-1 DECISION PENDING (2026-09-03, Stage D round 1): the coding plan's first
-# Stage D task — ftp reachability from GitHub Actions runners for
-# ftp.irisa.fr — has not been executed yet (this host has no working ftp
-# either; the D-1 runner test is handled by the main orchestrator). This
-# script is therefore deliberately scheme-agnostic: the defaults below are
-# the official ftp URLs, and every dataset can be redirected to any
-# http(s)/ftp mirror via an environment override. Once D-1 lands (plan 1:
-# ftp direct + actions/cache; plan 2: self-hosted GitHub release), backfill
-# the default URLs here and record the conclusion in
-# docs/phase2-m4-benchmarks.md.
+# D-1 outcome for siftsmall (2026-12-15): the official FTP endpoint did not
+# provide the pinned archive reliably on GitHub Actions, so the default is the
+# Hugging Face HTTPS mirror verified by SIFTSMALL_SHA256 below.
+# sift/gist retain their official FTP defaults pending their own mirror/digest
+# decisions. Every dataset remains scheme-agnostic and can be redirected to
+# any http(s)/ftp mirror via its environment override.
 #
 # Usage:
 #   scripts/fetch_datasets.sh siftsmall|sift|gist|all
@@ -91,7 +87,9 @@ SIFTSMALL_SHA256="987b526d24e749082ba27ee8068003836eb17a61b34f09b4db865750f8a434
 
 default_url() {
     case "$1" in
-        siftsmall) echo "ftp://ftp.irisa.fr/local/texmex/corpus/siftsmall.tar.gz" ;;
+        # The official FTP host is unreachable in some CI environments. This
+        # mirror serves the archive pinned by SIFTSMALL_SHA256.
+        siftsmall) echo "https://huggingface.co/datasets/vecdata/siftsmall/resolve/main/siftsmall.tar.gz" ;;
         sift)      echo "ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz" ;;
         gist)      echo "ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz" ;;
         *) return 1 ;;

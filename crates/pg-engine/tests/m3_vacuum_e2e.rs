@@ -147,7 +147,9 @@ fn page_count(engine: &Engine, table: &str) -> usize {
 
 /// Allocator high-water mark: the data file's page count proxy. Freelist
 /// reuse keeps this flat; without reuse every new page grows it.
-fn allocated_pages(engine: &Engine) -> u64 {
+///
+/// This is deliberately different from Phase E's allocated-and-not-free count.
+fn allocator_high_water(engine: &Engine) -> u64 {
     engine.storage().page_allocator().lock().next_page_id().0
 }
 
@@ -261,12 +263,12 @@ fn vacuum_all_dead_table_reclaims_and_reuses_pages() {
 
     // Re-insert the same volume: the freed pages and the compacted head
     // must absorb it WITHOUT growing the data file.
-    let hi_water = allocated_pages(&engine);
+    let hi_water = allocator_high_water(&engine);
     for i in 0..120 {
         insert_row(&engine, "t", 1000 + i, i, 200);
     }
     assert_eq!(
-        allocated_pages(&engine),
+        allocator_high_water(&engine),
         hi_water,
         "freelist reuse: no new page allocated"
     );
@@ -282,7 +284,7 @@ fn vacuum_hot_chains() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     create_kv(&engine, "t");
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
 
     // Row X: HOT-updated 3× (pad is unindexed and stays same-size, so the
     // new versions fit the same page), then deleted ⇒ the whole chain dies.
@@ -389,8 +391,8 @@ fn vacuum_multi_index_exact_counts() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     create_kv(&engine, "t");
-    engine.create_index("t", "k").unwrap();
-    engine.create_index("t", "v").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
+    engine.create_index(None, "t", "v").unwrap();
 
     // 10 rows: k unique and non-NULL in all; v NULL in 4 of them.
     let mut tids = Vec::new();
@@ -481,7 +483,7 @@ fn vacuum_failure_path_releases_locks() {
     // Drop queues FIRST (it is granted first when the holder commits).
     let dropper = {
         let engine = Arc::clone(&engine);
-        thread::spawn(move || engine.drop_table("t"))
+        thread::spawn(move || engine.drop_table(None, "t"))
     };
     assert!(
         poll_until(OBSERVE_DEADLINE, || {
@@ -808,8 +810,8 @@ fn vacuum_phase4_mid_failure_releases_and_next_pass_finishes() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     create_kv(&engine, "t");
-    engine.create_index("t", "k").unwrap();
-    engine.create_index("t", "v").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
+    engine.create_index(None, "t", "v").unwrap();
     let oid = table_oid(&engine, "t");
 
     // 10 committed rows, then deleted (their index entries are eagerly

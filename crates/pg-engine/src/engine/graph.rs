@@ -22,8 +22,7 @@ use pg_storage::types::{Oid, PageId, Tid, TxnId, PAGE_SIZE};
 use pg_txn::{LockMode, Snapshot};
 
 use crate::engine::{
-    column_types, relation_desc, tuple_header, Engine, IndexEntry, TableEntry, Value,
-    RELKIND_DROPPED,
+    column_types, relation_desc, Engine, IndexEntry, TableEntry, Value, RELKIND_DROPPED,
 };
 use crate::planner::AmKind;
 use crate::sequence::{sequence_class_row, SequenceManager, RELKIND_SEQUENCE};
@@ -196,25 +195,6 @@ impl Engine {
         let relation_name = graph_relation_name(graph_oid);
         let sequence_name = graph_sequence_name(graph_oid);
         let sequence_def = self.sequence_relation()?;
-        for (index_oid, kind) in index_oids.into_iter().zip(GRAPH_KEY_KINDS) {
-            self.ensure_graph_index_catalog_room(graph_oid, index_oid, kind)?;
-        }
-        for (def, row) in [
-            (&PG_CLASS, sequence_class_row(sequence_oid, &sequence_name)),
-            (
-                &sequence_def,
-                vec![
-                    Some(Datum::Int8(sequence_oid.0 as i64)),
-                    Some(Datum::Text(sequence_name.clone())),
-                    Some(Datum::Int8(0)),
-                ],
-            ),
-        ] {
-            let columns = def.column_types();
-            let tuple = pg_am_heap::tuple::encode_tuple(tuple_header(0), &columns, &row)?;
-            self.ensure_catalog_room(def, tuple.len())?;
-        }
-
         let created = RefCell::new(None);
         let result = self.auto_commit_with_hooks(
             |snap| {
@@ -225,6 +205,7 @@ impl Engine {
                     .map(|(name, col_type)| crate::ColumnDef {
                         name: name.to_string(),
                         col_type,
+                        ..Default::default()
                     })
                     .collect::<Vec<_>>();
                 let (first_page, toast) = self.create_table_inner(
@@ -1015,20 +996,6 @@ fn remove_graph_directory(data_dir: &Path, graph_oid: Oid) {
 }
 
 impl Engine {
-    fn ensure_graph_index_catalog_room(
-        &self,
-        graph_oid: Oid,
-        index_oid: Oid,
-        kind: GraphKeyKind,
-    ) -> Result<()> {
-        for (def, row) in graph_index_catalog_rows(graph_oid, index_oid, kind, PageId(0)) {
-            let columns = def.column_types();
-            let tuple = pg_am_heap::tuple::encode_tuple(tuple_header(0), &columns, &row)?;
-            self.ensure_catalog_room(def, tuple.len())?;
-        }
-        Ok(())
-    }
-
     fn create_graph_index_catalog_rows(
         &self,
         snap: &Snapshot,

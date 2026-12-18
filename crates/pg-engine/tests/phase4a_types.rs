@@ -13,15 +13,18 @@ fn float8_columns_roundtrip_through_catalog_and_reopen() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "measurements",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "distance".to_string(),
                     col_type: ColumnType::Float8,
+                    ..Default::default()
                 },
             ],
         )
@@ -84,15 +87,18 @@ fn float8_nan_sorts_last_asc_and_first_desc() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "score".to_string(),
                     col_type: ColumnType::Float8,
+                    ..Default::default()
                 },
             ],
         )
@@ -120,15 +126,18 @@ fn float8_equality_predicate_matches_nan_zero_and_infinity() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "score".to_string(),
                     col_type: ColumnType::Float8,
+                    ..Default::default()
                 },
             ],
         )

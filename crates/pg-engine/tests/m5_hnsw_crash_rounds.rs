@@ -178,6 +178,7 @@ fn run_child(data_dir: &Path, seed: u64) -> ! {
 
     let (oid, meta_page) = engine
         .create_hnsw_index(
+            None,
             HnswParams::default(),
             DIM,
             Metric::L2,
