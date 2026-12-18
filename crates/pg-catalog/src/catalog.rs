@@ -1,7 +1,7 @@
 //! In-memory catalog snapshot (tech-selection §五).
 //!
 //! [`Catalog::open`] bootstraps the system tables if needed
-//! ([`crate::bootstrap`]), then reads them back from their fixed first pages
+//! ([`crate::bootstrap`]), then reads them back along their heap page chains
 //! into plain in-memory structures and offers read-only queries. It also owns
 //! the [`OidAllocator`]: the allocator is loaded with the corrected starting
 //! OID and wired into the checkpoint coordinator so `next_oid` is persisted
@@ -18,11 +18,14 @@ use std::collections::BTreeMap;
 use pg_am_heap::tuple::{decode_tuple, Datum};
 use pg_am_heap::SlottedPage;
 use pg_storage::engine::StorageEngine;
-use pg_storage::types::{Oid, PageId, PAGE_SIZE};
+use pg_storage::types::{Oid, PageId, TxnId, PAGE_SIZE};
+use pg_txn::{is_visible, ClogAccessor, Snapshot};
 
 use crate::bootstrap;
 use crate::oid::OidAllocator;
-use crate::system_tables::{SystemTableDef, PG_AM, PG_ATTRIBUTE, PG_CLASS, PG_RELPAGES, PG_TYPE};
+use crate::system_tables::{
+    SystemTableDef, LAST_SYSTEM_PAGE, PG_AM, PG_ATTRIBUTE, PG_CLASS, PG_RELPAGES, PG_TYPE,
+};
 use crate::{CatalogError, Result, TableOid, TypeOid};
 
 /// A row of `pg_class`: one relation.
@@ -112,6 +115,18 @@ pub struct Catalog {
     bootstrapped: bool,
 }
 
+/// Raw catalog rows read through one opening snapshot, plus the separate
+/// physical rows needed only for OID high-water correction.
+struct CatalogRows {
+    relations: Vec<RelationRow>,
+    attributes: BTreeMap<TableOid, Vec<AttributeRow>>,
+    types: Vec<TypeRow>,
+    access_methods: Vec<AmRow>,
+    relpages: Vec<RelpagesRow>,
+    oid_relations: Vec<RelationRow>,
+    oid_relpages: Vec<RelpagesRow>,
+}
+
 impl Catalog {
     /// Open the catalog on a storage engine, bootstrapping it first if the
     /// data directory is empty (or holds a crashed half-state).
@@ -121,7 +136,7 @@ impl Catalog {
     /// — the startup correction required by the coding plan's next_oid
     /// rollback-window warning — and registered with the checkpoint
     /// coordinator so every checkpoint persists the current value into the
-    /// v2 superblock.
+    /// current superblock.
     ///
     /// # Self-healing on corrupted content
     ///
@@ -144,16 +159,37 @@ impl Catalog {
     ///   decodable user row turns the failure into a hard error that
     ///   preserves the data directory for manual recovery (M2b replaces this
     ///   with catalog WAL replay).
-    pub fn open(engine: &StorageEngine) -> Result<Self> {
-        let bootstrapped = bootstrap::bootstrap_if_needed(engine)?;
+    pub fn open(
+        engine: &StorageEngine,
+        snapshot: &Snapshot,
+        clog: &dyn ClogAccessor,
+    ) -> Result<Self> {
+        engine.clog().set_state(
+            crate::bootstrap::BOOTSTRAP_XID,
+            pg_storage::clog::TxnState::Committed,
+        );
+        let bootstrapped = bootstrap::bootstrap_if_needed(engine, snapshot, clog)?;
 
-        match Self::read_validated(engine) {
+        let result = Self::read_rows(engine, snapshot, clog).and_then(|rows| {
+            // Stage 2 installs DDL-manifest recovery HERE, after the catalog
+            // rows are readable but before validation and self-healing.
+            Self::validate_rows(engine, rows)
+        });
+        match result {
             Ok(mut catalog) => {
                 catalog.bootstrapped = bootstrapped;
                 Ok(catalog)
             }
             Err(first_err) => {
-                if user_ddl_present(engine) {
+                let user_ddl_present =
+                    committed_user_ddl_present(engine, snapshot, clog).map_err(|gate_error| {
+                        CatalogError::Corrupted(format!(
+                            "catalog corruption ({first_err}); user DDL rows exist or cannot \
+                             be ruled out ({gate_error}); refusing to open to preserve the \
+                             data directory"
+                        ))
+                    })?;
+                if user_ddl_present {
                     return Err(CatalogError::Corrupted(format!(
                         "catalog corruption ({first_err}); user DDL rows exist, \
                          so force_rebootstrap would orphan every user table — \
@@ -166,22 +202,45 @@ impl Catalog {
                     "catalog content failed validation; rewriting bootstrap content and retrying"
                 );
                 bootstrap::force_rebootstrap(engine)?;
-                let mut catalog = Self::read_validated(engine)?;
+                let rows = Self::read_rows(engine, snapshot, clog)?;
+                let mut catalog = Self::validate_rows(engine, rows)?;
                 catalog.bootstrapped = true;
                 Ok(catalog)
             }
         }
     }
 
-    /// Read the system tables back and validate the snapshot against the
-    /// fixed bootstrap content.
-    fn read_validated(engine: &StorageEngine) -> Result<Self> {
-        let relations = read_relations(engine)?;
-        let attributes = read_attributes(engine)?;
-        let types = read_types(engine)?;
-        let access_methods = read_access_methods(engine)?;
-        let relpages = read_relpages(engine)?;
+    /// Read all catalog inputs through one snapshot. OID correction has a
+    /// deliberately separate physical view so aborted and in-flight DDL still
+    /// prevents OID reuse.
+    fn read_rows(
+        engine: &StorageEngine,
+        snapshot: &Snapshot,
+        clog: &dyn ClogAccessor,
+    ) -> Result<CatalogRows> {
+        Ok(CatalogRows {
+            relations: read_relations(engine, Some(snapshot), clog)?,
+            attributes: read_attributes(engine, snapshot, clog)?,
+            types: read_types(engine, snapshot, clog)?,
+            access_methods: read_access_methods(engine, snapshot, clog)?,
+            relpages: read_relpages(engine, Some(snapshot), clog)?,
+            oid_relations: read_relations(engine, None, clog)?,
+            oid_relpages: read_relpages(engine, None, clog)?,
+        })
+    }
 
+    /// Validate the fixed bootstrap content and install the corrected OID
+    /// allocator. Stage 2's manifest recovery runs before this step.
+    fn validate_rows(engine: &StorageEngine, rows: CatalogRows) -> Result<Self> {
+        let CatalogRows {
+            relations,
+            attributes,
+            types,
+            access_methods,
+            relpages,
+            oid_relations,
+            oid_relpages,
+        } = rows;
         validate_content(&relations, &attributes, &types, &access_methods)?;
 
         // Startup correction for the next_oid crash-rollback window (see
@@ -205,15 +264,15 @@ impl Catalog {
         // (`Oid.0 as i64` goes negative, engine.rs:1370), and
         // `OidCounter::alloc` wraps silently at u64::MAX
         // (pg-storage/src/oid.rs:32).
-        check_relpages_oid_bounds(&relpages)?;
-        let max_in_use = relations
+        check_relpages_oid_bounds(&oid_relpages)?;
+        let max_in_use = oid_relations
             .iter()
             .map(|r| r.oid.raw())
             // Stage D: hidden TOAST relations have no pg_class/relpages row
             // of their own. Their OID survives only in the MAIN row's
             // reltoastrelid, which must therefore join the startup correction
             // or a no-checkpoint reopen could reissue the hidden OID.
-            .chain(relations.iter().map(|r| r.toastrelid))
+            .chain(oid_relations.iter().map(|r| r.toastrelid))
             .chain(types.iter().map(|t| t.oid.raw()))
             .chain(access_methods.iter().map(|a| a.oid))
             // 2026-09-17, Stage B review round 3 P1: the HNSW minimal
@@ -226,7 +285,7 @@ impl Catalog {
             // same OID to the next HNSW index, making the second index
             // unreachable by OID (reproduced live: two creates across a
             // reopen both got Oid(16384)).
-            .chain(relpages.iter().map(|r| r.rel_oid.raw()))
+            .chain(oid_relpages.iter().map(|r| r.rel_oid.raw()))
             .max()
             .map(|m| Oid(m.0.saturating_add(1)));
         let start = [Some(engine.next_oid()), max_in_use, Some(Oid::FIRST_USER)]
@@ -421,23 +480,130 @@ fn validate_content(
     Ok(())
 }
 
-/// Read all live tuples of a system table's first page and decode them with
-/// the hardcoded schema.
-fn read_tuples(engine: &StorageEngine, def: &SystemTableDef) -> Result<Vec<Vec<Option<Datum>>>> {
-    let guard = engine.buffer_pool().pin(def.first_page)?;
-    let page: &[u8; PAGE_SIZE] = guard
-        .page()
-        .try_into()
-        .expect("buffer pool pages are PAGE_SIZE bytes");
+struct TupleRead {
+    rows: Vec<Vec<Option<Datum>>>,
+    error: Option<CatalogError>,
+}
+
+/// Read all tuples of a system table along its heap page chain, using the
+/// supplied snapshot's visibility rules.
+fn read_tuples(
+    engine: &StorageEngine,
+    def: &SystemTableDef,
+    snapshot: &Snapshot,
+    clog: &dyn ClogAccessor,
+) -> Result<Vec<Vec<Option<Datum>>>> {
+    Ok(read_tuples_with_visibility(engine, def, Some(snapshot), clog, false)?.rows)
+}
+
+/// `None` reads physical rows for OID correction; `Some` applies MVCC. When
+/// `allow_partial` is true, a chain or tuple-decode error returns the readable
+/// prefix instead of discarding evidence needed by the rebootstrap safety gate.
+fn read_tuples_with_visibility(
+    engine: &StorageEngine,
+    def: &SystemTableDef,
+    snapshot: Option<&Snapshot>,
+    clog: &dyn ClogAccessor,
+    allow_partial: bool,
+) -> Result<TupleRead> {
     let columns = def.column_types();
     let mut rows = Vec::new();
-    for slot in 0..SlottedPage::slot_count(page) {
-        if let Some(bytes) = SlottedPage::tuple(page, slot as u16)? {
-            let (_header, values) = decode_tuple(bytes, &columns)?;
-            rows.push(values);
+    let mut read_error = None;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut current = def.first_page;
+    'chain: loop {
+        if !visited.insert(current) {
+            let error = CatalogError::Corrupted(format!(
+                "{}: cycle in heap page chain at page {current}",
+                def.name
+            ));
+            if allow_partial {
+                read_error = Some(error);
+                break 'chain;
+            }
+            return Err(error);
         }
+        let guard = match engine.buffer_pool().pin(current) {
+            Ok(guard) => guard,
+            Err(error) => {
+                if allow_partial {
+                    read_error = Some(error.into());
+                    break 'chain;
+                }
+                return Err(error.into());
+            }
+        };
+        let page: &[u8; PAGE_SIZE] = guard
+            .page()
+            .try_into()
+            .expect("buffer pool pages are PAGE_SIZE bytes");
+        // A freshly allocated, never-initialized page is an empty chain tail,
+        // not corruption. Bootstrap relies on this before it writes the fixed
+        // system rows for the first time.
+        if SlottedPage::header(page).pd_upper == 0 {
+            break;
+        }
+        for slot in 0..SlottedPage::slot_count(page) {
+            let bytes = match SlottedPage::tuple(page, slot as u16) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(error) => {
+                    if allow_partial {
+                        read_error = Some(error.into());
+                        break 'chain;
+                    }
+                    return Err(error.into());
+                }
+            };
+            let (header, values) = match decode_tuple(bytes, &columns) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    if allow_partial {
+                        read_error = Some(error.into());
+                        break 'chain;
+                    }
+                    return Err(error.into());
+                }
+            };
+            let xmax = if header.t_infomask & pg_am_heap::tuple::HEAP_XMAX_LOCK_ONLY != 0 {
+                TxnId::INVALID
+            } else {
+                header.t_xmax
+            };
+            if snapshot.is_none_or(|snapshot| {
+                is_visible(header.t_xmin, xmax, header.t_cid, snapshot, clog)
+            }) {
+                rows.push(values);
+            }
+        }
+        let next = match SlottedPage::next_page(page) {
+            Ok(Some(next)) => next,
+            Ok(None) => break,
+            Err(error) => {
+                if allow_partial {
+                    read_error = Some(error.into());
+                    break 'chain;
+                }
+                return Err(error.into());
+            }
+        };
+        if next.0 >= engine.page_allocator().lock().next_page_id().0 {
+            let error = CatalogError::Corrupted(format!(
+                "{}: next page {next} is past the allocator high-water mark",
+                def.name
+            ));
+            if allow_partial {
+                read_error = Some(error);
+                break 'chain;
+            }
+            return Err(error);
+        }
+        current = next;
     }
-    Ok(rows)
+    Ok(TupleRead {
+        rows,
+        error: read_error,
+    })
 }
 
 /// Extract an `Int8` column value; anything else is catalog corruption.
@@ -470,56 +636,49 @@ fn text_col(row: &[Option<Datum>], idx: usize, table: &str, col: &str) -> Result
     }
 }
 
-/// Tolerantly scan `pg_class` / `pg_attribute` / `pg_rust_relpages` for any
-/// decodable row owned by a user relation (OID ≥ `FIRST_USER`).
+/// Return true when any visible, committed user-DDL row exists anywhere in
+/// `pg_class` / `pg_attribute` / `pg_rust_relpages` (OID ≥ `FIRST_USER`).
 ///
-/// Used by `Catalog::open`'s self-heal gate (see the `open` docs): a full
-/// rebootstrap is only allowed when the catalog is provably bootstrap-only.
-/// Slots that fail to decode are skipped with a warning — the corruption is
-/// what brought us here — while every *readable* row still counts, so a
-/// single undamaged system page is enough to detect existing user tables.
-pub(crate) fn user_ddl_present(engine: &StorageEngine) -> bool {
+/// Used by `Catalog::open`'s self-heal gate: a full rebootstrap is only
+/// allowed when the catalog is provably bootstrap-only. A chain-walk or tuple
+/// decode failure returns the readable prefix: user rows before the damage still veto the
+/// rewrite (for example, a sequence's lone `pg_class` entry), while proven
+/// bootstrap-only damage remains repairable.
+pub fn committed_user_ddl_present(
+    engine: &StorageEngine,
+    snapshot: &Snapshot,
+    clog: &dyn ClogAccessor,
+) -> Result<bool> {
     for def in [PG_CLASS, PG_ATTRIBUTE, PG_RELPAGES] {
-        let guard = match engine.buffer_pool().pin(def.first_page) {
-            Ok(g) => g,
-            Err(_) => continue,
-        };
-        let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
-        if SlottedPage::header(page).pd_upper == 0 {
-            continue;
+        let read = read_tuples_with_visibility(engine, &def, Some(snapshot), clog, true)?;
+        if read.rows.iter().any(|row| match row.first() {
+            Some(Some(Datum::Int8(v))) => *v >= Oid::FIRST_USER.0 as i64,
+            _ => false,
+        }) {
+            return Ok(true);
         }
-        let columns = def.column_types();
-        for slot in 0..SlottedPage::slot_count(page) as u16 {
-            let Ok(Some(bytes)) = SlottedPage::tuple(page, slot) else {
-                continue;
-            };
-            match decode_tuple(bytes, &columns) {
-                Ok((_header, values)) => {
-                    // All three tables carry the owner OID as the first Int8
-                    // column (pg_class.oid / pg_attribute.attrelid /
-                    // pg_rust_relpages.rel_oid).
-                    if let Some(Some(Datum::Int8(v))) = values.first() {
-                        if *v >= Oid::FIRST_USER.0 as i64 {
-                            return true;
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        table = def.name,
-                        slot,
-                        "user_ddl_present: skipping undecodable row"
-                    );
-                }
+        if let Some(error) = read.error {
+            // A damaged prefix proves nothing about rows beyond the damage.
+            // Rewrite only a pristine bootstrap; any evidence of real DDL
+            // makes the safe action an error rather than data loss.
+            let pristine = engine.next_oid() == Oid::FIRST_USER
+                && engine.page_allocator().lock().next_page_id().0 == LAST_SYSTEM_PAGE.0 + 1
+                && engine.txn_id_clock().current() == pg_storage::types::FIRST_NON_BOOTSTRAP_TXN_ID;
+            if !pristine {
+                return Err(error);
             }
         }
     }
-    false
+    Ok(false)
 }
 
-fn read_relations(engine: &StorageEngine) -> Result<Vec<RelationRow>> {
-    read_tuples(engine, &PG_CLASS)?
+fn read_relations(
+    engine: &StorageEngine,
+    snapshot: Option<&Snapshot>,
+    clog: &dyn ClogAccessor,
+) -> Result<Vec<RelationRow>> {
+    read_tuples_with_visibility(engine, &PG_CLASS, snapshot, clog, false)?
+        .rows
         .iter()
         .map(|row| {
             Ok(RelationRow {
@@ -542,9 +701,13 @@ fn read_relations(engine: &StorageEngine) -> Result<Vec<RelationRow>> {
         .collect()
 }
 
-fn read_attributes(engine: &StorageEngine) -> Result<BTreeMap<TableOid, Vec<AttributeRow>>> {
+fn read_attributes(
+    engine: &StorageEngine,
+    snapshot: &Snapshot,
+    clog: &dyn ClogAccessor,
+) -> Result<BTreeMap<TableOid, Vec<AttributeRow>>> {
     let mut map: BTreeMap<TableOid, Vec<AttributeRow>> = BTreeMap::new();
-    for row in read_tuples(engine, &PG_ATTRIBUTE)? {
+    for row in read_tuples(engine, &PG_ATTRIBUTE, snapshot, clog)? {
         let attr = AttributeRow {
             rel: TableOid::new(oid_of(
                 int8_col(&row, 0, "pg_attribute", "attrelid")?,
@@ -573,8 +736,12 @@ fn read_attributes(engine: &StorageEngine) -> Result<BTreeMap<TableOid, Vec<Attr
     Ok(map)
 }
 
-fn read_types(engine: &StorageEngine) -> Result<Vec<TypeRow>> {
-    read_tuples(engine, &PG_TYPE)?
+fn read_types(
+    engine: &StorageEngine,
+    snapshot: &Snapshot,
+    clog: &dyn ClogAccessor,
+) -> Result<Vec<TypeRow>> {
+    read_tuples(engine, &PG_TYPE, snapshot, clog)?
         .iter()
         .map(|row| {
             Ok(TypeRow {
@@ -590,8 +757,12 @@ fn read_types(engine: &StorageEngine) -> Result<Vec<TypeRow>> {
         .collect()
 }
 
-fn read_access_methods(engine: &StorageEngine) -> Result<Vec<AmRow>> {
-    read_tuples(engine, &PG_AM)?
+fn read_access_methods(
+    engine: &StorageEngine,
+    snapshot: &Snapshot,
+    clog: &dyn ClogAccessor,
+) -> Result<Vec<AmRow>> {
+    read_tuples(engine, &PG_AM, snapshot, clog)?
         .iter()
         .map(|row| {
             Ok(AmRow {
@@ -602,8 +773,13 @@ fn read_access_methods(engine: &StorageEngine) -> Result<Vec<AmRow>> {
         .collect()
 }
 
-fn read_relpages(engine: &StorageEngine) -> Result<Vec<RelpagesRow>> {
-    read_tuples(engine, &PG_RELPAGES)?
+fn read_relpages(
+    engine: &StorageEngine,
+    snapshot: Option<&Snapshot>,
+    clog: &dyn ClogAccessor,
+) -> Result<Vec<RelpagesRow>> {
+    read_tuples_with_visibility(engine, &PG_RELPAGES, snapshot, clog, false)?
+        .rows
         .iter()
         .map(|row| {
             Ok(RelpagesRow {

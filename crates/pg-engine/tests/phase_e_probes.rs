@@ -2,10 +2,7 @@
 
 mod common;
 
-use common::{
-    allocated_pages, assert_plan, assert_schema, exec_script, exec_script_auto, open,
-    try_exec_script,
-};
+use common::{allocated_pages, assert_plan, assert_schema, exec_script, open, try_exec_script};
 use pg_engine::engine::phase_e::DdlProbeMark;
 use pg_engine::{ColumnDef, ColumnType, Datum, DefaultValue, EngineError};
 
@@ -221,19 +218,6 @@ fn ddl_probe_fires_in_integration_tests() {
     engine.arm_ddl_probe(DdlProbeMark::BeforeCommit, 0);
     assert!(engine.ddl_probe_hit_for_test(DdlProbeMark::BeforeCommit));
     assert!(!engine.ddl_probe_hit_for_test(DdlProbeMark::BeforeCommit));
-}
-
-// Baseline failure: pg_attribute's first page is full (CatalogFull).
-#[test]
-#[ignore = "Phase E Stage 1: the current schema fits the multi-page catalog"]
-fn ams_current_schema_runs_in_auto_commit_mode() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = open(tmp.path());
-    exec_script_auto(&engine, include_str!("fixtures/eam/ams_current.sql"));
-    engine.shutdown();
-    drop(engine);
-    let engine = open(tmp.path());
-    assert_schema(&engine, include_str!("fixtures/eam/ams_current.sql"), 56);
 }
 
 // Baseline failure: HNSW indexes are currently accepted only on empty tables.

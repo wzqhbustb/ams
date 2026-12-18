@@ -2,7 +2,7 @@
 //!
 //! OIDs come from a global monotonically increasing 64-bit counter (no
 //! wraparound in practice, unlike PostgreSQL's 32-bit OID counter). The
-//! counter is persisted in the v2 superblock's `next_oid` field on every
+//! counter is persisted in the current superblock's `next_oid` field on every
 //! checkpoint (see `pg-storage`'s `CheckpointCoordinator::set_next_oid_source`).
 //!
 //! # Crash rollback window (coding-plan Stage H ⚠️)

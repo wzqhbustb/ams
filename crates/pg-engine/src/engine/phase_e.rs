@@ -402,6 +402,18 @@ impl Engine {
     pub fn arm_ddl_probe(&self, _mark: DdlProbeMark, _after: usize) {}
 }
 
+#[cfg(any(test, feature = "test-harness"))]
+impl Engine {
+    /// Invoke catalog compaction directly for the Stage 1 discriminating test.
+    #[doc(hidden)]
+    pub fn compact_catalog_relation_for_test(
+        &self,
+        def: &pg_catalog::system_tables::SystemTableDef,
+    ) -> Result<()> {
+        self.compact_catalog_relation(def)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

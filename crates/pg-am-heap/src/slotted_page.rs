@@ -54,8 +54,7 @@ use crate::line_pointer::{LinePointer, LpFlags, LINE_POINTER_SIZE};
 /// Layout: `[pd_special, pd_special+8)` = next page id (LE u64, 0 = none);
 /// `[pd_special+8, pd_special+16)` = reserved, always zero. All relations —
 /// user tables and system catalogs alike — use this geometry, so the chain
-/// machinery applies uniformly (system catalogs are single-page in practice,
-/// their next pointer stays 0).
+/// machinery applies uniformly (system catalogs may span multiple pages).
 pub const HEAP_SPECIAL_SIZE: usize = 16;
 
 /// Slotted-page operations on a raw heap page.

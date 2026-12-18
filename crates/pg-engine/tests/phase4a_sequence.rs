@@ -570,6 +570,10 @@ fn compaction_failure_is_retryable_without_duplicate_values() {
     engine.shutdown();
 }
 
+/// XID 1 discrimination: the injected failure aborts internal DDL after only
+/// part of its catalog rows exist. If real work is ever allowed to reuse the
+/// bootstrap XID, reopen marks that XID committed and resurrects the partial
+/// sequence catalog instead of rebuilding it correctly.
 #[test]
 fn internal_catalog_write_failure_retries_on_next_open() {
     let _serialization = SEQUENCE_HOOK_LOCK

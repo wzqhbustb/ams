@@ -16,6 +16,7 @@ use pg_storage::engine::StorageEngine;
 use pg_storage::page::set_page_pd_lsn;
 use pg_storage::types::{Oid, PageId, Tid, TxnId, PAGE_SIZE};
 use pg_storage::wal::record::WalRecord;
+use pg_txn::Snapshot;
 
 fn open_engine(dir: &std::path::Path) -> StorageEngine {
     let config = StorageConfig::new(dir);
@@ -62,7 +63,7 @@ fn insert_pg_class_row(engine: &StorageEngine, oid: Oid, name: &str) {
 fn test_bootstrap_from_empty_dir() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open_engine(tmp.path());
-    let catalog = Catalog::open(&engine).unwrap();
+    let catalog = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
 
     assert!(catalog.was_bootstrapped());
 
@@ -133,7 +134,7 @@ fn test_bootstrap_from_empty_dir() {
 fn test_catalog_self_describing() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open_engine(tmp.path());
-    let catalog = Catalog::open(&engine).unwrap();
+    let catalog = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
 
     // pg_class contains a row describing pg_class itself, and its relnatts
     // agrees with both the hardcoded schema and the pg_attribute content.
@@ -175,14 +176,16 @@ fn test_second_open_does_not_rebootstrap() {
 
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         assert!(catalog.was_bootstrapped());
         assert_eq!(catalog.relations().len(), 6);
     }
 
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         assert!(!catalog.was_bootstrapped());
         // Row counts did not double.
         assert_eq!(catalog.relations().len(), 6);
@@ -202,7 +205,8 @@ fn test_next_oid_persists_across_checkpoint() {
     const N: u64 = 10;
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         let first = catalog.oid_allocator().alloc();
         assert_eq!(first, Oid::FIRST_USER);
         for expected in 1..N {
@@ -216,7 +220,8 @@ fn test_next_oid_persists_across_checkpoint() {
 
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         // The allocator resumes past every OID handed out before the crash.
         assert_eq!(
             catalog.oid_allocator().current(),
@@ -233,7 +238,8 @@ fn test_crash_rollback_scans_catalog_oids() {
     let allocated;
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
 
         // Allocate an OID and write a catalog row carrying it.
         allocated = catalog.oid_allocator().alloc();
@@ -249,7 +255,8 @@ fn test_crash_rollback_scans_catalog_oids() {
 
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         assert!(!catalog.was_bootstrapped());
 
         // The row written before the "crash" survived.
@@ -284,7 +291,8 @@ fn test_half_state_recovery() {
     // the uninitialized pages and complete.
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         assert!(catalog.was_bootstrapped());
         assert_eq!(catalog.relations().len(), 6);
         assert_eq!(
@@ -301,7 +309,8 @@ fn test_half_state_recovery() {
     // A third open sees a fully valid catalog and does not re-bootstrap.
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         assert!(!catalog.was_bootstrapped());
         assert_eq!(catalog.relations().len(), 6);
         assert!(catalog.relation(PG_TYPE_OID).is_some());
@@ -344,12 +353,16 @@ fn corrupt_lp_array_triggers_rebootstrap() {
     let tmp = tempfile::TempDir::new().unwrap();
     {
         let engine = open_engine(tmp.path());
-        assert!(Catalog::open(&engine).unwrap().was_bootstrapped());
+        assert!(
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref())
+                .unwrap()
+                .was_bootstrapped()
+        );
     }
     corrupt_pg_class_page(tmp.path(), 32..52); // LP array of page 1
 
     let engine = open_engine(tmp.path());
-    let catalog = Catalog::open(&engine).unwrap();
+    let catalog = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
     assert!(
         catalog.was_bootstrapped(),
         "corruption must trigger a rewrite"
@@ -364,12 +377,16 @@ fn corrupt_tuple_payload_triggers_rebootstrap() {
     let tmp = tempfile::TempDir::new().unwrap();
     {
         let engine = open_engine(tmp.path());
-        assert!(Catalog::open(&engine).unwrap().was_bootstrapped());
+        assert!(
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref())
+                .unwrap()
+                .was_bootstrapped()
+        );
     }
     corrupt_pg_class_page(tmp.path(), 6000..PAGE_SIZE); // tuple region
 
     let engine = open_engine(tmp.path());
-    let catalog = Catalog::open(&engine).unwrap();
+    let catalog = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
     assert!(
         catalog.was_bootstrapped(),
         "corruption must trigger a rewrite"
@@ -407,7 +424,8 @@ fn test_partial_flush_half_state_triggers_rebootstrap() {
 
     {
         let engine = open_engine(tmp.path());
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         // The old page-1-only check would have skipped bootstrap here and
         // loaded zero attributes/types.
         assert!(catalog.was_bootstrapped());
@@ -471,7 +489,7 @@ fn test_relpages_api() {
     let engine = open_engine(tmp.path());
 
     // Freshly bootstrapped: the directory exists as a relation but holds no rows.
-    let catalog = Catalog::open(&engine).unwrap();
+    let catalog = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
     assert!(catalog.relation(PG_RELPAGES_OID).is_some());
     assert_eq!(catalog.relation(PG_RELPAGES_OID).unwrap().natts, 4);
     assert!(catalog.relpages().is_empty());
@@ -482,7 +500,7 @@ fn test_relpages_api() {
     insert_relpages_row(&engine, Oid(16_384), 7, 9, 3);
     insert_relpages_row(&engine, Oid(16_385), 10, 10, 1);
 
-    let catalog = Catalog::open(&engine).unwrap();
+    let catalog = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
     assert_eq!(catalog.relpages().len(), 2);
 
     let row = catalog.relpages_of(TableOid::new(Oid(16_384))).unwrap();
@@ -521,7 +539,8 @@ fn corruption_with_user_ddl_refuses_rebootstrap() {
     // 0 recycled), shut down cleanly.
     {
         let engine = StorageEngine::open(tmp.path(), &config).unwrap();
-        let catalog = Catalog::open(&engine).unwrap();
+        let catalog =
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
         assert!(catalog.was_bootstrapped());
         insert_pg_class_row(&engine, Oid(16_384), "t_user");
         for _ in 0..500 {
@@ -551,7 +570,7 @@ fn corruption_with_user_ddl_refuses_rebootstrap() {
 
     // Open must REFUSE (not wipe): user DDL exists.
     let engine = StorageEngine::open(tmp.path(), &config).unwrap();
-    let err = Catalog::open(&engine).unwrap_err();
+    let err = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap_err();
     assert!(
         matches!(err, CatalogError::Corrupted(ref msg) if msg.contains("user DDL")),
         "expected user-DDL refusal, got {err:?}"
@@ -586,7 +605,11 @@ fn header_corruption_with_user_ddl_refuses_rebootstrap() {
     // recycled so recovery cannot repair the corruption below), shut down.
     {
         let engine = StorageEngine::open(tmp.path(), &config).unwrap();
-        assert!(Catalog::open(&engine).unwrap().was_bootstrapped());
+        assert!(
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref())
+                .unwrap()
+                .was_bootstrapped()
+        );
         insert_pg_class_row(&engine, Oid(16_384), "t_user");
         for _ in 0..500 {
             drop(engine.buffer_pool().new_page().unwrap());
@@ -607,7 +630,7 @@ fn header_corruption_with_user_ddl_refuses_rebootstrap() {
 
     // Open must REFUSE at the bootstrap_if_needed level (not wipe).
     let engine = StorageEngine::open(tmp.path(), &config).unwrap();
-    let err = Catalog::open(&engine).unwrap_err();
+    let err = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap_err();
     assert!(
         matches!(err, CatalogError::Corrupted(ref msg) if msg.contains("user DDL")),
         "expected user-DDL refusal from bootstrap_if_needed, got {err:?}"
@@ -631,7 +654,11 @@ fn header_corruption_without_user_ddl_still_rebootstraps() {
     let tmp = tmp.path();
     {
         let engine = open_engine(tmp);
-        assert!(Catalog::open(&engine).unwrap().was_bootstrapped());
+        assert!(
+            Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref())
+                .unwrap()
+                .was_bootstrapped()
+        );
         engine.shutdown();
     }
 
@@ -643,7 +670,7 @@ fn header_corruption_without_user_ddl_still_rebootstraps() {
     }
 
     let engine = open_engine(tmp);
-    let catalog = Catalog::open(&engine).unwrap();
+    let catalog = Catalog::open(&engine, &Snapshot::everything(), engine.clog().as_ref()).unwrap();
     assert!(
         catalog.was_bootstrapped(),
         "bootstrap-only catalog must heal"

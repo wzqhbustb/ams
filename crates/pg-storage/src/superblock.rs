@@ -8,12 +8,12 @@
 //! with the highest valid `checkpoint_lsn` is considered active on recovery.
 //! This protects against torn writes during crash.
 //!
-//! # On-disk layout (v2, per 512-byte copy)
+//! # On-disk layout (v3, per 512-byte copy)
 //!
 //! | Offset  | Field           |
 //! |---------|-----------------|
 //! | 0..4    | magic "PGRS"    |
-//! | 4..8    | version (= 2)   |
+//! | 4..8    | version (= 3)   |
 //! | 8..12   | page_size       |
 //! | 12..16  | padding         |
 //! | 16..24  | checkpoint_lsn  |
@@ -24,20 +24,11 @@
 //! | 56..60  | crc32           |
 //! | 60..512 | reserved (zero) |
 //!
-//! # v1 → v2 migration
+//! # Version policy
 //!
-//! v1 had no `next_oid`; its `created_at` and `crc32` lived at 40..48 and
-//! 48..52. [`Superblock::read`] transparently migrates v1 copies: `next_oid`
-//! is initialized to [`Oid::FIRST_USER`], `created_at` is preserved, and the
-//! migrated v2 content is written back to both copies so the migration runs
-//! only once.
-//!
-//! **Scope limit**: this migrates *metadata only*. M1 (v1-era) data files
-//! are **not** supported from Stage D onward: their pages carry no `pd_lsn`
-//! in `page[0..8]`, so the buffer pool would read user data as the page LSN
-//! (a huge garbage value fails checkpoint/flush with `LsnNotAvailable`; a
-//! value ≥ checkpoint_lsn wrongly suppresses FPI protection). M1 databases
-//! were never released outside tests; recreate them instead of upgrading.
+//! Older layouts are rejected, not migrated. Export with the older version,
+//! then import into a fresh data directory. This avoids maintaining one-off
+//! migration code as the catalog layout evolves.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
@@ -49,19 +40,15 @@ use crate::error::{Result, StorageError};
 use crate::io::sync_dir;
 use crate::types::{Lsn, Oid, PageId, TxnId};
 
-/// Result of reading the superblock file: the decoded superblock, the offset
-/// of the active copy (0 or [`SUPERBLOCK_SIZE`]), and whether any valid copy
-/// was migrated from the v1 format.
-type ReadResult = (Superblock, usize, bool);
+/// Result of reading the superblock file: the decoded superblock and the
+/// offset of the active copy (0 or [`SUPERBLOCK_SIZE`]).
+type ReadResult = (Superblock, usize);
 
 /// Magic number for pg_rust superblocks: "PGRS" in little-endian.
 pub const SUPERBLOCK_MAGIC: u32 = 0x5047_5253;
 
 /// Current on-disk superblock format version.
-pub const SUPERBLOCK_VERSION: u32 = 2;
-
-/// Legacy v1 format (no `next_oid`); accepted on read and migrated to v2.
-pub const SUPERBLOCK_VERSION_V1: u32 = 1;
+pub const SUPERBLOCK_VERSION: u32 = 3;
 
 /// Size of a single superblock copy in bytes.
 pub const SUPERBLOCK_SIZE: usize = 512;
@@ -98,7 +85,7 @@ impl Superblock {
             page_size,
             checkpoint_lsn: Lsn::INVALID,
             next_page_id: PageId::FIRST,
-            next_txn_id: TxnId::FIRST,
+            next_txn_id: crate::types::FIRST_NON_BOOTSTRAP_TXN_ID,
             next_oid: Oid::FIRST_USER,
             created_at: now_nanos(),
         }
@@ -129,16 +116,10 @@ impl Superblock {
 
     /// Read the superblock file and return the most recent valid copy.
     ///
-    /// v1 copies are migrated transparently (see the module-level migration
-    /// note); the migrated v2 content is then written back to both copies so
-    /// the migration only runs once.
-    ///
-    /// If both copies are corrupted, returns an error.
+    /// If both copies are corrupted or use an unsupported version, returns an
+    /// error.
     pub fn read(path: &Path) -> Result<Self> {
-        let (sb, _offset, migrated) = read_with_offset(path)?;
-        if migrated {
-            write_both_copies(path, &sb)?;
-        }
+        let (sb, _offset) = read_with_offset(path)?;
         Ok(sb)
     }
 
@@ -148,7 +129,7 @@ impl Superblock {
     /// method so that the new copy is selected as active after a crash.
     pub fn write(&self, path: &Path) -> Result<()> {
         // Read the current active copy so we can write to the inactive one.
-        let (current, active_offset, _migrated) = match read_with_offset(path) {
+        let (current, active_offset) = match read_with_offset(path) {
             Ok(result) => result,
             Err(_) => {
                 // If we cannot read an existing superblock (e.g., partial
@@ -204,10 +185,9 @@ fn write_copy(file: &mut File, offset: usize, sb: &Superblock) -> Result<()> {
 /// Overwrite both copies with the same content.
 ///
 /// Used when the on-disk state cannot be trusted to contain a valid older
-/// copy (the [`Superblock::write`] fallback path) and when persisting a
-/// v1 → v2 migration. The copies are written sequentially; a crash between
-/// them leaves one valid older copy and one valid newer copy, either of
-/// which is sufficient for recovery.
+/// copy (the [`Superblock::write`] fallback path). The copies are written
+/// sequentially; a crash between them leaves one valid older copy and one
+/// valid newer copy, either of which is sufficient for recovery.
 fn write_both_copies(path: &Path, sb: &Superblock) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -219,9 +199,8 @@ fn write_both_copies(path: &Path, sb: &Superblock) -> Result<()> {
     Ok(())
 }
 
-/// Read the superblock file and return the active copy, its on-disk offset
-/// (0 or [`SUPERBLOCK_SIZE`]), and whether any valid copy was in the legacy
-/// v1 format (meaning a migration write-back is due).
+/// Read the superblock file and return the active copy and its on-disk
+/// offset (0 or [`SUPERBLOCK_SIZE`]).
 fn read_with_offset(path: &Path) -> Result<ReadResult> {
     let mut file = File::open(path).map_err(StorageError::Io)?;
     let mut buf = [0u8; SUPERBLOCK_FILE_SIZE];
@@ -231,25 +210,24 @@ fn read_with_offset(path: &Path) -> Result<ReadResult> {
     let copy_b = decode(&buf[SUPERBLOCK_SIZE..SUPERBLOCK_FILE_SIZE]);
 
     match (copy_a, copy_b) {
-        (Ok((a, migrated_a)), Ok((b, migrated_b))) => {
+        (Ok(a), Ok(b)) => {
             // Pick the copy with the higher checkpoint LSN. If equal,
             // prefer A for determinism.
-            let migrated = migrated_a || migrated_b;
             if b.checkpoint_lsn.0 > a.checkpoint_lsn.0 {
-                Ok((b, SUPERBLOCK_SIZE, migrated))
+                Ok((b, SUPERBLOCK_SIZE))
             } else {
-                Ok((a, 0, migrated))
+                Ok((a, 0))
             }
         }
-        (Ok((a, migrated_a)), Err(_)) => Ok((a, 0, migrated_a)),
-        (Err(_), Ok((b, migrated_b))) => Ok((b, SUPERBLOCK_SIZE, migrated_b)),
+        (Ok(a), Err(_)) => Ok((a, 0)),
+        (Err(_), Ok(b)) => Ok((b, SUPERBLOCK_SIZE)),
         (Err(a_err), Err(b_err)) => Err(StorageError::MetadataCorrupted(format!(
             "both copies are corrupted: copy A: {a_err}; copy B: {b_err}"
         ))),
     }
 }
 
-/// Encode a superblock in the current (v2) format.
+/// Encode a superblock in the current (v3) format.
 fn encode(sb: &Superblock, buf: &mut [u8; SUPERBLOCK_SIZE]) {
     debug_assert_eq!(sb.version, SUPERBLOCK_VERSION);
     buf[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
@@ -271,11 +249,9 @@ fn encode(sb: &Superblock, buf: &mut [u8; SUPERBLOCK_SIZE]) {
     buf[56..60].copy_from_slice(&checksum.to_le_bytes());
 }
 
-/// Decode a superblock copy, accepting both v1 and v2 layouts.
-///
-/// Returns the superblock (always upgraded to the v2 in-memory form) and
-/// whether the on-disk copy was in the legacy v1 format.
-fn decode(bytes: &[u8]) -> Result<(Superblock, bool)> {
+/// Decode a superblock copy in the current layout. Older layouts are
+/// rejected rather than migrated.
+fn decode(bytes: &[u8]) -> Result<Superblock> {
     if bytes.len() != SUPERBLOCK_SIZE {
         return Err(StorageError::MetadataCorrupted(
             "superblock copy has wrong size".to_string(),
@@ -291,15 +267,14 @@ fn decode(bytes: &[u8]) -> Result<(Superblock, bool)> {
 
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     match version {
-        SUPERBLOCK_VERSION => Ok((decode_v2(bytes)?, false)),
-        SUPERBLOCK_VERSION_V1 => Ok((decode_v1(bytes)?, true)),
+        SUPERBLOCK_VERSION => decode_current(bytes),
         _ => Err(StorageError::MetadataCorrupted(format!(
-            "unsupported version {version}"
+            "unsupported version {version}; use the older version to export, then import into a new data directory"
         ))),
     }
 }
 
-fn decode_v2(bytes: &[u8]) -> Result<Superblock> {
+fn decode_current(bytes: &[u8]) -> Result<Superblock> {
     let stored_checksum = u32::from_le_bytes(bytes[56..60].try_into().unwrap());
     let mut hasher = Hasher::new();
     hasher.update(&bytes[0..56]);
@@ -328,40 +303,6 @@ fn decode_v2(bytes: &[u8]) -> Result<Superblock> {
     })
 }
 
-/// Decode a legacy v1 copy and upgrade it to the v2 in-memory form.
-///
-/// v1 layout: `created_at` at 40..48, `crc32` at 48..52, no `next_oid`.
-/// The migrated superblock initializes `next_oid` to [`Oid::FIRST_USER`]:
-/// a database old enough to have a v1 superblock predates catalog objects,
-/// so no user OIDs have been handed out yet.
-fn decode_v1(bytes: &[u8]) -> Result<Superblock> {
-    let stored_checksum = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
-    let mut hasher = Hasher::new();
-    hasher.update(&bytes[0..48]);
-    hasher.update(&bytes[52..SUPERBLOCK_SIZE]);
-    if hasher.finalize() != stored_checksum {
-        return Err(StorageError::MetadataCorrupted(
-            "checksum mismatch (v1)".to_string(),
-        ));
-    }
-
-    let page_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let checkpoint_lsn = Lsn(u64::from_le_bytes(bytes[16..24].try_into().unwrap()));
-    let next_page_id = PageId(u64::from_le_bytes(bytes[24..32].try_into().unwrap()));
-    let next_txn_id = TxnId(u64::from_le_bytes(bytes[32..40].try_into().unwrap()));
-    let created_at = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
-
-    Ok(Superblock {
-        version: SUPERBLOCK_VERSION,
-        page_size,
-        checkpoint_lsn,
-        next_page_id,
-        next_txn_id,
-        next_oid: Oid::FIRST_USER,
-        created_at,
-    })
-}
-
 fn now_nanos() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -385,10 +326,11 @@ mod tests {
     }
 
     #[test]
-    fn fresh_superblock_is_v2_with_first_user_oid() {
+    fn fresh_superblock_is_current_with_first_user_oid() {
         let sb = Superblock::new(PAGE_SIZE as u32);
         assert_eq!(sb.version, SUPERBLOCK_VERSION);
-        assert_eq!(sb.version, 2);
+        assert_eq!(sb.version, 3);
+        assert_eq!(sb.next_txn_id, TxnId(2));
         assert_eq!(sb.next_oid, Oid::FIRST_USER);
     }
 

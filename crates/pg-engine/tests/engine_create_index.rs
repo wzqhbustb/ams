@@ -492,37 +492,28 @@ fn dml_on_a_hot_descendant_retires_the_chain_root_entry() {
     index.validate().unwrap();
 }
 
-/// P3-1: when a system catalog page is full, `create_index` must fail with
-/// `CatalogFull` from the pre-check — before running the heap scan and bulk
-/// load (the failure is cheap and leaves the table fully usable).
+/// Catalog rows may span pages: table/index creation continues after the
+/// first catalog page is full, and every object survives reopen.
 #[test]
-fn create_index_fails_fast_when_catalog_is_full() {
+fn create_index_succeeds_after_catalog_page_overflow() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    let mut hit = None;
-    for i in 0..500i64 {
+    for i in 0..200i64 {
         let name = format!("t{i}");
-        match engine.create_table(None, &name, &schema()) {
-            Ok(_) => {}
-            Err(EngineError::CatalogFull(_)) => {
-                hit = Some("create_table");
-                break;
-            }
-            Err(e) => panic!("unexpected create_table error: {e}"),
-        }
-        match engine.create_index(None, &name, "k") {
-            Ok(_) => {}
-            Err(EngineError::CatalogFull(_)) => {
-                hit = Some("create_index");
-                break;
-            }
-            Err(e) => panic!("unexpected create_index error: {e}"),
-        }
+        engine.create_table(None, &name, &schema()).unwrap();
+        engine.create_index(None, &name, "k").unwrap();
     }
-    let which = hit.expect("500 indexed tables must overflow a catalog page");
-    eprintln!("catalog full surfaced in {which}");
-    // The engine is still fully functional for reads.
-    assert!(!engine.indexes().is_empty());
+    assert_eq!(engine.indexes().len(), 200);
+    engine.shutdown();
+    drop(engine);
+
+    let engine = open(tmp.path());
+    for i in 0..200i64 {
+        let name = format!("t{i}");
+        assert!(engine.describe_table(&name).is_some(), "missing {name}");
+        engine.btree_index(&name, "k").unwrap().validate().unwrap();
+    }
+    assert_eq!(engine.indexes().len(), 200);
 }
 
 #[test]

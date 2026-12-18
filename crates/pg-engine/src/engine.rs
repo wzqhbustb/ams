@@ -70,15 +70,13 @@
 //!   allocator while the table still reads as live — a reused page under a
 //!   live chain head is corruption, so this order is never used.
 //!
-//! # System-catalog capacity (M2a limitation)
+//! # System-catalog capacity
 //!
-//! `Catalog::open` reads back only each system table's *first* page, so DDL
-//! must never let `pg_class` / `pg_attribute` / `pg_rust_relpages` overflow
-//! onto a second chain page — the overflow rows would vanish after a reopen.
-//! Every catalog insert/update pre-checks the first page's free space and
-//! fails with [`EngineError::CatalogFull`] instead of silently overflowing
-//! (M2a expects the single page to be ample: a `pg_class` row is ~100
-//! bytes).
+//! `Catalog::open` follows every system table's heap page chain through the
+//! opening snapshot. Catalog writes synchronously compact a full chain head
+//! when dead versions are reclaimable; otherwise the heap AM appends a page.
+//! [`EngineError::CatalogFull`] is reserved for a row that cannot fit even an
+//! empty heap page.
 //!
 //! # Concurrency scope
 //!
@@ -1369,13 +1367,9 @@ impl Engine {
         //     Missing file = no-op; corrupt file = hard error (never silent).
         crate::clog_snapshot_migrate::migrate_legacy_clog_snapshot(data_dir, &clog)?;
 
-        // 4. One catalog per engine (module docs: OID-allocator monotonicity).
-        let catalog = Catalog::open(&storage)?;
-
-        // 5./6. Transaction manager and heap AM over the shared components.
-        //     The manager comes FIRST: the heap AM's §9.1 row-lock protocol
-        //     (M2c Stage P) needs its wait capability installed before the
-        //     AM is shared.
+        // 4. Transaction manager first: the catalog's self-heal gate needs a
+        //    real, registered snapshot. The same snapshot is used for the
+        //    catalog read, DDL-manifest recovery (Stage 2), and validation.
         //
         // The deadlock-victim registry (M2c Stage R) is created here so the
         // SAME Arc is shared by the TxnManager (row-lock waits), the
@@ -1392,6 +1386,13 @@ impl Engine {
             )
             .with_deadlock_victims(Arc::clone(&victims)),
         );
+        // 5. One catalog per engine, read through the first registered snapshot.
+        let (catalog_snapshot, _catalog_snapshot_guard) = txn.snapshot(TxnId::INVALID);
+        let catalog = Catalog::open(&storage, &catalog_snapshot, clog.as_ref())?;
+
+        // 6. Heap AM over the shared components. The manager comes FIRST: its
+        //    row-lock protocol needs its wait capability installed before the
+        //    AM is shared.
         let mut heap = HeapAM::new(
             Arc::clone(storage.buffer_pool()),
             Arc::clone(storage.wal_writer()),
@@ -1441,6 +1442,7 @@ impl Engine {
             clog.as_ref(),
             &registry,
             &config.inverted_analyzer,
+            &catalog_snapshot,
         )?;
         // Failed CREATE and dropped indexes have no live catalog entry. Their
         // directories are safe to reclaim after the registry is fully built.
@@ -1695,8 +1697,18 @@ impl Engine {
                 );
                 continue;
             };
-            let mut columns = Vec::with_capacity(natts as usize);
-            for attr in catalog.attributes_of(table_oid) {
+            let attributes = catalog.attributes_of(table_oid);
+            let expected_natts = usize::try_from(natts).map_err(|_| {
+                EngineError::Corrupted(format!("table {name:?} has negative relnatts {natts}"))
+            })?;
+            if attributes.len() != expected_natts {
+                return Err(EngineError::Corrupted(format!(
+                    "table {name:?} has relnatts={natts} but {} attribute rows",
+                    attributes.len()
+                )));
+            }
+            let mut columns = Vec::with_capacity(attributes.len());
+            for attr in attributes {
                 let col_type = column_type_of_attr(attr.type_oid, attr.len).ok_or_else(|| {
                     EngineError::Corrupted(format!(
                         "{}.{}: unknown type OID {:?} or malformed vector len {}",
@@ -1777,6 +1789,7 @@ impl Engine {
         clog: &dyn ClogAccessor,
         tables: &HashMap<String, TableEntry>,
         expected_analyzer: &pg_am_inverted::AnalyzerConfig,
+        snapshot: &Snapshot,
     ) -> Result<Vec<IndexEntry>> {
         let columns = PG_INDEX.column_types();
         let rows = heap.scan(ScanContext {
@@ -1785,7 +1798,7 @@ impl Engine {
                 first_page: PG_INDEX.first_page,
                 columns: &columns,
             },
-            snapshot: &Snapshot::everything(),
+            snapshot,
             clog,
         })?;
         let mut indexes = Vec::new();
@@ -2660,7 +2673,6 @@ impl Engine {
     ) -> Result<()> {
         let columns = def.column_types();
         let tuple = encode_tuple(tuple_header(snap.curcid()), &columns, row)?;
-        self.ensure_catalog_room(def, tuple.len())?;
         self.heap.update(UpdateContext {
             rel: RelationDesc {
                 rel_oid: def.oid.raw(),
@@ -2724,8 +2736,8 @@ impl Engine {
     /// Registration or commit failure cleans up before table locks release.
     ///
     /// Fails with [`EngineError::TableExists`] if the name is taken, and
-    /// with [`EngineError::CatalogFull`] if a system catalog's first page
-    /// has no room (module-level M2a limitation).
+    /// with [`EngineError::CatalogFull`] if a catalog row exceeds the heap
+    /// tuple size limit.
     fn create_table_from_spec(
         &self,
         name: &str,
@@ -3159,7 +3171,6 @@ impl Engine {
         ];
         let header = tuple_header(snap.curcid());
         let new_tuple = encode_tuple(header, &columns, &class_row)?;
-        self.ensure_catalog_room(&PG_CLASS, new_tuple.len())?;
         self.heap.update(UpdateContext {
             rel: RelationDesc {
                 rel_oid: PG_CLASS.oid.raw(),
@@ -3467,7 +3478,6 @@ impl Engine {
         // early if they cannot. The rows are encoded exactly as
         // `create_index_catalog_rows` will encode them.
         let index_oid = self.catalog.oid_allocator().alloc();
-        self.ensure_index_catalog_room(&entry, column, index_oid, BTREE_AM_OID)?;
 
         // The scan + bulk load + catalog write run as ONE auto-commit
         // transaction holding the table's Exclusive lock (M2c Stage P,
@@ -3608,7 +3618,6 @@ impl Engine {
             return Err(EngineError::IndexExists(index_name));
         }
         let index_oid = self.catalog.oid_allocator().alloc();
-        self.ensure_index_catalog_room(&entry, column, index_oid, INVERTED_AM_OID)?;
         let pending_store = Mutex::new(None);
         let result = self.auto_commit_with_hooks(
             |snap| {
@@ -3808,6 +3817,9 @@ impl Engine {
         if self.relation_name_exists(&index_name)? {
             return Err(EngineError::IndexExists(index_name));
         }
+        // Multi-page catalogs remove the free-space precheck, but a row that
+        // can never fit one heap page must still fail before graph allocation.
+        self.ensure_hnsw_index_catalog_tuples_fit(&entry, column, &index_name, Oid(0), dim)?;
         // M6 Stage C review P2-1 (+ round-3 P2-1): index creation does NOT
         // backfill existing rows — non-empty tables are refused loudly. The
         // WHOLE creation (emptiness check + graph + map + catalog rows) runs
@@ -3817,7 +3829,6 @@ impl Engine {
         // encode rows with no NodeId, permanently invisible to ANN search.
         // The registry is published inside that lock-holding transaction.
         let index_oid = self.catalog.oid_allocator().alloc();
-        self.ensure_hnsw_index_catalog_room(&entry, column, &index_name, index_oid, dim)?;
         let result = self.auto_commit_with_hooks(|snap| {
             let _locked = self.lock_table_entry(snap.current_xid(), table, LockMode::Exclusive)?;
             // Re-take the snapshot AFTER the lock wait (the auto-commit
@@ -3890,10 +3901,10 @@ impl Engine {
     /// MVCC snapshot. Drop markers (`relkind='d'`) and relations whose parent
     /// table is dropped do not block reuse.
     fn relation_name_exists(&self, name: &str) -> Result<bool> {
-        // Bootstrap catalog rows use a synthetic XID that an ordinary MVCC
-        // heap scan cannot see. Only system relations use the open-time
-        // snapshot: its user rows may be stale after DROP, while system
-        // relations are immutable for this stage.
+        // Bootstrap rows use the reserved XID, which Catalog::open marks
+        // committed and is therefore visible to ordinary MVCC scans. System
+        // relations may use the open-time snapshot because they are immutable;
+        // user rows need a fresh scan because it may be stale after DROP.
         if self.catalog.relation_by_name(name).is_some_and(|row| {
             row.oid.raw().is_system()
                 && (row.kind == RELKIND_TABLE
@@ -3985,33 +3996,9 @@ impl Engine {
         }))
     }
 
-    /// Write the four catalog rows of a table-linked HNSW index inside the
-    /// caller's auto-commit. Their shape is shared with the build-time room
-    /// precheck by [`Self::hnsw_index_catalog_rows`].
-    #[allow(clippy::too_many_arguments)]
-    fn create_hnsw_index_catalog_rows(
-        &self,
-        snap: &Snapshot,
-        entry: &TableEntry,
-        column: &str,
-        index_name: &str,
-        index_oid: Oid,
-        meta_page: PageId,
-        map_page: PageId,
-        dim: u16,
-    ) -> Result<()> {
-        for (def, row) in Self::hnsw_index_catalog_rows(
-            entry, column, index_name, index_oid, meta_page, map_page, dim,
-        ) {
-            self.insert_catalog_row(snap, def, &row)?;
-        }
-        Ok(())
-    }
-
-    /// Fail before allocating any graph/map pages when the catalog rows
-    /// cannot fit. Page ids are zero placeholders: they have the same
-    /// fixed-width encoding as the real meta/map pages.
-    fn ensure_hnsw_index_catalog_room(
+    /// Reject rows that cannot fit any heap page before allocating graph/map
+    /// pages. Page ids are zero placeholders with the same fixed-width encoding.
+    fn ensure_hnsw_index_catalog_tuples_fit(
         &self,
         entry: &TableEntry,
         column: &str,
@@ -4031,7 +4018,30 @@ impl Engine {
         for (def, row) in &rows {
             let columns = def.column_types();
             let tuple = encode_tuple(tuple_header(0), &columns, row)?;
-            self.ensure_catalog_room(def, tuple.len())?;
+            Self::ensure_catalog_tuple_fits(def, tuple.len())?;
+        }
+        Ok(())
+    }
+
+    /// Write the four catalog rows of a table-linked HNSW index inside the
+    /// caller's auto-commit. Their shape is shared with the build-time size
+    /// precheck by [`Self::hnsw_index_catalog_rows`].
+    #[allow(clippy::too_many_arguments)]
+    fn create_hnsw_index_catalog_rows(
+        &self,
+        snap: &Snapshot,
+        entry: &TableEntry,
+        column: &str,
+        index_name: &str,
+        index_oid: Oid,
+        meta_page: PageId,
+        map_page: PageId,
+        dim: u16,
+    ) -> Result<()> {
+        for (def, row) in Self::hnsw_index_catalog_rows(
+            entry, column, index_name, index_oid, meta_page, map_page, dim,
+        ) {
+            self.insert_catalog_row(snap, def, &row)?;
         }
         Ok(())
     }
@@ -4769,77 +4779,6 @@ impl Engine {
             Some(Datum::Int8(1)),
         ];
         self.insert_catalog_row(snap, &PG_RELPAGES, &relpages_row)?;
-        Ok(())
-    }
-
-    /// Pre-check that the four catalog rows `create_index` will write fit
-    /// their system pages, run BEFORE the expensive heap scan + bulk load
-    /// (P3 review): failing here costs nothing, failing after the build
-    /// would waste ~1s and ~20MB of WAL on a large table. The rows are
-    /// encoded exactly as `create_index_catalog_rows` encodes them, so the
-    /// check is authoritative, not an estimate.
-    fn ensure_index_catalog_room(
-        &self,
-        entry: &TableEntry,
-        column: &str,
-        index_oid: Oid,
-        access_method_oid: Oid,
-    ) -> Result<()> {
-        let col_index = entry
-            .columns
-            .iter()
-            .position(|c| c.name == column)
-            .expect("create_index validated the column");
-        let (type_oid, len) = type_oid_of(entry.columns[col_index].col_type)?;
-        let rows: [(&SystemTableDef, Vec<Value>); 4] = [
-            (
-                &PG_CLASS,
-                vec![
-                    Some(Datum::Int8(index_oid.0 as i64)),
-                    Some(Datum::Text(format!("{}_{column}_idx", entry.oid.0))),
-                    Some(Datum::Text(RELKIND_INDEX.to_string())),
-                    Some(Datum::Int4(1)),
-                    Some(Datum::Int8(0)),
-                    Some(Datum::Int8(access_method_oid.0 as i64)),
-                ],
-            ),
-            (
-                &PG_ATTRIBUTE,
-                vec![
-                    Some(Datum::Int8(index_oid.0 as i64)),
-                    Some(Datum::Text(column.to_string())),
-                    Some(Datum::Int8(type_oid.raw().0 as i64)),
-                    Some(Datum::Int4(len)),
-                    Some(Datum::Int4(1)),
-                    Some(Datum::Int4(0)),
-                    Some(Datum::Int4(1)),
-                ],
-            ),
-            (
-                &PG_INDEX,
-                vec![
-                    Some(Datum::Int8(index_oid.0 as i64)),
-                    Some(Datum::Int8(entry.oid.0 as i64)),
-                    Some(Datum::Int4(1)),
-                    Some(Datum::Int4(0)),
-                    Some(Datum::Int4(0)),
-                ],
-            ),
-            (
-                &PG_RELPAGES,
-                vec![
-                    Some(Datum::Int8(index_oid.0 as i64)),
-                    Some(Datum::Int8(0)), // meta page unknown yet; same 8-byte width
-                    Some(Datum::Int8(0)),
-                    Some(Datum::Int8(1)),
-                ],
-            ),
-        ];
-        for (def, row) in &rows {
-            let columns = def.column_types();
-            let tuple = encode_tuple(tuple_header(0), &columns, row)?;
-            self.ensure_catalog_room(def, tuple.len())?;
-        }
         Ok(())
     }
 
@@ -8221,7 +8160,10 @@ impl Engine {
     ) -> Result<()> {
         let columns = def.column_types();
         let tuple = encode_tuple(tuple_header(snap.curcid()), &columns, row)?;
-        self.ensure_catalog_room(def, tuple.len())?;
+        Self::ensure_catalog_tuple_fits(def, tuple.len())?;
+        if self.catalog_needs_compaction(def, tuple.len())? {
+            self.compact_catalog_relation(def)?;
+        }
         self.heap.insert(InsertContext {
             rel: RelationDesc {
                 rel_oid: def.oid.raw(),
@@ -8235,20 +8177,73 @@ impl Engine {
         Ok(())
     }
 
-    /// Enforce the module-level M2a limitation: catalog rows must fit on
-    /// the system table's first page (the only page `Catalog::open` reads
-    /// back).
-    fn ensure_catalog_room(&self, def: &SystemTableDef, tuple_len: usize) -> Result<()> {
-        let guard = self.storage.buffer_pool().pin(def.first_page)?;
-        let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
-        let free = SlottedPage::free_space(page);
-        let needed = tuple_len + LINE_POINTER_SIZE;
-        if free < needed {
+    fn ensure_catalog_tuple_fits(def: &SystemTableDef, tuple_len: usize) -> Result<()> {
+        if tuple_len > MAX_TUPLE_BYTES {
             return Err(EngineError::CatalogFull(format!(
-                "{}: row needs {needed} bytes but the first page has {free}",
+                "{}: row is {tuple_len} bytes; the heap tuple limit is {MAX_TUPLE_BYTES}",
                 def.name
             )));
         }
+        Ok(())
+    }
+
+    /// Whether the catalog's chain head needs compaction before a write. A
+    /// full page without reclaimable dead versions needs no maintenance: the
+    /// heap AM can use an existing tail page or extend the chain. Restricting
+    /// this probe to the head avoids rescanning the whole catalog per row.
+    fn catalog_needs_compaction(&self, def: &SystemTableDef, tuple_len: usize) -> Result<bool> {
+        {
+            let guard = self.storage.buffer_pool().pin(def.first_page)?;
+            let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+            if SlottedPage::free_space(page) >= tuple_len + LINE_POINTER_SIZE {
+                return Ok(false);
+            }
+        }
+        let dead = self.heap.scan_dead_tuples_page_unchecked(
+            def.first_page,
+            self.oldest_snapshot_xmin(),
+            self.clog.as_ref(),
+        )?;
+        Ok(!dead.is_empty())
+    }
+
+    /// Reclaim dead catalog versions using the current vacuum horizon. The
+    /// chain head is never unlinked or freed by this maintenance path.
+    ///
+    /// SERIALIZATION CONTRACT: the caller must serialize every writer of `def`
+    /// (the heap AM requires the relation's `AccessExclusive` lock) or prove
+    /// single-threaded execution. Current callers satisfy this through
+    /// open-time single-threading, `ddl_lock`, or the sequence-state mutex.
+    /// `scan_dead_tuples` is only a hint list: reclaim does not re-judge rows
+    /// written after that scan. Do not relax `ddl_lock` or add an unlocked
+    /// catalog writer without first enforcing this contract here.
+    fn compact_catalog_relation(&self, def: &SystemTableDef) -> Result<()> {
+        let columns = def.column_types();
+        let dead = self.heap.scan_dead_tuples(
+            RelationDesc {
+                rel_oid: def.oid.raw(),
+                first_page: def.first_page,
+                columns: &columns,
+            },
+            self.oldest_snapshot_xmin(),
+            self.clog.as_ref(),
+        )?;
+        if dead.is_empty() {
+            return Ok(());
+        }
+        // The next checkpoint may be the only remaining durable record of an
+        // OID whose aborted catalog row is about to be compacted away. Persist
+        // the allocator high-water mark BEFORE removing that evidence; a crash
+        // in the other order would let startup issue the same OID again.
+        self.storage.trigger_checkpoint()?;
+        self.heap.reclaim(
+            RelationDesc {
+                rel_oid: def.oid.raw(),
+                first_page: def.first_page,
+                columns: &columns,
+            },
+            &dead,
+        )?;
         Ok(())
     }
 

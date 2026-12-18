@@ -30,14 +30,12 @@ pub enum EngineError {
     #[error("table {0:?} does not exist")]
     TableNotFound(String),
 
-    /// A system catalog's first page has no room for another row.
+    /// A catalog row exceeds the heap AM's single-tuple size limit.
     ///
-    /// M2a limitation: `Catalog::open` reads back only each system table's
-    /// *first* page, so DDL must never let a system table overflow onto a
-    /// second chain page — the overflow rows would be invisible after a
-    /// reopen. DDL pre-checks free space and fails with this error instead
-    /// of silently corrupting the catalog (see `engine::ensure_catalog_room`).
-    #[error("system catalog page full: {0}")]
+    /// Catalog rows may span pages; when the current page is full and has no
+    /// reclaimable dead versions, the heap AM extends the chain. This error is
+    /// not a first-page capacity failure (see `engine::compact_catalog_relation`).
+    #[error("system catalog row too large: {0}")]
     CatalogFull(String),
 
     /// A caller argument is invalid (wrong value count, empty schema, ...).

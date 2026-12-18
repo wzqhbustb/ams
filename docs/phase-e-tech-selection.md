@@ -1,7 +1,7 @@
 # Phase E 技术选型：EAM enablement — 多页目录、事务性 DDL、库接口与完整性
 
-版本：v1.7（2026-12-16）
-状态：技术选型草案，供后续 coding plan 与 Stage 拆分直接引用。v1.1 到 v1.7 分别是七轮审查的修复（§17）；仍未拍板的项集中在 §15 的第 1–4 条
+版本：v1.10（2026-12-18）
+状态：技术选型草案，供后续 coding plan 与 Stage 拆分直接引用。v1.1 到 v1.10 分别是十轮审查的修复（§17）；仍未拍板的项集中在 §15 的第 1–4 条
 前置事实：Phase 1–4a 与 Phase 5b-1（PR #10，`686d1f6`）已完成。EAM（`coding_agent/eam`）的 L1 数据模型层已在 PostgreSQL 17 + pgvector 上跑通契约测试；它给 AMS 的探测清单（`ams-l1-probe-findings.md`，A1–A15、U1–U7）与设计文档 §7 是本阶段需求的来源。`main` 的 CI 已全绿，§10 的跨仓库作业可以在这个稳定基线上接入。
 
 ---
@@ -198,9 +198,9 @@ SELECT … WHERE <谓词> ORDER BY <键…> LIMIT n [OFFSET m]
 **设计**
 
 1. **读路径沿链。** `read_tuples` 与 `user_ddl_present` 沿 `SlottedPage::next_page` 走完整条页链，用已访问页集合做环检测（成环报 `Corrupted`）。读取按「打开后取的新快照」做 MVCC 可见性过滤——这是 §5.2 的前提：中止的 DDL 留下的目录行必须不可见。启动时的 OID 校正是唯一的例外，它故意不计可见性（§3）。**bootstrap 行要能被真实快照看到，前提是保留 `BOOTSTRAP_XID`。** 系统关系自己的行与内建类型是 bootstrap 写的，`t_xmin` 用的是合成的 `BOOTSTRAP_XID = TxnId(1)`（`crates/pg-catalog/src/bootstrap.rs:39、63`）。今天的 MVCC 判定看不到它们：`is_visible` 不看提示位，只查 CLOG（`crates/pg-txn/src/visibility.rs:160-205`），而 bootstrap 从不把 XID 1 标成已提交，`relation_name_exists` 为此专门绕开（`engine.rs:3821-3824`）。更糟的是 XID 1 并不专属于 bootstrap：新库的 `next_txn_id` 种子是 `TxnId::FIRST = 1`（`crates/pg-storage/src/superblock.rs:101`、`types.rs:123`），第一个真实事务拿到的也是 1。v1.6 写的是「`t_xmin` 等于 `BOOTSTRAP_XID` 的行一律当作已提交」，照字面实现，第一个真实事务中止后它写的目录行会被当成已提交，半创建的对象在重开时复活。只改成信任 `HEAP_XMIN_COMMITTED` 提示位也不够：死元组扫描同样只查 CLOG（`tuple_dead_at_horizon`，`engine.rs:6487-6513`），第一个真实事务一旦中止，CLOG 里的 XID 1 就是已中止，目录压实会把全部 bootstrap 行当成死元组。裁决分两步，都在读取规则之外。(a) **XID 1 保留给 bootstrap**：新库的 `next_txn_id` 种子改为 2，真实事务从 2 起。(b) **每次打开都把 `BOOTSTRAP_XID` 标成已提交**，放在 `Catalog::open` 的开头、`bootstrap_if_needed` 之前（`crates/pg-catalog/src/catalog.rs:148`），句柄用 `StorageEngine::clog()`（`crates/pg-storage/src/engine.rs:792`）。在 `Engine::open` 的顺序里，重放与旧快照迁移（步骤 2、3b）都在它前面，第一次按可见性读目录在它后面；第一个快照在它前面取（第 7 条），取快照不查 CLOG，先后不要紧。只在 bootstrap 时写一次也落得了盘：重写路径结尾是一次检查点（`crates/pg-catalog/src/bootstrap.rs:129`），写在它之前的位会被冲刷。选每次打开都设，是因为它是一行幂等代码，不依赖这一位何时落盘，也不要求 bootstrap 路径记得写。两步之后读取规则不需要任何特例，bootstrap 行按普通的 `is_visible` 就可见。旧数据目录已被版本号拒绝（第 6 条），不存在 XID 1 属于真实事务的目录。
-2. **闸门改名并收紧语义。** `user_ddl_present` 改为 `committed_user_ddl_present`：存在任一「已提交且属主 OID 不小于 16384」的目录行才返回真。它只看首页时，多页目录上会判成「没有用户 DDL」而触发重写，把全部用户表孤儿化。这是本项最大的单点风险，必须有判别性测试（§12）。
+2. **闸门改名并收紧语义。** `user_ddl_present` 改为 `committed_user_ddl_present`：存在任一「已提交且属主 OID 不小于 16384」的目录行才返回真。它只看首页时，多页目录上会判成「没有用户 DDL」而触发重写，把全部用户表孤儿化。这是本项最大的单点风险，必须有判别性测试（§12）。页链损坏时先保留损坏前的可读前缀，前缀里有用户行就拒绝重写；前缀没有用户行时，也只有 `next_oid == FIRST_USER`、页分配器仍在系统页高水位、事务时钟仍为初始值这三项同时成立的 pristine bootstrap 才允许重写，任何真实 DDL 证据存在都改为报错。正常目录读取遇到不可解码行也必须显式失败并进入同一闸门，不能静默跳过用户属性；注册表重建另校验 `relnatts` 与实际属性行数，负数或不一致均返回 `Corrupted`。
 3. **写路径沿链追加。** 删除 `ensure_catalog_room` 的首页检查；`insert_catalog_row` 在链尾页插入，页满则由 heap AM 追加新页（链增长已有 WAL 与 FPI）。`ensure_index_catalog_room`（`engine.rs:4696-4776`）与 Graph 的同类预检（`crates/pg-engine/src/engine/graph.rs:1019-1045`）一并删除。
-4. **目录死元子的回收。** 目标是把目录关系交给现有的 GC coordinator 回收死元组并做页内压实；系统页是链头，不允许出链与释放。现有 GC 是否把系统关系排除在外，coding plan 开工时第一件事核对；在接入之前，写路径在页满且页内有死元组时先做页内压实再写，即把 `pg_rust_sequences` 的做法（`engine.rs:2451-2494`）推广到全部目录表。两条都做：同步压实保证 DDL 不会因死元组而失败，后台 GC 保证长期有界。
+4. **目录死元子的回收。** 目标是把目录关系交给现有的 GC coordinator 回收死元组并做页内压实；系统页是链头，不允许出链与释放。现有 GC 是否把系统关系排除在外，coding plan 开工时第一件事核对；在接入之前，写路径在页满且页内有死元组时先做页内压实再写，即把 `pg_rust_sequences` 的做法（`engine.rs:2451-2494`）推广到全部目录表。两条都做：同步压实保证 DDL 不会因死元组而失败，后台 GC 保证长期有界。**任何实际回收之前先用 checkpoint 持久化 `next_oid`**，否则压实删掉最后一个中止目录行后，崩溃重开可能再次发出同一个 OID。首页无死行时不得为了每次插入扫描整条目录链。
 5. **持续增长的两个来源。** `pg_rust_relpages` 的行在 DROP 后永不删除（`engine.rs:2939-2941`）；`pg_rust_sequences` 每次预留都重写一行（`engine.rs:2399-2432`）。多页化之后两者不再致命。前者的清理归 Phase 7a 的目录修复，不阻塞本阶段。
 6. **不承诺旧数据目录可直接打开，并且用显式的版本号来拒绝。** 目录在本阶段会变，而且不止一次：E1 改读路径，E3 改 `pg_index` 的键列元数据与默认值目录的布局（§6.2），E5 给 `pg_attribute` 加列，E6 新增 `pg_constraint`。复用 superblock 已有的 `version` 字段（`crates/pg-storage/src/superblock.rs:61-64、294-295`，当前是 2）。版本号跟着目录走：目录的形状或编码每变一次就升一次——E1 升到 3，E3 到 4，E5 到 5，E6 到 6，以实际次数为准，收口时定稿。v1.2 只列了 E1、E5、E6，漏了 E3；按那一版，E1、E2 期间建的数据目录会被 E3 的构建按新的 schema 解码。打开时版本不等于引擎支持的版本就拒绝，错误文本给出「数据目录由旧版本创建，请用旧版本导出、再用新版本导入重建」。**版本检查在读完 superblock 之后立刻做，早于任何目录读取、校验与自愈。**不提供原地迁移：v1 到 v2 有就地迁移的先例，但这次变的是目录的读路径，后面还叠加新列，迁移代码只用一次却要永久维护。也不靠「检查某个列是否存在」这类隐式判据。EAM 的迁移路径是它自己的逻辑导出与导入（EAM coding plan Stage 6）。
 7. **打开顺序定死，清单恢复先于自愈。** 今天 `TxnManager` 在 `Catalog::open` 之后才创建（`engine.rs:1347-1367`），目录打开时拿不到经它登记的快照，第 1 条的「用真实快照读目录」就落不了地。改为：读 superblock 并核对版本 → `StorageEngine` 打开与重放 → 创建 `TxnManager` → 取打开后的第一个快照 → 把 `BOOTSTRAP_XID` 标成已提交（第 1 条的 (b)，实现在 `Catalog::open` 的开头）→ `Catalog::open` 的前半段，只读取，不做校验与自愈 → **DDL 进行中清单恢复**（§5.2.3）→ 目录校验与自愈闸门（`committed_user_ddl_present`，必要时 `force_rebootstrap`）→ 注册表重建 → OID 启动校正。两处顺序的理由：清单恢复要读不计可见性的目录行来判断对象的属主，这些行必须在自愈重写系统页之前读到；自愈闸门要用真实快照判断「有没有已提交的用户行」，所以 `TxnManager` 必须先于它存在。`Catalog::open` 因此拆成「读取」与「校验加自愈」两步。
@@ -230,7 +230,7 @@ SELECT … WHERE <谓词> ORDER BY <键…> LIMIT n [OFFSET m]
 ### 5.2.1 真相源与可见性
 
 - 目录行带创建事务的 XID，由 heap AM 盖 `t_xmin`（`crates/pg-am-heap/src/heap_am.rs:45-52、1165`）。对象是否存在，等于它的目录行在读快照下是否可见。
-- 打开时的读取全部改用真实快照：`read_validated` 与 `read_tuples`（§5.1）、`build_index_registry`（把 `Snapshot::everything()` 换成打开后取的快照）。`relation_name_exists` 已经是新快照上的堆扫描，但快照要用**调用方的 XID** 取：它今天是 `snapshot(TxnId::INVALID)`（`engine.rs:3834`），改成按调用方的 XID 取之后，调用方自己刚标掉的行对它不可见，`DROP` 之后复用名字才过得了目录这一关（§5.2.2）。bootstrap 行因为 §5.1 第 1 条保留的 XID 而可见，读取规则不需要特例。
+- 打开时的读取全部改用真实快照：`read_rows` 与 `read_tuples`（§5.1）、`build_index_registry`（把 `Snapshot::everything()` 换成打开后取的快照）。`relation_name_exists` 已经是新快照上的堆扫描，但快照要用**调用方的 XID** 取：它今天是 `snapshot(TxnId::INVALID)`（`engine.rs:3834`），改成按调用方的 XID 取之后，调用方自己刚标掉的行对它不可见，`DROP` 之后复用名字才过得了目录这一关（§5.2.2）。bootstrap 行因为 §5.1 第 1 条保留的 XID 而可见，读取规则不需要特例。
 - OID 启动校正保持不计可见性：被烧掉的 OID 永不重用。
 
 ### 5.2.2 本事务内可见
@@ -791,8 +791,8 @@ EAM 已经把全量 schema 的等价测试写好，以「忽略并注明 A1」�
 - 用户行只存在于第二页及之后时，`committed_user_ddl_present` 返回真。
 - 首页有一行已中止的 DDL、没有任何已提交的用户行时，它返回假（允许重写）。
 - 删掉 `ensure_catalog_room` 之后，EAM 的 DDL 在单库里 78 条全部通过。
-- 第一个真实事务的提交与回滚各一例：新库上 `BEGIN; CREATE TABLE …; COMMIT;`，重开后表在；换成 `ROLLBACK`，重开后表不存在，已分配页数回到开始前。显式事务里的 DDL 到 Stage 2a 才放开，Stage 1 先用自动提交的形式跑同一件事（中止的 `CREATE TABLE` 作为新库的第一个真实事务）。钉住 XID 1 保留给 bootstrap（§5.1 第 1 条）。判别性：把 `next_txn_id` 的种子改回 1，回滚的那一例重开后必须失败，每次打开都把 XID 1 标成已提交，中止的目录行跟着可见。
-- 第一个真实事务中止之后运行目录压实，bootstrap 行一行不少（Stage 1：第一个真实事务是 `begin_txn()` 之后立即中止的事务，不重开，压实入口直接调用）。
+- 初始化之后首个用户事务的提交与回滚各一例：新库上 `BEGIN; CREATE TABLE …; COMMIT;`，重开后表在；换成 `ROLLBACK`，重开后表不存在，已分配页数回到开始前。这里不假定它一定拿到 XID 2，因为打开时会先执行内部 DDL。显式事务里的 DDL 到 Stage 2a 才放开，Stage 1 先用自动提交的形式跑同一件事（中止的 `CREATE TABLE` 作为初始化之后的首个用户 DDL）。钉住 XID 1 保留给 bootstrap（§5.1 第 1 条）。XID 1 的判别测试是 `phase4a_sequence.rs` 的 `internal_catalog_write_failure_retries_on_next_open`：内部 DDL 若拿到 XID 1，部分目录不得在重开时复活；把种子改回 1 只会在打开时因快照上界失败，不作为这些用户事务用例的判别方式。
+- 初始化之后的首个用户事务中止之后运行目录压实，bootstrap 行一行不少（Stage 1：首个用户事务是 `begin_txn()` 之后立即中止的事务，不重开，压实入口直接调用）。这是普通回归，XID 1 的判别仍由上述内部目录失败钩子承担。
 
 **事务性 DDL**
 - `BEGIN; CREATE TABLE t; INSERT INTO t …; ROLLBACK;` 之后 `t` 不存在，分配器的已分配页数回到事务开始前的值。
@@ -982,7 +982,7 @@ EAM 已经把全量 schema 的等价测试写好，以「忽略并注明 A1」�
 
 **登记的风险（不阻塞）**
 
-4. **自愈闸门是灾难性的单点**。`committed_user_ddl_present` 的任何误判都会孤儿化全部用户表。另一半风险本阶段不解决：目录首页损坏导致用户行不可解码时，`force_rebootstrap` 仍可能触发全量覆盖（`crates/pg-catalog/src/bootstrap.rs:118-120`）。可用的第二道闸是分配器的 `next_page_id`（除系统页外没有任何已分配页才允许重写），但惰性创建的两张内部表会让它几乎总是大于 7，需要更细的判据。归 Phase 7a 的目录修复；coding plan 评估能否在闸门上再加一道。
+4. **自愈闸门是灾难性的单点**。`committed_user_ddl_present` 的任何误判都会孤儿化全部用户表。Stage 1 已补两条防线：损坏前的可读前缀里有用户行就拒绝重写；前缀无用户行时，只有 OID、页高水位、事务时钟都证明是 pristine bootstrap 才允许重写。目录行不可解码现在会显式失败并进入同一闸门；注册表重建另校验 `relnatts` 与实际属性行数，负数或不一致均拒绝，避免用户表被静默截断或触发 `capacity overflow`。剩余风险是损坏发生在可解码但语义错误的目录值中，归 Phase 7a 的目录修复。
 5. **OID 与 `pg_class` 的启动校正读的是不计可见性的全量行**（`catalog.rs:187-239`）。读路径改为按可见性过滤之后，这一处必须保持原样，否则被烧掉的 OID 会被重用。判别测试：回滚一个 `CREATE TABLE`，重开，再建一张表，OID 不等于被回滚的那一个。
 6. **恢复要为清单里的对象造出临时条目**（§5.2.3）。清单记了根页，而 DROP 的收集器今天从注册表条目出发；恢复时对象不在注册表里，要能从清单里的根页造出临时条目，有目录行的并上目录行。每一种对象都要能从根页走到它的全部页：堆链、索引、sidecar map、TOAST 关系、序列。判别测试是 §12.2 的「清单的覆盖」，逐类各一例。兜底普查只是兜底，不是这一步的替代。
 7. **索引项延迟删除的负载代价**（§6.5）：删除密集的负载下，B+Tree 在两轮 GC 之间保留死项，页数与扫描长度上升；下溢处理挪到 GC 之后，p99 的来源改变。Stage 7a 之后复测 B+Tree 基准；读数不可接受时调 GC 的批量，不退回即时删除（§14）。
@@ -1035,3 +1035,6 @@ EAM 已经把全量 schema 的等价测试写好，以「忽略并注明 A1」�
 | v1.5 | 2026-12-16 | 同步当前基线：`main` 的 CI 已全绿；技术选型与 Stage 划分不变。 |
 | v1.6 | 2026-12-16 | 对 coding plan v1.0 的一轮审查回流（3 个 P1、6 个 P2、7 个 P3），其中七处根子在本文，一并修正。**P1**：(1) 行值比较增加下推规则：列序列与索引键对齐时整体编码成一个界，不按展开后的 `OR` 处理（§6.4 第 2 条、§6.3 第 2 条）；此前键分页的游标只能作残余，与 §11「延迟不随页深增长」冲突。(2) 唯一性检查沿 HOT 链取链尾再分类，只看链根会把 HOT 更新之后的活链当成已删除（§9.3 第 3 条）；连带 `ON CONFLICT` 的冲突行与外键的 S 行锁都落在链尾的可见版本上（§9.6 第 2 条、§9.5 第 3 条）。(3) 两阶段页清单的存活判据今天只查表注册表，`DROP INDEX` 未提交时崩溃会释放活索引的页，判据要同时查索引注册表（§5.2.2）。**P2**：按快照读目录时 bootstrap 行恒可见（§5.1 第 1 条）；`exec_txn` 的拒绝收窄为只拒绝 `CREATE GRAPH`（§5.2.5）；外键子表一侧在父行晚于快照提交时报 23503，登记为偏差（§9.5 第 3 条、§10.4、§15）；§13 写明每个 Stage 的出口含一轮对抗审查。**P3**：形状清单第二行的计划描述更正；§11 键分页一行注明游标下推。补测试：`DROP INDEX` 未提交时崩溃、游标下推与深分页延迟、HOT 链上的唯一性、父行在快照之后提交。 |
 | v1.7 | 2026-12-16 | 对 coding plan v1.1 的一轮审查回流（5 个 P1 加一组测试矩阵），五条都成立。**P1**：(1) `BOOTSTRAP_XID` 与第一个真实事务的 XID 相同（新库的时钟种子是 1），v1.6「`t_xmin` 等于它就当作已提交」会把中止的 DDL 判成已提交。只信任提示位也不够，死元组扫描只查 CLOG。裁决为保留 XID 1：新库从 2 起，每次打开把 XID 1 标成已提交，读取规则不再特判（§5.1 第 1 条）。(2) v1.6 的「对链尾分类，链上有中止版本则整条不算冲突」会放过重复键：链尾是一次已中止的 HOT 更新时，前面的已提交版本还活着。改为取最新的一个插入者未中止的版本（§9.3 第 3 条、§9.6 第 2 条）。(3) 范围扫描只写了排他下界，漏了 EAM 必需的闭上界 `at <= $3`；`lookup_all` 是整键相等，多列键上界只覆盖前缀时会丢行。补齐闭上界的做法（§6.4 第 2 条）。(4) `upsert_in` 返回 `RETURNING` 的那一行（§6.1）。(5) 目录版本 5 → 6 随 `pg_constraint` 的引入一起升（§13）。**测试矩阵**：第一个真实事务的提交与回滚、HOT 链上已中止的尾版本、上界之前、恰等于与超过上界的键，各进 §12.2。 |
+| v1.8 | 2026-12-17 | Stage 1 实现审查回流：自愈闸门增加损坏前缀检查与 pristine bootstrap 三重判据，避免页链错误被当成空目录而删除序列（§5.1 第 2 条、§15 第 4 条）；目录回收前必须 checkpoint 持久化 `next_oid`，防止中止行被压实后崩溃复用 OID（§5.1 第 4 条）；打开流程拆成读取与校验，`pg_rust_relpages` 统一使用打开快照；首页无死行时不做全链扫描。补序列页链成环、压实后崩溃 OID 与无 checkpoint 的多页目录回归。 |
+| v1.9 | 2026-12-17 | Stage 1 第二轮实现审查回流：目录行不可解码改为显式失败并进入自愈闸门，不能因容错跳过而静默截断用户表（§5.1 第 2 条、§15 第 4 条）；`build_registry` 在分配前校验 `relnatts` 非负且与实际属性行数一致，作为第二道防线。新增用户属性损坏、负数 `relnatts` 与属性数不匹配回归。 |
+| v1.10 | 2026-12-18 | 修正 §12.2 的 XID 1 判别口径：初始化之后的首个用户事务不必然是 XID 2，普通提交/中止与压实用例不再被描述为 XID 1 判别测试；真正的判别测试是内部目录失败钩子 `internal_catalog_write_failure_retries_on_next_open`，种子改回 1 的启动快照上界失败不再冒充目标回归的证明。 |
