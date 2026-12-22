@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use pg_am_heap::tuple::{decode_tuple, Datum};
+use pg_am_heap::tuple::{decode_tuple, Datum, TupleHeader};
 use pg_am_heap::SlottedPage;
 use pg_storage::engine::StorageEngine;
 use pg_storage::types::{Oid, PageId, TxnId, PAGE_SIZE};
@@ -43,6 +43,9 @@ pub struct RelationRow {
     pub toastrelid: Oid,
     /// `relam`: OID of the access method (`pg_am`).
     pub am: Oid,
+    /// Inserting transaction of this physical row version. Recovery uses the
+    /// non-dropped version to distinguish a new object from an old DROP target.
+    pub xmin: TxnId,
 }
 
 /// A row of `pg_attribute`: one column of one relation.
@@ -164,6 +167,18 @@ impl Catalog {
         snapshot: &Snapshot,
         clog: &dyn ClogAccessor,
     ) -> Result<Self> {
+        Self::open_with_recovery(engine, snapshot, clog, |_| Ok(()))
+    }
+
+    /// Open with one recovery step between physical catalog reading and
+    /// validation. The callback receives every physical `pg_class` version,
+    /// including rows invisible to the opening MVCC snapshot.
+    pub fn open_with_recovery(
+        engine: &StorageEngine,
+        snapshot: &Snapshot,
+        clog: &dyn ClogAccessor,
+        recover: impl FnOnce(&[RelationRow]) -> Result<()>,
+    ) -> Result<Self> {
         engine.clog().set_state(
             crate::bootstrap::BOOTSTRAP_XID,
             pg_storage::clog::TxnState::Committed,
@@ -171,8 +186,7 @@ impl Catalog {
         let bootstrapped = bootstrap::bootstrap_if_needed(engine, snapshot, clog)?;
 
         let result = Self::read_rows(engine, snapshot, clog).and_then(|rows| {
-            // Stage 2 installs DDL-manifest recovery HERE, after the catalog
-            // rows are readable but before validation and self-healing.
+            recover(&rows.oid_relations)?;
             Self::validate_rows(engine, rows)
         });
         match result {
@@ -482,6 +496,7 @@ fn validate_content(
 
 struct TupleRead {
     rows: Vec<Vec<Option<Datum>>>,
+    headers: Vec<TupleHeader>,
     error: Option<CatalogError>,
 }
 
@@ -508,6 +523,7 @@ fn read_tuples_with_visibility(
 ) -> Result<TupleRead> {
     let columns = def.column_types();
     let mut rows = Vec::new();
+    let mut headers = Vec::new();
     let mut read_error = None;
     let mut visited = std::collections::BTreeSet::new();
     let mut current = def.first_page;
@@ -574,6 +590,7 @@ fn read_tuples_with_visibility(
                 is_visible(header.t_xmin, xmax, header.t_cid, snapshot, clog)
             }) {
                 rows.push(values);
+                headers.push(header);
             }
         }
         let next = match SlottedPage::next_page(page) {
@@ -602,6 +619,7 @@ fn read_tuples_with_visibility(
     }
     Ok(TupleRead {
         rows,
+        headers,
         error: read_error,
     })
 }
@@ -677,10 +695,11 @@ fn read_relations(
     snapshot: Option<&Snapshot>,
     clog: &dyn ClogAccessor,
 ) -> Result<Vec<RelationRow>> {
-    read_tuples_with_visibility(engine, &PG_CLASS, snapshot, clog, false)?
-        .rows
+    let read = read_tuples_with_visibility(engine, &PG_CLASS, snapshot, clog, false)?;
+    read.rows
         .iter()
-        .map(|row| {
+        .zip(&read.headers)
+        .map(|(row, header)| {
             Ok(RelationRow {
                 oid: TableOid::new(oid_of(
                     int8_col(row, 0, "pg_class", "oid")?,
@@ -696,6 +715,7 @@ fn read_relations(
                     "reltoastrelid",
                 )?,
                 am: oid_of(int8_col(row, 5, "pg_class", "relam")?, "pg_class", "relam")?,
+                xmin: header.t_xmin,
             })
         })
         .collect()
@@ -901,6 +921,7 @@ mod tests {
                 natts: def.columns.len() as i32,
                 toastrelid: Oid::INVALID,
                 am: crate::system_tables::HEAP_AM_OID,
+                xmin: crate::bootstrap::BOOTSTRAP_XID,
             })
             .collect();
         let attributes: BTreeMap<TableOid, Vec<AttributeRow>> = crate::system_tables::SYSTEM_TABLES

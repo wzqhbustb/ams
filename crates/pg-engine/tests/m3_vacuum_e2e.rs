@@ -618,7 +618,7 @@ fn vacuum_blocking_order_and_lock_free_coexistence() {
     );
 
     // An explicit-txn INSERT queues BEHIND vacuum (FIFO): ordered blocking.
-    let inserter_txn = engine.begin_txn().unwrap();
+    let inserter_txn = engine.begin_txn_arc().unwrap();
     let inserter = {
         let engine = Arc::clone(&engine);
         thread::spawn(move || {

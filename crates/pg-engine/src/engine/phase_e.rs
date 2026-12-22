@@ -158,7 +158,7 @@ impl Engine {
     /// Stage 9: insert a batch under an explicit transaction.
     pub fn insert_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _rows: &[Vec<Value>],
     ) -> Result<Vec<Tid>> {
@@ -168,7 +168,7 @@ impl Engine {
     /// Stage 9: update selected columns by primary key.
     pub fn update_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _key: &[Value],
         _updates: &Updates,
@@ -177,14 +177,14 @@ impl Engine {
     }
 
     /// Stage 9: delete a key, keys, or a filtered set of rows.
-    pub fn delete_in(&self, _txn: &TxnHandle, _table: &str, _target: Target) -> Result<u64> {
+    pub fn delete_in(&self, _txn: &TxnHandle<'_>, _table: &str, _target: Target) -> Result<u64> {
         unsupported("9")
     }
 
     /// Stage 9: increment a numeric column by primary key.
     pub fn increment_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _key: &[Value],
         _column: &str,
@@ -196,7 +196,7 @@ impl Engine {
     /// Stage 9: point-read one row using the transaction's snapshot.
     pub fn get_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _key: &[Value],
     ) -> Result<Option<Vec<Value>>> {
@@ -206,7 +206,7 @@ impl Engine {
     /// Stage 9: point-read several rows using the transaction's snapshot.
     pub fn get_many_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _keys: &[Vec<Value>],
     ) -> Result<Vec<Option<Vec<Value>>>> {
@@ -216,7 +216,7 @@ impl Engine {
     /// Stage 9: read one keyset page using the transaction's snapshot.
     pub fn range_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _query: &RangeQuery,
     ) -> Result<Vec<Vec<Value>>> {
@@ -226,7 +226,7 @@ impl Engine {
     /// Stage 9: unordered filtered scan using the transaction's snapshot.
     pub fn scan_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _filter: Option<&Filter>,
     ) -> Result<Vec<(Tid, Vec<Value>)>> {
@@ -236,7 +236,7 @@ impl Engine {
     /// Stage 9: count rows accepted by a filter using the transaction's snapshot.
     pub fn count_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _filter: Option<&Filter>,
     ) -> Result<u64> {
@@ -246,7 +246,7 @@ impl Engine {
     /// Stage 9: run a filtered BM25 full-text search.
     pub fn fulltext_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _column: &str,
         _query: &str,
@@ -259,7 +259,7 @@ impl Engine {
     /// Stage 9: run an unfiltered nearest-neighbor search.
     pub fn knn_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _column: &str,
         _query: &[f32],
@@ -271,7 +271,7 @@ impl Engine {
     /// Stage 10: run the exact filtered nearest-neighbor contract.
     pub fn knn_filtered_exact(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _column: &str,
         _query: &[f32],
@@ -285,7 +285,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn knn_filtered_approx(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _column: &str,
         _query: &[f32],
@@ -299,7 +299,7 @@ impl Engine {
     /// Stage 13: insert or update by a unique key and return the affected row.
     pub fn upsert_in(
         &self,
-        _txn: &TxnHandle,
+        _txn: &TxnHandle<'_>,
         _table: &str,
         _row: &[Value],
         _key_cols: &[&str],
@@ -339,6 +339,10 @@ pub enum DdlProbeMark {
     AfterRollbackRelease,
     /// DROP page list staged.
     AfterDropStaged,
+    /// One SERIAL-owned sequence was removed during DROP TABLE.
+    SerialSequenceDropped,
+    /// A SERIAL sequence's pg_class marker was written during DROP TABLE.
+    SerialSequenceClassDropped,
 }
 
 #[cfg(any(test, feature = "test-harness"))]
@@ -346,6 +350,8 @@ pub enum DdlProbeMark {
 struct DdlProbeInner {
     armed: Option<(DdlProbeMark, usize)>,
     triggered: bool,
+    /// Rollback compactions run on this engine, for the discriminating tests.
+    compactions: usize,
 }
 
 #[cfg(any(test, feature = "test-harness"))]
@@ -356,11 +362,27 @@ pub(crate) struct DdlProbeState {
 
 #[cfg(any(test, feature = "test-harness"))]
 impl DdlProbeState {
+    /// Count one run of rollback compaction.
+    pub(crate) fn note_catalog_compaction(&self) {
+        self.inner.lock().compactions += 1;
+    }
+
+    pub(crate) fn compaction_count(&self) -> usize {
+        self.inner.lock().compactions
+    }
+
     /// Arm `mark` after skipping `after` occurrences of the same mark.
     fn arm(&self, mark: DdlProbeMark, after: usize) {
         let mut inner = self.inner.lock();
         inner.armed = Some((mark, after));
         inner.triggered = false;
+    }
+
+    /// Whether the armed stop point has already fired (non-consuming query).
+    #[cfg(any(test, feature = "test-harness"))]
+    pub(crate) fn fired(&self, mark: DdlProbeMark) -> bool {
+        let inner = self.inner.lock();
+        inner.triggered && inner.armed.is_some_and(|(armed, _)| armed == mark)
     }
 
     /// Return true exactly once when the armed stop point is reached.
@@ -384,7 +406,9 @@ impl DdlProbeState {
 
 #[cfg(any(test, feature = "test-harness"))]
 impl Engine {
-    /// Arm one deterministic DDL crash stop point (tests only).
+    /// Arm one deterministic DDL crash stop point (tests only). The probe is
+    /// single-slot: arming again replaces the previous mark, so compound
+    /// failure scenarios must be tested separately.
     pub fn arm_ddl_probe(&self, mark: DdlProbeMark, after: usize) {
         self.ddl_probe.arm(mark, after);
     }
@@ -394,12 +418,71 @@ impl Engine {
     pub fn ddl_probe_hit_for_test(&self, mark: DdlProbeMark) -> bool {
         self.ddl_probe.hit(mark)
     }
+
+    /// Observe a production stop point without consuming another hit.
+    #[doc(hidden)]
+    pub fn ddl_probe_fired_for_test(&self, mark: DdlProbeMark) -> bool {
+        self.ddl_probe.fired(mark)
+    }
 }
 
 #[cfg(not(any(test, feature = "test-harness")))]
 impl Engine {
     /// No-op outside test builds: production carries no probe state.
     pub fn arm_ddl_probe(&self, _mark: DdlProbeMark, _after: usize) {}
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+impl Engine {
+    /// Run a callback immediately before an auto-commit's commit record.
+    #[doc(hidden)]
+    pub fn set_before_auto_commit_hook_for_test(&self, hook: Option<fn(&Engine)>) {
+        super::BEFORE_AUTO_COMMIT_HOOK_WITH_ENGINE.with(|slot| slot.set(hook));
+    }
+}
+
+#[cfg(not(any(test, feature = "test-harness")))]
+impl Engine {
+    /// No-op outside test builds.
+    pub fn set_before_auto_commit_hook_for_test(&self, _hook: Option<fn(&Engine)>) {}
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+impl Engine {
+    /// Run a callback after a DROP has released pages but before manifest resolution.
+    #[doc(hidden)]
+    pub fn set_after_ddl_release_hook_for_test(&self, hook: Option<fn(&Engine)>) {
+        super::AFTER_DDL_RELEASE_HOOK.with(|slot| slot.set(hook));
+    }
+}
+
+#[cfg(not(any(test, feature = "test-harness")))]
+impl Engine {
+    /// No-op outside test builds.
+    pub fn set_after_ddl_release_hook_for_test(&self, _hook: Option<fn(&Engine)>) {}
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+impl Engine {
+    /// Run a callback each time rollback compaction has persisted the OID
+    /// high-water mark and is about to reclaim dead catalog rows.
+    #[doc(hidden)]
+    pub fn set_after_abort_oid_persist_hook_for_test(&self, hook: Option<fn(&Engine)>) {
+        super::AFTER_ABORT_OID_PERSIST_HOOK.with(|slot| slot.set(hook));
+    }
+
+    /// How many times rollback compaction has run on this engine (the scans
+    /// count even when they find nothing to reclaim).
+    #[doc(hidden)]
+    pub fn catalog_compaction_count_for_test(&self) -> usize {
+        self.ddl_probe.compaction_count()
+    }
+}
+
+#[cfg(not(any(test, feature = "test-harness")))]
+impl Engine {
+    /// No-op outside test builds.
+    pub fn set_after_abort_oid_persist_hook_for_test(&self, _hook: Option<fn(&Engine)>) {}
 }
 
 #[cfg(any(test, feature = "test-harness"))]

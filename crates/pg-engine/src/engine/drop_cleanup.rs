@@ -116,7 +116,17 @@ impl DropCleanup {
     /// commit: nothing would name its pages if a crash followed.
     pub(crate) fn stage(&self, relation_oid: Oid, pages: Vec<(PageId, u64)>) -> Result<()> {
         let mut pending = self.pending.lock();
-        let previous = pending.insert(relation_oid, pages);
+        let previous = pending.get(&relation_oid).cloned();
+        let mut merged: BTreeMap<PageId, u64> = previous
+            .as_ref()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        // DDL recovery can add a root-only list to the complete DROP list.
+        // Merge instead of replacing so the narrower list cannot hide pages.
+        merged.extend(pages);
+        pending.insert(relation_oid, merged.into_iter().collect());
         if let Err(error) = self.persist_locked(&pending, "staged DROP") {
             match previous {
                 Some(previous) => {
@@ -150,10 +160,27 @@ impl DropCleanup {
     /// reused since, are dropped from the list without touching the new
     /// tenant.
     pub(crate) fn release(&self, storage: &StorageEngine, context: &str) {
+        self.release_impl(storage, None, context);
+    }
+
+    /// Release only one relation's staged pages. Transactional DDL keeps
+    /// several generations staged concurrently, so a global release could
+    /// reclaim a live same-name replacement or an uncommitted DROP's victim.
+    pub(crate) fn release_relation(
+        &self,
+        storage: &StorageEngine,
+        relation_oid: Oid,
+        context: &str,
+    ) {
+        self.release_impl(storage, Some(relation_oid), context);
+    }
+
+    fn release_impl(&self, storage: &StorageEngine, scope: Option<Oid>, context: &str) {
         let candidates: Vec<(Oid, PageId, u64)> = {
             let pending = self.pending.lock();
             pending
                 .iter()
+                .filter(|(relation_oid, _)| scope.is_none_or(|scope| scope == **relation_oid))
                 .flat_map(|(relation_oid, pages)| {
                     pages
                         .iter()
@@ -308,6 +335,30 @@ mod tests {
 
     fn on_freelist(engine: &StorageEngine, page_id: PageId) -> bool {
         engine.page_allocator().lock().freelist().contains(&page_id)
+    }
+
+    #[test]
+    fn staging_merges_a_root_only_list_with_the_complete_drop_list() {
+        let tmp = TempDir::new().unwrap();
+        let engine = StorageEngine::open(tmp.path(), &StorageConfig::new(tmp.path())).unwrap();
+        let first = engine.buffer_pool().new_page().unwrap().page_id();
+        let second = engine.buffer_pool().new_page().unwrap().page_id();
+        let generations =
+            [first, second].map(|page| engine.buffer_pool().page_generation(page).unwrap());
+        let cleanup = DropCleanup::open(tmp.path()).unwrap();
+        cleanup
+            .stage(Oid(7), vec![(first, generations[0])])
+            .unwrap();
+        cleanup
+            .stage(Oid(7), vec![(second, generations[1])])
+            .unwrap();
+        assert_eq!(
+            DropCleanup::stored(tmp.path()),
+            vec![(
+                Oid(7),
+                vec![(first, generations[0]), (second, generations[1])]
+            )]
+        );
     }
 
     /// Phase one makes the list durable and releases nothing: the DROP has

@@ -1,7 +1,7 @@
 # Phase E Coding Plan：EAM enablement — 多页目录、事务性 DDL、库接口、类型与完整性
 
-版本：v1.8（2026-12-18）
-依据：`docs/phase-e-tech-selection.md` v1.10（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
+版本：v1.16（2026-12-22）
+依据：`docs/phase-e-tech-selection.md` v1.18（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
 前置：Phase 1–4a 与 Phase 5b-1（PR #10）已合入。本文只写「按什么顺序做、动哪些代码、每个 Stage 怎么验收」；设计与取舍的理由都在技术选型文档里，本文引用它的节号（下文不带文件名的 § 节号都指它），不复述。开工基线是 `77bf129`，文中的行号都对着它。路径约定与技术选型相同：`engine.rs`、`executor.rs`、`planner.rs`、`sql.rs` 在 `crates/pg-engine/src/` 下，其余写 crate 相对路径。
 
 ---
@@ -183,12 +183,12 @@ cargo test -p pg-storage --test superblock_v2_migration   # 按新语义改写�
 
 | 任务 | 交付物 |
 |---|---|
-| 文件格式 | 新模块 `crates/pg-engine/src/engine/ddl_manifest.rs`，做法同 `drop_cleanup.rs`：`MetadataFrame` 定长帧加校验、`write_atomic` 原子替换。每个 DDL 事务一个文件 `meta/ddl-in-progress/<xid>`。条目三种：对象（OID、类别、根页、`dropped` 标记）、页块（索引 OID 加一串页号）、格式版本 |
+| 文件格式 | 新模块 `crates/pg-engine/src/engine/ddl_manifest.rs`，做法同 `drop_cleanup.rs`：`MetadataFrame` 定长帧加校验、`write_atomic` 原子替换。每个 DDL 事务一个主文件 `meta/ddl-in-progress/<xid>` 保存对象（OID、类别、根页、`dropped` 标记）与格式版本；页块（索引 OID 加一串页号）写入独立的 `<xid>.chunk.<seq>` 文件，追加时不重写主文件 |
 | 登记点 | 建表：`create_table_inner`（`engine.rs:2866` 起）在堆根页与 TOAST 根页都分配之后、第一条目录行之前，一次落盘。HNSW：目录页、元数据页、sidecar map 的元数据页建成之后（`engine.rs:3760-3777`）。B+Tree bulk build：元数据页分配之后登记一次（`crates/pg-am-btree/src/bulkload.rs:98-100`），之后每 `ddl_manifest_chunk_pages` 页追加一块。倒排不占页，序列是目录行，都不登记 |
 | 清除 | 提交记录落盘之后、回滚释放页之后删除。顺序不得反：先删清单后提交，中间崩溃就没有线索 |
 | 恢复 | 枚举 `meta/ddl-in-progress/`，在打开顺序里位于目录读取之后、自愈之前。每个对象按不计可见性的目录行取属主 XID 并查提交状态：属主已提交且条目不带 `dropped` 则不动，否则释放。有根页的用 `collect_relation_pages` 的收集器沿链收集，收集器增加「以清单里的根页为首页的临时条目」入口；页块直接释放。都带代际校验 |
 | 兜底普查 | 清单读不出来才运行，两道互相独立的检查都通过才释放（技术选型 §5.2.3）。普查要认得惰性创建的内部关系与分配器的元数据页 |
-| 崩溃探针 | `DdlProbeMark` 的标记：`HeapRootAllocated`、`ToastRootAllocated`、`ManifestFlushed`、`CatalogRow(name)`、`HnswDirAllocated`、`HnswMetaAllocated`、`HnswMapAllocated`、`BtreeMetaAllocated`、`BtreeChunkFlushed`、`BtreeRootPublished`、`BeforeCommit`、`AfterCommit`、`AfterRollbackRelease`、`AfterDropStaged`。`crash(engine)` 在探针触发后 `mem::forget`，测试随即重开 |
+| 崩溃探针 | `DdlProbeMark` 的标记：`HeapRootAllocated`、`ToastRootAllocated`、`ManifestFlushed`、`CatalogRow(name)`、`HnswDirAllocated`、`HnswMetaAllocated`、`HnswMapAllocated`、`BtreeMetaAllocated`、`BtreeChunkFlushed`、`BtreeRootPublished`、`BeforeCommit`、`AfterCommit`、`AfterRollbackRelease`、`AfterDropStaged`、`SerialSequenceDropped`、`SerialSequenceClassDropped`。`crash(engine)` 在探针触发后 `mem::forget`，测试随即重开。探针是单槽：一次只 arm 一个停点，重新 arm 会替换前一个，复合故障必须分开实验 |
 
 ### 2c DROP 与同名重建（约 2 天）
 
@@ -205,6 +205,7 @@ cargo test -p pg-storage --test superblock_v2_migration   # 按新语义改写�
 
 ```bash
 cargo test -p pg-engine --test phase_e_ddl_txn
+cargo test -p pg-engine --test phase4a_sequence
 cargo test -p pg-engine            # 全量：既有的崩溃测试不受影响
 cargo test -p pg-wire
 ```
@@ -213,13 +214,13 @@ cargo test -p pg-wire
 - 初始化之后首个用户显式事务（技术选型 §12.2）：新库上 `BEGIN; CREATE TABLE t; COMMIT;`，重开后 `t` 在；换成 `ROLLBACK`，重开后 `t` 不存在，`allocated_pages` 回到开始前。这里不假定该事务一定拿到 XID 2，因为打开时会先执行内部 DDL。Stage 1 里事务内 DDL 仍被拒绝，这一例到这里才跑得起来。
 - 同一事务里 `CREATE TABLE` 之后紧跟 `CREATE INDEX` 与 `INSERT`，本事务可见，另一个并发事务在提交前看不到。
 - `ams_current.sql` 的 78 条在一个事务里全部通过；中途让第 40 条失败并回滚，库里不留任何一张表，`allocated_pages` 回到开始前。
-- 崩溃矩阵的停点按技术选型 §12.2 逐个列出，每个停点各杀一次。重开后核对三件事：已提交的都在，未提交的都不在，多出来的已分配页不超过所在窗口的上限（建表 2 页、HNSW 建索引 3 页、HNSW 回填 1 页、B+Tree 的元数据页 1 页、B+Tree 的最后一块 256 页）。
+- 崩溃矩阵的停点按技术选型 §12.2 逐个列出，每个停点各杀一次。重开后核对三件事：已提交的都在，未提交的都不在，多出来的已分配页不超过所在窗口的上限（建表 2 页、HNSW 建索引 4 页、HNSW 回填 1 页、B+Tree 的元数据页 1 页、B+Tree 的最后一块 256 页）。
 - 同名重建：`DROP INDEX idx; CREATE INDEX idx …; ROLLBACK` 之后旧索引完整恢复，新对象的页全部回收。换成 `COMMIT` 则新索引可用、旧索引的页全部释放。提交之后、删清单之前杀进程，重开结果相同。表的同名重建与「建了又删再建同名」各一例。
 - `DROP INDEX` 未提交时杀进程：重开后索引可用，它的页一个不少。
 - 构建快照：线程 T `begin_txn()` 并保持；线程 W 插入一行并提交；T 再 `CREATE INDEX` 并提交，新快照经索引能查到 W 的那一行。B+Tree、唯一索引、HNSW backfill 各一例。T 在建索引之前自己写入的行也在索引里。
 - 锁：未提交的 `DROP TABLE s`（`s` 带 `SERIAL`）不阻塞另一会话对别的带 `SERIAL` 的表做 `INSERT`。
 - 读数：78 条在一个事务里的总耗时，对比逐条 auto-commit，不慢于 1.2 倍（初值）。47 条的 `ams_complete.sql` 留到 Stage 13。
-- 判别性八条，改回去必须失败：清单改回只记 OID（「TOAST 根页已分配、清单尚未落盘」处的页收不回来）；去掉分块（B+Tree 构建途中杀进程，整棵树泄漏）；去掉 `dropped` 标记（建了又删的对象在提交后崩溃时泄漏）；注册表改回按名字覆盖的单条目（同名重建后回滚，旧索引找不回来）；`relation_name_exists` 改回 `TxnId::INVALID` 的快照（同名重建报重名）；清单的存活判据改回只查表注册表（`DROP INDEX` 未提交时崩溃，页被释放）；构建快照改回事务开始时的快照（W 的那一行经索引查不到）；把 `next_txn_id` 的种子改回 1（新库上第一条 `BEGIN … ROLLBACK` 里的 `CREATE TABLE` 重开后出现）。
+- 判别性清单，改回去必须失败：清单改回只记 OID（「TOAST 根页已分配、清单尚未落盘」处的页收不回来）；去掉分块（B+Tree 构建途中杀进程，整棵树泄漏）；去掉 `dropped` 标记（建了又删的对象在提交后崩溃时泄漏）；注册表改回按名字覆盖的单条目（同名重建后回滚，旧索引找不回来）；`relation_name_exists` 改回 `TxnId::INVALID` 的快照（同名重建报重名）；清单的存活判据改回只查表注册表（`DROP INDEX` 未提交时崩溃，页被释放）；构建快照改回事务开始时的快照（W 的那一行经索引查不到）；去掉每次打开把 XID 1 标为已提交的处理（内建类型与系统关系读取失败），以及内部目录失败钩子 `internal_catalog_write_failure_retries_on_next_open`（打开期内部 DDL 若拿到 XID 1，部分写入的序列目录会在重开时复活）；把 `next_txn_id` 的种子改回 1 只会在打开时因快照上界失败，不能作为目标回归的证明。另需覆盖本轮回归：`unmark_ddl_dropped_oids` 改成空迭代时，事务内 B+Tree 与已提交 HNSW 两条 DROP 失败再提交用例必须丢页并报错；SERIAL 部分恢复用例去掉进度递增后必须在重开再插入时失败；通用 DDL 错误路径恢复推进命令计数时，嵌套 SERIAL WAL 失败必须复现 panic；HNSW map 改回经基础注册表查找时，400 向量后删表必须泄漏两页；OID 持久化不得再触发全量 checkpoint。v1.16 再补四条：去掉 `persist_next_oid` 调用，或把它挪到目录死行回收之后，`ddl_abort_persists_oid_once_without_full_checkpoint` 钩子里的「OID 已落盘」断言必须失败（另有不检查点直接崩溃重开的用例）；纯 DML 回滚也执行压实时，`plain_dml_abort_does_not_compact_or_checkpoint_catalogs` 的压实计数必须失败；显式事务里失败的 CREATE TABLE、CREATE INDEX、多行 INSERT 之后 `commit` 必须被拒绝，回滚后重开不得留下对象，而补偿成功的失败 DROP 仍可提交。
 
 ---
 
@@ -318,7 +319,7 @@ cargo test -p pg-am-hnsw
 | 整数字面量与浮点列 | `WHERE x < 1` 在浮点列上按数值比较（今天报错，`engine.rs:8754-8766`）。参数绑定仍要求类型精确一致，不引入隐式转换 |
 | `BIGSERIAL` | 解析：`sql.rs:690-697` 的类型关键字表里今天没有它。`BIGINT` 列加序列默认值，复用 `SERIAL` 的全部机制；列值不再截到 i32（`engine.rs:8695-8699`）。`SERIAL` 保持 32 位 |
 | 列 `DEFAULT` | 目录布局换成四列 `(rel_oid, attnum, default_kind, payload)`（`crates/pg-engine/src/sequence.rs:78-82`）；`pg_attribute` 新增 `attmissingval`，类型 `BYTEA`。解析器放开列级 `DEFAULT`（`sql.rs:1074-1078`）；`build_insert_values`（`engine.rs:8619-8703`）物化；常量按列类型解释，不匹配在建表时报错。`BYTEA` 作为目录列类型是第一次：按 Stage 0 的核对改 `system_tables.rs:473` 的断言，并确认目录行的编解码路径支持它 |
-| 多列命名 B+Tree | 语法 `CREATE [UNIQUE] INDEX [name] ON t (col [, …])`（命名索引今天在执行时被拒，`engine.rs:7252-7257`）。首版不支持 `DESC` 键与部分索引 |
+| 多列命名 B+Tree | 语法 `CREATE [UNIQUE] INDEX [name] ON t (col [, …])`（单列命名索引已在 Stage 2 打通，本步扩展为多列与 `UNIQUE`）。首版不支持 `DESC` 键与部分索引 |
 | 多列键编码 | 每列一段，段依次拼接，末尾仍是 10 字节的 TID 尾段（`crates/pg-am-btree/src/page.rs:28-36`）。定宽列用符号位翻转的大端，与单列键相同；`Text`、`Bytea` 把数据里的每个 `0x00` 转义为 `0x00 0xFF`，段尾追加 `0x00 0x00`；`NULL` 的段首字节是 `0x01`，非空是 `0x00`，`NULL` 排在所有值之后。上限 `MAX_INDEX_KEY_BYTES`（`key.rs:28`）按编码后的整键计算，超限在建索引时报错 |
 | 含 `NULL` 键 | 多列索引索引含 `NULL` 键的行，否则「首列等值、次列为 `NULL`」的行无法被只约束首列的查询找到。单列索引的行为不改 |
 | 目录与注册表 | `pg_index` 增加键的列号序列（`crates/pg-catalog/src/system_tables.rs:245-281`；`indnatts`、`indisunique`、`indisprimary` 三列已有）。`pg_class.relname` 存用户给的名字，未命名沿用 `{表}_{列}_idx`。`IndexEntry`（`engine.rs:497-519`）增加 `name`、`columns`、`key_types`、`unique`。倒排索引「按用户名查重、落盘派生名」的不一致（`engine.rs:3539-3543` 对 `engine.rs:4655-4662`）改为落盘用户名 |
@@ -792,3 +793,18 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 | v1.6 | 2026-12-17 | Stage 1 第二轮对抗审查返工：目录行不可解码不再被静默跳过，而是显式失败并进入自愈闸门；`build_registry` 在分配前校验 `relnatts` 非负且与实际属性行数一致，关闭用户表被静默截断与 `capacity overflow` 两条路径。新增三个回归：第二个用户属性损坏必须拒绝打开、负数 `relnatts` 返回受控 `Corrupted`、属性数不匹配返回受控 `Corrupted`。 |
 | v1.7 | 2026-12-17 | Stage 1 第三轮复核补充：明确通用目录压实必须由关系 `AccessExclusive` 或等价机制串行化，`scan_dead_tuples` 只是提示清单，放宽 `ddl_lock` 前必须重新证明（Stage 2a 锁核对项）。统一 `BOOTSTRAP_TXN_ID` 与 `FIRST_NON_BOOTSTRAP_TXN_ID` 并加常量断言；`CatalogFull` 错误文本改为目录行过大；更新 `relation_name_exists` 的 bootstrap 可见性注释。测试改用“首用户事务”表述，既有内部目录失败钩子标注为 XID 1 判别测试，手工 committed 行显式写 CLOG；计划同步为先解码再判可见、死元组检查限定链头页。 |
 | v1.8 | 2026-12-18 | 修正 XID 1 验收表述：被测事务统一称为初始化之后的首个用户事务，不再假定它一定是 XID 2；普通压实回归不再声称具有 XID 1 判别力。明确真正的判别测试是 `phase4a_sequence.rs` 的 `internal_catalog_write_failure_retries_on_next_open`，种子改回 1 只会在打开时因快照上界失败，不能替代该判别测试（Stage 1 验收、Stage 2a 首事务验收）。 |
+
+| v1.9 | 2026-12-18 | Stage 2 实现与自审：事务级 DDL 覆盖层按 OID 保存同名多代对象，支持 CREATE/DROP TABLE、CREATE/DROP INDEX、CREATE SEQUENCE、HNSW 与倒排索引；命令计数器在 SQL 与库入口统一推进，锁后构建快照包含后来提交及本事务写入。新增按 XID 的 DDL manifest、B+Tree 分块登记、提交/回滚/崩溃恢复与损坏清单的两道兜底普查；DROP 页清单按 OID 合并，避免根页子集覆盖完整清单。SQL 补齐 DROP [IF EXISTS] 与 CREATE INDEX IF NOT EXISTS。`ams_current.sql` 的 78 条单事务提交、失败整体回滚及页数恢复通过；最终复测 auto-commit 3.648s、单事务 2.567s（0.70×，满足 1.2× 初值）。Stage 2 定向回归及最终 workspace 全量回归通过，Clippy、rustdoc、fmt 与 Rust 1.86 MSRV 通过。 |
+
+| v1.10 | 2026-12-18 | Stage 2 对抗审查返工：倒排索引查重统一走 `index_exists_for`，修复已提交索引在同事务 DROP 后无法重建及不同名重复索引被接受的问题。DDL manifest 恢复遇到非 XID 文件名（包括原子写留下的 `.pg_rust_tmp`）时强制运行兜底普查，关闭崩溃在 rename 前的页泄漏窗口。新增倒排索引同名重建、同列重复索引拒绝与原子临时清单回收三条回归；最终复测通过。 |
+
+| v1.11 | 2026-12-18 | Stage 2 第二轮对抗审查返工：非 XID 的 DDL 临时清单在兜底普查成功后删除，避免每次重开都重复全库扫描；连续重开回归确认页数恢复且临时文件不残留。 |
+
+| v1.12 | 2026-12-20 | Stage 2 深入对抗审查返工：回滚目录压实只在有 DDL 写入时执行并移到表锁释放之后，关闭回滚死锁且避免纯 DML 每次中止都全链压实。`generation_matches` 只接受当前代际，禁止按空闲链表放行旧链，新增活页复用回归。B+Tree 改为逐页上报分配，补齐 14 个真实停点的崩溃矩阵。自动建索引的注册表与 HNSW handle 改为提交成功后发布。manifest 改为主文件加独立分块文件，避免平方级重写并绕开 64 MiB 上限。补充 HNSW 实际 4 页窗口、phase4a_sequence 验收命令与 XID 1 判别措辞。 |
+
+| v1.13 | 2026-12-21 | Stage 2 补丁复核返工：DROP 在目录标记写完后失败时，以新的命令计数恢复表、索引及 SERIAL 元数据，并撤销 manifest 的 `dropped` 标记，事务随后提交也不能释放活页；SERIAL 恢复保留已预留高位。`DROP TABLE` 同事务创建的索引随表回收。命名单列 B+Tree 在 auto-commit、显式事务与重开后统一可用。HNSW 目录页与元数据页探针移到真实分配点，逐停点断言 1/2/4 页泄漏上限及执行确实中断。回滚压实合并为一次 checkpoint，新增锁释放先于压实、并发 DROP 不死锁及 checkpoint 次数回归。`phase_e_ddl_txn` 增至 46 条。 |
+
+| v1.14 | 2026-12-21 | Stage 2 补偿复核返工：通用 DDL 失败路径不再推进命令计数，消除嵌套 SERIAL 写入时的 `RefCell` panic；仅 DROP 补偿在自己的入口推进。序列高水位读取前进一个命令，支持补偿后同事务多行 SERIAL 插入。auto-commit 依赖中止恢复可见性，不再执行无效补偿；显式 DROP 按实际标记与 SERIAL 进度恢复，部分处理也可恢复，补偿失败强制事务中止。未提交 HNSW 的 sidecar map 直接按元页打开并暂存增长后的页，400 向量后删表不再泄漏两页。补 TOAST、倒排、动态页号及异常路径回归，`phase_e_ddl_txn` 增至 53 条。 |
+
+| v1.15 | 2026-12-22 | Stage 2 变异测试返工：新增事务内 B+Tree 与已提交 HNSW 的 manifest 撤销判别，覆盖 600 键、页复用与重开；SERIAL 部分恢复增加重开再插入，确保进度计数可判别。正文补齐 DROP 失败补偿、序列超前读、HNSW map 直开与 PostgreSQL 事务语义偏离；探针清单补两个 SERIAL 停点并注明单槽限制。目录回收改用 `persist_next_oid` 只写 superblock 双副本，避免全量 checkpoint 刷脏页。`phase_e_ddl_txn` 增至 55 条。 |
+| v1.16 | 2026-12-22 | Stage 2 复核返工：库接口下写语句失败后拒绝提交——DROP 以外的 DDL 在语句级入口 `run_ddl_statement` 标记，DML 在 `exec_parsed` 标记，DROP 走补偿路径不标记；写入之前失败的语句不影响事务。测试钩子改名 `set_after_abort_oid_persist_hook_for_test` 并移到 OID 落盘之后，新增压实计数 `catalog_compaction_count_for_test`；superblock 的 `write_metadata` 先写非活动副本并补单测。新增 6 条用例，`phase_e_ddl_txn` 增至 61 条。 |

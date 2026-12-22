@@ -836,6 +836,12 @@ impl StorageEngine {
         self.checkpoint.set_next_oid_source(source);
     }
 
+    /// Persist only the allocator's OID high-water mark, without flushing
+    /// dirty pages or advancing the redo LSN.
+    pub fn persist_next_oid(&self) -> Result<()> {
+        self.checkpoint.persist_next_oid()
+    }
+
     /// Manually trigger a checkpoint.
     pub fn trigger_checkpoint(&self) -> Result<Lsn> {
         self.checkpoint.trigger_checkpoint()

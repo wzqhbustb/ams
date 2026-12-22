@@ -785,7 +785,7 @@ fn graph_cold_update_keeps_node_visible_to_concurrent_writer() {
     let second_engine = Arc::clone(&engine);
     let second_barrier = Arc::clone(&barrier);
     let second_thread = std::thread::spawn(move || {
-        let second = second_engine.begin_txn().unwrap();
+        let second = second_engine.begin_txn_arc().unwrap();
         second_barrier.wait();
         let result = second_engine.exec(
             Some(&second),
@@ -835,7 +835,7 @@ fn graph_uncommitted_delete_keeps_edge_visible_to_concurrent_delete() {
     let second_engine = Arc::clone(&engine);
     let second_barrier = Arc::clone(&barrier);
     let second_thread = std::thread::spawn(move || {
-        let second = second_engine.begin_txn().unwrap();
+        let second = second_engine.begin_txn_arc().unwrap();
         second_barrier.wait();
         let result = second_engine.exec(Some(&second), "GRAPH DELETE EDGE memory 1");
         (second, result)

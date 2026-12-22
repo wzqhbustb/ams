@@ -49,6 +49,14 @@ pub enum Statement {
     CreateSequence {
         name: String,
     },
+    DropTable {
+        name: String,
+        if_exists: bool,
+    },
+    DropIndex {
+        name: String,
+        if_exists: bool,
+    },
     CreateGraph {
         name: String,
         directed: bool,
@@ -120,6 +128,8 @@ pub enum Statement {
         opclass: Option<VectorOpclass>,
         /// Optional `WITH (fulltext_index = 'bm25')` declaration for inverted.
         fulltext_index: Option<String>,
+        /// `IF NOT EXISTS`: an existing matching index is a no-op.
+        if_not_exists: bool,
     },
 }
 
@@ -308,6 +318,10 @@ enum Token {
     Commit,
     Rollback,
     Create,
+    Drop,
+    If,
+    Exists,
+    Not,
     Explain,
     Table,
     Insert,
@@ -648,6 +662,10 @@ impl<'a> Tokenizer<'a> {
             "COMMIT" => Token::Commit,
             "ROLLBACK" => Token::Rollback,
             "CREATE" => Token::Create,
+            "DROP" => Token::Drop,
+            "IF" => Token::If,
+            "EXISTS" => Token::Exists,
+            "NOT" => Token::Not,
             "EXPLAIN" => Token::Explain,
             "TABLE" => Token::Table,
             "INSERT" => Token::Insert,
@@ -838,6 +856,7 @@ impl Parser {
                 Ok(Statement::Explain(Box::new(self.parse_statement()?)))
             }
             Token::Create => self.parse_create(),
+            Token::Drop => self.parse_drop(),
             Token::Graph => self.parse_graph(),
             Token::Insert => self.parse_insert(),
             Token::Select => self.parse_select(),
@@ -859,6 +878,42 @@ impl Parser {
             other => Err(EngineError::InvalidArgument(format!(
                 "expected TABLE, INDEX, SEQUENCE or GRAPH after CREATE, got {other:?}"
             ))),
+        }
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement> {
+        self.bump(); // DROP
+        let table = match self.bump() {
+            Token::Table => true,
+            Token::Index => false,
+            other => {
+                return Err(EngineError::InvalidArgument(format!(
+                    "expected TABLE or INDEX after DROP, got {other:?}"
+                )))
+            }
+        };
+        let if_exists = if matches!(self.peek(), Token::If) {
+            self.bump();
+            self.eat(&Token::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = if table {
+            self.eat_ident()?
+        } else if matches!(self.peek(), Token::Int(_)) {
+            let Token::Int(prefix) = self.bump() else {
+                unreachable!()
+            };
+            format!("{prefix}{}", self.eat_ident()?)
+        } else {
+            self.eat_ident()?
+        };
+        self.eat(&Token::Eof)?;
+        if table {
+            Ok(Statement::DropTable { name, if_exists })
+        } else {
+            Ok(Statement::DropIndex { name, if_exists })
         }
     }
 
@@ -1084,7 +1139,15 @@ impl Parser {
 
     fn parse_create_index(&mut self) -> Result<Statement> {
         self.bump(); // INDEX
-                     // Optional index name (Phase 4a: `CREATE INDEX name ON ...`).
+        let if_not_exists = if matches!(self.peek(), Token::If) {
+            self.bump();
+            self.eat(&Token::Not)?;
+            self.eat(&Token::Exists)?;
+            true
+        } else {
+            false
+        };
+        // Optional index name (Phase 4a: `CREATE INDEX name ON ...`).
         let name = if matches!(self.peek(), Token::Ident(_)) {
             Some(self.eat_ident()?)
         } else {
@@ -1153,6 +1216,7 @@ impl Parser {
             method,
             opclass,
             fulltext_index,
+            if_not_exists,
         })
     }
 
@@ -1731,6 +1795,8 @@ pub(crate) fn max_parameter_index(stmt: &Statement) -> usize {
         | Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::CreateSequence { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. }
         | Statement::CreateGraph { .. }
         | Statement::SequenceQuery { .. } => 0,
     }
@@ -2131,6 +2197,7 @@ mod tests {
                 method: Some(IndexMethod::Inverted),
                 opclass: None,
                 fulltext_index: Some("bm25".to_string()),
+                if_not_exists: false,
             }
         );
         assert!(parse(
@@ -2393,5 +2460,33 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parse_drop_and_conditional_ddl() {
+        assert_eq!(
+            parse("DROP TABLE IF EXISTS t").unwrap(),
+            Statement::DropTable {
+                name: "t".to_string(),
+                if_exists: true,
+            }
+        );
+        assert_eq!(
+            parse("DROP INDEX idx").unwrap(),
+            Statement::DropIndex {
+                name: "idx".to_string(),
+                if_exists: false,
+            }
+        );
+        assert!(matches!(
+            parse("CREATE INDEX IF NOT EXISTS ON t (id)").unwrap(),
+            Statement::CreateIndex {
+                if_not_exists: true,
+                ..
+            }
+        ));
+        assert!(parse("DROP VIEW t").is_err());
+        assert!(parse("DROP TABLE IF t").is_err());
+        assert!(parse("CREATE INDEX IF EXISTS ON t (id)").is_err());
     }
 }

@@ -56,8 +56,16 @@ pub(crate) fn execute(
         // scan, regardless of whether the planner selects ANN or a fallback.
         prepare_distance(entry, expr)?;
     }
-    let request =
-        build_request_with_extra(engine, table, entry, filter, extra_filter, order_by, limit)?;
+    let request = build_request_with_extra(
+        engine,
+        snap,
+        table,
+        entry,
+        filter,
+        extra_filter,
+        order_by,
+        limit,
+    )?;
     let mut plan = plan_for_predicate(&request)?;
     let mut fallback_reason = None;
     let rows = match &mut plan.spec {
@@ -255,7 +263,7 @@ pub(crate) fn bm25_scores(
     let mut scores = std::collections::HashMap::new();
     if use_inverted {
         let (index_entry, _) = engine
-            .indexes_of(entry)
+            .indexes_of_for_xid(snap.current_xid(), entry)
             .into_iter()
             .find(|(index, _)| {
                 index.kind == AmKind::Inverted && index.column.eq_ignore_ascii_case(&expr.column)
@@ -541,17 +549,20 @@ pub(crate) fn sort_by_distance(
 #[cfg(test)]
 pub(crate) fn build_request(
     engine: &Engine,
+    snap: &Snapshot,
     table: &str,
     entry: &TableEntry,
     filter: &Option<Filter>,
     order_by: &Option<OrderByKind>,
     limit: &Option<usize>,
 ) -> Result<ScanRequest> {
-    build_request_with_extra(engine, table, entry, filter, &None, order_by, limit)
+    build_request_with_extra(engine, snap, table, entry, filter, &None, order_by, limit)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_request_with_extra(
     engine: &Engine,
+    snap: &Snapshot,
     table: &str,
     entry: &TableEntry,
     filter: &Option<Filter>,
@@ -580,7 +591,7 @@ pub(crate) fn build_request_with_extra(
         });
     let mut snapshot_frontier = engine.storage().wal_writer().synced_lsn();
     let indexes = engine
-        .indexes_of(entry)
+        .indexes_of_for_xid(snap.current_xid(), entry)
         .into_iter()
         .map(|(idx, _)| {
             let is_hnsw = matches!(idx.kind, AmKind::Hnsw);
@@ -589,7 +600,9 @@ pub(crate) fn build_request_with_extra(
             {
                 // Only a usable ANN shape pays the lazy-open cost, and only
                 // for the distance column's own index.
-                let params = engine.hnsw_handle(&idx)?.params();
+                let params = engine
+                    .hnsw_handle_for_xid(snap.current_xid(), &idx)?
+                    .params();
                 let opclass = match params.metric {
                     pg_am_hnsw::Metric::L2 => crate::sql::VectorOpclass::VectorL2Ops,
                     pg_am_hnsw::Metric::Cosine => crate::sql::VectorOpclass::VectorCosineOps,
@@ -605,7 +618,7 @@ pub(crate) fn build_request_with_extra(
             {
                 // require_fresh catches up before planning. allow_stale uses
                 // the current sealed generation and preserves the stale marker.
-                let metadata = engine.refresh_inverted(&idx, entry)?;
+                let metadata = engine.refresh_inverted_for_xid(&idx, entry, snap.current_xid())?;
                 // Administrative seal/merge markers may follow the consumed
                 // data frontier. They do not make this refreshed plan stale;
                 // any later heap commit still forces the snapshot fallback.
@@ -704,8 +717,16 @@ pub(crate) fn explain(
         .as_ref()
         .map(|filter| filter_to_predicate(engine, entry, filter))
         .transpose()?;
-    let request =
-        build_request_with_extra(engine, table, entry, filter, extra_filter, order_by, limit)?;
+    let request = build_request_with_extra(
+        engine,
+        snap,
+        table,
+        entry,
+        filter,
+        extra_filter,
+        order_by,
+        limit,
+    )?;
     let mut plan = plan_for_predicate(&request)?;
     let key_too_large = predicate.as_ref().is_some_and(|predicate| {
         matches!(
@@ -779,7 +800,7 @@ fn execute_btree(
         Err(pg_am_btree::BTreeError::KeyTooLarge(_)) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let index = engine.btree_index(table, &filter.column)?;
+    let index = engine.btree_index_for_xid(snap.current_xid(), table, &filter.column)?;
     let candidates = match filter.op {
         CmpOp::Eq => index.lookup_all(&key)?,
         CmpOp::Lt => index

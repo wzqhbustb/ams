@@ -78,6 +78,8 @@ impl ExecutionPath {
             Statement::CreateTable { .. }
             | Statement::CreateIndex { .. }
             | Statement::CreateSequence { .. }
+            | Statement::DropTable { .. }
+            | Statement::DropIndex { .. }
             | Statement::CreateGraph { .. } => Self::Ddl,
             Statement::GraphAddNode { .. } | Statement::GraphAddEdge { .. } => Self::Insert,
             Statement::GraphUpdateNode { .. } => Self::Update,

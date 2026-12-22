@@ -238,6 +238,7 @@ impl Engine {
                         snap, graph_oid, index_oid, kind, meta_page,
                     )?;
                     self.indexes.write().push(IndexEntry {
+                        name: format!("{graph_oid}_{}_graph_idx", graph_key_column(kind)),
                         kind: AmKind::Graph,
                         inverted: None,
                         index_oid,
@@ -294,7 +295,7 @@ impl Engine {
                 self.graphs.write().insert(name.to_string(), graph);
                 Ok(())
             },
-            || {
+            |_| {
                 self.heap.unregister_toast_relation(graph_oid);
                 self.heap.drop_relation(graph_oid);
                 self.heap.drop_relation(toast_oid);
@@ -349,7 +350,7 @@ impl Engine {
                 Ok(())
             },
             || self.drop_graph_storage(name, &graph),
-            || {
+            |_| {
                 // The marker did not commit: the staged list must release
                 // nothing.
                 self.drop_cleanup.unstage(graph.metadata.oid);
@@ -394,7 +395,8 @@ impl Engine {
             .lock()
             .remove(&graph.metadata.edge_sequence_oid);
 
-        self.drop_cleanup.release(&self.storage, "graph DROP");
+        self.drop_cleanup
+            .release_relation(&self.storage, graph.table.oid, "graph DROP");
         self.forget_dropped_relation(&graph.table);
         remove_graph_directory(self.storage.data_dir(), graph.metadata.oid);
         Ok(())
@@ -441,6 +443,7 @@ impl Engine {
         let edge_id = self.nextval_oid_with_batch(
             graph.metadata.edge_sequence_oid,
             GRAPH_EDGE_SEQUENCE_RESERVATION,
+            None,
         )?;
         let item = GraphItem::edge(edge_id, source_node_id, target_node_id, properties)
             .map_err(graph_error)?;

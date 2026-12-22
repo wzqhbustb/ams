@@ -71,7 +71,7 @@ struct GcFailedWork {
     error: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct GcDropUndo {
     failed: Option<GcFailedWork>,
     last_error: Option<String>,
@@ -1543,7 +1543,7 @@ mod tests {
             .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
             .unwrap();
         engine.exec(None, "INSERT INTO t VALUES (1, 'a')").unwrap();
-        let txn = engine.begin_txn().unwrap();
+        let txn = engine.begin_txn_arc().unwrap();
         engine
             .exec(Some(&txn), "INSERT INTO t VALUES (2, 'b')")
             .unwrap();

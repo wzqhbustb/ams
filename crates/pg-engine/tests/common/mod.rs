@@ -45,7 +45,7 @@ pub fn assert_schema(engine: &Engine, sql: &str, expected_indexes: usize) {
 }
 
 /// Produce EXPLAIN output as text without executing the inner plan.
-pub fn explain(engine: &Engine, txn: &TxnHandle, sql: &str) -> String {
+pub fn explain(engine: &Engine, txn: &TxnHandle<'_>, sql: &str) -> String {
     let result = engine
         .exec(Some(txn), &format!("EXPLAIN {sql}"))
         .expect("EXPLAIN must execute");
@@ -67,7 +67,7 @@ pub fn explain(engine: &Engine, txn: &TxnHandle, sql: &str) -> String {
 /// Assert that a plan contains every required fragment and no forbidden one.
 pub fn assert_plan(
     engine: &Engine,
-    txn: &TxnHandle,
+    txn: &TxnHandle<'_>,
     sql: &str,
     required: &[&str],
     forbidden: &[&str],
@@ -91,7 +91,7 @@ pub fn assert_plan(
 ///
 /// The pinned EAM fixtures contain no semicolons inside strings or comments,
 /// so splitting on `;` is sufficient for them.
-pub fn try_exec_script(engine: &Engine, txn: &TxnHandle, sql: &str) -> pg_engine::Result<()> {
+pub fn try_exec_script(engine: &Engine, txn: &TxnHandle<'_>, sql: &str) -> pg_engine::Result<()> {
     for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         engine.exec(Some(txn), statement)?;
     }
@@ -99,7 +99,7 @@ pub fn try_exec_script(engine: &Engine, txn: &TxnHandle, sql: &str) -> pg_engine
 }
 
 /// [`try_exec_script`] with a descriptive panic on the first failure.
-pub fn exec_script(engine: &Engine, txn: &TxnHandle, sql: &str) {
+pub fn exec_script(engine: &Engine, txn: &TxnHandle<'_>, sql: &str) {
     try_exec_script(engine, txn, sql).expect("SQL script must execute")
 }
 

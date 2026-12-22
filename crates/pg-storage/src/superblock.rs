@@ -167,6 +167,36 @@ impl Superblock {
         Ok(())
     }
 
+    /// Persist metadata without advancing the checkpoint LSN or flushing the
+    /// buffer pool. Both copies are written so crash recovery cannot select a
+    /// stale OID high-water mark; the checkpoint's dirty-page and WAL rules
+    /// are deliberately unchanged.
+    ///
+    /// The inactive copy goes first, as in [`Self::write`]: until the method
+    /// returns, whichever copy recovery would select still carries the current
+    /// checkpoint LSN. Callers finish their work only after it returns, so a
+    /// crash in the middle leaves the old value in place, never a mix.
+    pub fn write_metadata(&self, path: &Path) -> Result<()> {
+        let active_offset = match read_with_offset(path) {
+            Ok((_, active_offset)) => active_offset,
+            // Neither copy is readable: rewrite both, as the `write` fallback does.
+            Err(_) => return write_both_copies(path, self),
+        };
+        let inactive_offset = if active_offset == 0 {
+            SUPERBLOCK_SIZE
+        } else {
+            0
+        };
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(StorageError::Io)?;
+        write_copy(&mut file, inactive_offset, self)?;
+        write_copy(&mut file, active_offset, self)?;
+        file.sync_all().map_err(StorageError::Io)?;
+        Ok(())
+    }
+
     /// Return the redo LSN (same as `checkpoint_lsn`).
     pub fn redo_lsn(&self) -> Lsn {
         self.checkpoint_lsn
@@ -359,6 +389,47 @@ mod tests {
         let mut sb2 = sb;
         sb2.checkpoint_lsn = Lsn(512);
         assert!(sb2.write(&path).is_err());
+    }
+
+    /// Both copies end up identical with the new `next_oid`, the redo LSN does
+    /// not move, repeated writes land whichever copy was active, and the next
+    /// checkpoint still finds its strictly increasing LSN accepted.
+    #[test]
+    fn write_metadata_refreshes_both_copies_without_moving_the_redo_lsn() {
+        let tmp = TempDir::new().unwrap();
+        let path = Superblock::path(tmp.path());
+        let mut sb = Superblock::create(&path, PAGE_SIZE as u32).unwrap();
+
+        // Copy B is the selected one after the first checkpoint...
+        sb.checkpoint_lsn = Lsn(1024);
+        sb.write(&path).unwrap();
+        sb.next_oid = Oid(20_000);
+        sb.write_metadata(&path).unwrap();
+        let read = Superblock::read(&path).unwrap();
+        assert_eq!(read.next_oid, Oid(20_000));
+        assert_eq!(read.checkpoint_lsn, Lsn(1024));
+        let bytes = fs::read(&path).unwrap();
+        let copy_a = decode(&bytes[0..SUPERBLOCK_SIZE]).unwrap();
+        let copy_b = decode(&bytes[SUPERBLOCK_SIZE..SUPERBLOCK_FILE_SIZE]).unwrap();
+        assert_eq!(copy_a, sb);
+        assert_eq!(copy_b, sb);
+
+        // ... and copy A after the second.
+        sb.checkpoint_lsn = Lsn(2048);
+        sb.write(&path).unwrap();
+        sb.next_oid = Oid(30_000);
+        sb.write_metadata(&path).unwrap();
+        sb.next_oid = Oid(40_000);
+        sb.write_metadata(&path).unwrap();
+        let read = Superblock::read(&path).unwrap();
+        assert_eq!(read.next_oid, Oid(40_000));
+        assert_eq!(read.checkpoint_lsn, Lsn(2048));
+
+        // A later checkpoint is unaffected.
+        sb.checkpoint_lsn = Lsn(3072);
+        sb.write(&path).unwrap();
+        let read = Superblock::read(&path).unwrap();
+        assert_eq!(read, sb);
     }
 
     #[test]

@@ -55,7 +55,7 @@ fn engine_error(error: impl std::fmt::Display) -> EngineError {
 /// this entry point, so their behavior is unchanged when the feature is off.
 pub(crate) async fn execute_datafusion(
     engine: &Arc<Engine>,
-    txn: Option<&crate::engine::TxnHandle>,
+    txn: Option<&crate::engine::TxnHandle<'_>>,
     sql: &str,
 ) -> Result<QueryResult> {
     let statement = crate::sql::parse(sql).ok();

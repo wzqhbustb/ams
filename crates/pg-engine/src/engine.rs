@@ -115,13 +115,15 @@
 //! so a `DROP TABLE` racing them can still produce `TableNotFound` —
 //! unchanged from M2b.
 
+pub(crate) mod ddl_manifest;
+pub(crate) mod ddl_txn;
 pub(crate) mod drop_cleanup;
 pub mod gc;
 pub(crate) mod graph;
 pub mod phase_e;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -513,9 +515,13 @@ pub struct TableEntry {
 /// (whose `first_page` is the B+Tree **meta page**) and its single
 /// `pg_attribute` row (whose `attname` mirrors the indexed column, as in
 /// PostgreSQL). Rebuilt at open by scanning the `pg_index` heap chain;
-/// append-only in M2b (no `DROP INDEX`).
+/// committed entries
+/// may be removed by `DROP INDEX`, while transaction-local overlays carry
+/// uncommitted CREATE/DROP generations.
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
+    /// Catalog relation name used by `DROP INDEX`.
+    pub name: String,
     /// The access method that owns this index.
     pub kind: AmKind,
     /// Inverted analyzer/watermark metadata; `Some` exactly for inverted AMs.
@@ -817,6 +823,8 @@ pub struct Engine {
     inverted_merge_enabled: bool,
     /// Analyzer identity used when creating new inverted segments.
     inverted_analyzer: pg_am_inverted::AnalyzerConfig,
+    /// Maximum pages persisted in one bulk-build manifest append.
+    ddl_manifest_chunk_pages: usize,
     /// Graph traversal budgets supplied by [`EngineConfig`].
     graph_traversal_options: pg_am_graph::GraphTraversalOptions,
     /// Incremental multi-AM garbage collector and its optional worker.
@@ -824,6 +832,13 @@ pub struct Engine {
     /// Durable, generation-checked retry for committed DROP page cleanup.
     drop_cleanup: drop_cleanup::DropCleanup,
     sequences: SequenceManager,
+    /// Transaction-local DDL overlays, keyed by their owner XID.
+    ddl_states: ddl_txn::SharedDdlStates,
+    /// Durable allocation inventories for explicit and auto-commit DDL.
+    ddl_manifests: parking_lot::Mutex<BTreeMap<TxnId, ddl_manifest::DdlManifest>>,
+    /// Uncommitted relation names reserved by their owner XID. Reservations
+    /// prevent a concurrent transaction from publishing the same name.
+    ddl_names: parking_lot::Mutex<BTreeMap<String, TxnId>>,
 }
 
 /// Best-effort cleanup when an auto-commit operation unwinds. It is armed only
@@ -849,6 +864,7 @@ impl Drop for AutoCommitOpGuard<'_> {
         if let Err(error) = self.engine.txn.abort_txn(self.xid) {
             tracing::warn!(%error, xid = self.xid.0, "auto-commit panic abort failed");
         }
+        self.engine.finish_ddl_manifest(self.xid, false);
         self.engine.pending_hnsw.lock().remove(&self.xid);
         self.engine.lock_manager.release_all(self.xid);
     }
@@ -866,15 +882,37 @@ impl Drop for AutoCommitOpGuard<'_> {
 ///
 /// # No statement-level rollback (M2b)
 ///
-/// There are no subtransactions in M2b: if a statement inside an explicit
-/// transaction fails mid-way, the rows it already wrote REMAIN in the
-/// transaction and the only safe operation is [`TxnHandle::abort`].
+/// There are no subtransactions in M2b: if a write statement (DML, or DDL
+/// other than `DROP`) inside an explicit transaction fails, what it wrote
+/// before failing REMAINS in the transaction. Such a transaction can no
+/// longer commit — [`Self::commit`] returns an error and rolls back — so it
+/// can only be finished with [`Self::abort`] or by dropping the handle. The
+/// one exception is a failed `DROP` whose statement-level compensation
+/// succeeded: that transaction may go on and commit.
 ///
 /// If dropped without calling `commit` or `abort`, the transaction is
 /// automatically aborted (best-effort) to prevent XID leaks in the active
 /// set — a leaked in-progress XID would make its writes invisible to every
 /// future snapshot.
-pub struct TxnHandle {
+enum EngineRef<'e> {
+    Borrowed(&'e Engine),
+    Owned(Arc<Engine>),
+}
+
+impl<'e> EngineRef<'e> {
+    fn get(&self) -> &Engine {
+        match self {
+            Self::Borrowed(engine) => engine,
+            Self::Owned(engine) => engine.as_ref(),
+        }
+    }
+}
+
+/// An explicit transaction, including its snapshot, locks, undo records, and
+/// transaction-local DDL overlay. Consume it with [`TxnHandle::commit`] or
+/// [`TxnHandle::abort`]; dropping it aborts best-effort.
+pub struct TxnHandle<'e> {
+    engine: EngineRef<'e>,
     txn: Arc<TxnManager>,
     xid: Option<TxnId>,
     snapshot: RefCell<Snapshot>,
@@ -905,12 +943,14 @@ pub struct TxnHandle {
     /// commit and DISCARDED on abort (the graph is never touched by an
     /// uncommitted delete, §6.2/§8.1).
     pending_hnsw: Arc<Mutex<PendingHnswLog>>,
+    /// Transaction-local DDL objects and their commit/abort resolution.
+    ddl_states: ddl_txn::SharedDdlStates,
     /// Shared commit completion times for the test-only visibility hook.
     #[cfg(test)]
     inverted_commit_finished: Arc<Mutex<HashMap<TxnId, Instant>>>,
 }
 
-impl TxnHandle {
+impl TxnHandle<'_> {
     /// The transaction's XID.
     pub fn xid(&self) -> TxnId {
         self.xid.expect("xid accessed after commit/abort")
@@ -926,7 +966,12 @@ impl TxnHandle {
     /// Advance the command counter before executing a new SQL statement
     /// (Halloween protection, §7.2 / v2.3-Q4).
     pub fn advance_curcid(&self) {
-        self.snapshot.borrow_mut().advance_curcid();
+        let curcid = self.snapshot.borrow_mut().advance_curcid();
+        if let Some(xid) = self.xid {
+            if let Some(state) = self.ddl_states.lock().get_mut(&xid) {
+                state.curcid = curcid;
+            }
+        }
     }
 
     /// Commit this transaction. Consumes `self` so it cannot be reused.
@@ -934,12 +979,48 @@ impl TxnHandle {
     /// The transaction's index undo entries are discarded: its index
     /// maintenance becomes durable with the commit.
     ///
+    /// A write statement that failed inside the transaction leaves it unable
+    /// to commit: this returns an error and the transaction is rolled back
+    /// when the handle is dropped at the end of this call.
+    ///
     /// The commit-barrier read guard is taken inside `TxnManager::commit_txn`
     /// itself (M2c Stage P), so this path — and every other commit path — is
     /// serialized against checkpoints by construction.
     pub fn commit(mut self) -> Result<()> {
+        if let Some(failure) = self.xid.and_then(|xid| {
+            self.ddl_states.lock().get(&xid).and_then(|state| {
+                if state.abort_required {
+                    Some("DDL compensation failed; the transaction must be aborted".to_string())
+                } else {
+                    state
+                        .failed_statement
+                        .as_deref()
+                        .map(|error| format!("a statement in this transaction failed ({error}); the transaction must be aborted"))
+                }
+            })
+        }) {
+            return Err(EngineError::InvalidArgument(failure));
+        }
         let xid = self.xid.take().expect("commit called twice");
+        if self
+            .engine
+            .get()
+            .ddl_probe_hit(phase_e::DdlProbeMark::BeforeCommit)
+        {
+            return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+        }
         let result = self.txn.commit_txn(xid);
+        let stop_after_commit = result.is_ok()
+            && self
+                .engine
+                .get()
+                .ddl_probe_hit(phase_e::DdlProbeMark::AfterCommit);
+        if stop_after_commit {
+            // Test-only crash boundary: the commit is durable, but none of the
+            // registry, page-list, lock, or manifest cleanup has run.
+            return Ok(());
+        }
+        let ddl_state = self.ddl_states.lock().remove(&xid).unwrap_or_default();
         if result.is_err() {
             // Commit failed (WAL/CLOG failure): without intervention the
             // XID would leak into the active set forever — `self.xid` was
@@ -990,13 +1071,23 @@ impl TxnHandle {
                 self.txn.oldest_snapshot_xmin(),
             );
             self.index_undo.lock().remove(&xid);
+        }
+        let ddl_result = if result.is_ok() {
+            self.engine.get().resolve_ddl_commit(ddl_state)
         } else {
             self.pending_hnsw.lock().remove(&xid);
-        }
+            self.engine.get().resolve_ddl_abort(ddl_state)
+        };
+        self.engine.get().finish_ddl_manifest(xid, result.is_ok());
+        self.engine.get().release_ddl_names(xid);
         // 2PL release point (M2c Stage P): table locks go AFTER the CLOG
         // bit flips AND after the deferred graph cleanup ran.
         self.lock_manager.release_all(xid);
+        if result.is_err() && matches!(&ddl_result, Ok(true)) {
+            self.engine.get().compact_aborted_catalogs()?;
+        }
         result?;
+        ddl_result?;
         Ok(())
     }
 
@@ -1010,6 +1101,7 @@ impl TxnHandle {
     /// never touched by this transaction's deletes (§6.2/§8.1).
     pub fn abort(mut self) -> Result<()> {
         let xid = self.xid.take().expect("abort called twice");
+        let ddl_state = self.ddl_states.lock().remove(&xid).unwrap_or_default();
         apply_index_undo(
             &self.index_undo,
             &self.buffer_pool,
@@ -1018,16 +1110,27 @@ impl TxnHandle {
             xid,
         );
         let result = self.txn.abort_txn(xid);
+        let ddl_result = self.engine.get().resolve_ddl_abort(ddl_state);
+        self.engine.get().finish_ddl_manifest(xid, false);
+        self.engine
+            .get()
+            .ddl_probe_hit(phase_e::DdlProbeMark::AfterRollbackRelease);
+        self.engine.get().release_ddl_names(xid);
         self.pending_hnsw.lock().remove(&xid);
         self.lock_manager.release_all(xid);
+        if matches!(&ddl_result, Ok(true)) {
+            self.engine.get().compact_aborted_catalogs()?;
+        }
         result?;
+        ddl_result?;
         Ok(())
     }
 }
 
-impl Drop for TxnHandle {
+impl Drop for TxnHandle<'_> {
     fn drop(&mut self) {
         if let Some(xid) = self.xid.take() {
+            let ddl_state = self.ddl_states.lock().remove(&xid).unwrap_or_default();
             // Best-effort abort: the transaction was never explicitly
             // committed or aborted. Aborting prevents the XID from
             // lingering in the active set forever (which would make
@@ -1050,6 +1153,15 @@ impl Drop for TxnHandle {
                 // must be loud even though Drop cannot propagate.
                 tracing::warn!(error = %e, xid = xid.0, "txn handle drop auto-abort failed");
             }
+            let ddl_result = self.engine.get().resolve_ddl_abort(ddl_state);
+            if let Err(error) = &ddl_result {
+                tracing::warn!(%error, xid = xid.0, "DDL rollback during txn handle drop failed");
+            }
+            self.engine.get().finish_ddl_manifest(xid, false);
+            self.engine
+                .get()
+                .ddl_probe_hit(phase_e::DdlProbeMark::AfterRollbackRelease);
+            self.engine.get().release_ddl_names(xid);
             // Discard any deferred post-commit graph actions (M6 Stage C:
             // the graph was never touched by this transaction's deletes).
             self.pending_hnsw.lock().remove(&xid);
@@ -1057,6 +1169,11 @@ impl Drop for TxnHandle {
             // lock would wedge DDL on the table forever, and the XID is
             // gone from this handle either way.
             self.lock_manager.release_all(xid);
+            if matches!(ddl_result, Ok(true)) {
+                if let Err(error) = self.engine.get().compact_aborted_catalogs() {
+                    tracing::warn!(%error, xid = xid.0, "catalog compaction after rollback failed");
+                }
+            }
         }
     }
 }
@@ -1274,6 +1391,12 @@ type CommitFinishedHook = fn(&Engine, TxnId);
 
 #[cfg(any(test, feature = "test-harness"))]
 thread_local! {
+    static BEFORE_AUTO_COMMIT_HOOK_WITH_ENGINE: std::cell::Cell<Option<fn(&Engine)>> =
+        std::cell::Cell::new(None);
+    static AFTER_DDL_RELEASE_HOOK: std::cell::Cell<Option<fn(&Engine)>> =
+        std::cell::Cell::new(None);
+    static AFTER_ABORT_OID_PERSIST_HOOK: std::cell::Cell<Option<fn(&Engine)>> =
+        std::cell::Cell::new(None);
     static BEFORE_AUTO_COMMIT_HOOK: std::cell::Cell<Option<fn()>> =
         std::cell::Cell::new(None);
     static BEFORE_HNSW_PUBLISH_HOOK: std::cell::Cell<Option<fn()>> =
@@ -1320,6 +1443,11 @@ impl Engine {
         if config.gc_max_pages_per_batch == 0 || config.gc_max_estimated_bytes_per_batch == 0 {
             return Err(EngineError::InvalidArgument(
                 "GC batch budgets must be greater than zero".to_string(),
+            ));
+        }
+        if config.ddl_manifest_chunk_pages == 0 {
+            return Err(EngineError::InvalidArgument(
+                "ddl_manifest_chunk_pages must be greater than zero".to_string(),
             ));
         }
         // 1. Disk CLOG first: WAL replay during storage recovery records
@@ -1388,7 +1516,16 @@ impl Engine {
         );
         // 5. One catalog per engine, read through the first registered snapshot.
         let (catalog_snapshot, _catalog_snapshot_guard) = txn.snapshot(TxnId::INVALID);
-        let catalog = Catalog::open(&storage, &catalog_snapshot, clog.as_ref())?;
+        let ddl_census_required = RefCell::new(false);
+        let ddl_temporary_manifests = RefCell::new(Vec::new());
+        let catalog =
+            Catalog::open_with_recovery(&storage, &catalog_snapshot, clog.as_ref(), |relations| {
+                let required = ddl_manifest::recover(data_dir, &storage, clog.as_ref(), relations)
+                    .map_err(|error| pg_catalog::CatalogError::Corrupted(error.to_string()))?;
+                *ddl_census_required.borrow_mut() = required.0;
+                *ddl_temporary_manifests.borrow_mut() = required.1;
+                Ok(())
+            })?;
 
         // 6. Heap AM over the shared components. The manager comes FIRST: its
         //    row-lock protocol needs its wait capability installed before the
@@ -1486,6 +1623,7 @@ impl Engine {
             index_undo: Arc::new(Mutex::new(HashMap::new())),
             query_stats: QueryStats::new(config.query_stats_capacity),
             allow_stale_inverted: config.allow_stale_inverted,
+            ddl_manifest_chunk_pages: config.ddl_manifest_chunk_pages,
             inverted_seal_batch_size: config.inverted_seal_batch_size,
             inverted_merge_enabled: config.inverted_merge_enabled,
             inverted_analyzer: config.inverted_analyzer,
@@ -1496,6 +1634,9 @@ impl Engine {
             ),
             drop_cleanup: drop_cleanup::DropCleanup::open(data_dir)?,
             sequences,
+            ddl_states: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
+            ddl_manifests: parking_lot::Mutex::new(BTreeMap::new()),
+            ddl_names: parking_lot::Mutex::new(BTreeMap::new()),
         };
         engine
             .drop_cleanup
@@ -1505,8 +1646,23 @@ impl Engine {
                     .read()
                     .values()
                     .any(|entry| entry.oid == relation_oid)
+                    || engine
+                        .indexes
+                        .read()
+                        .iter()
+                        .any(|index| index.index_oid == relation_oid)
             });
         engine.initialize_sequences()?;
+        if ddl_census_required.into_inner() {
+            ddl_manifest::census(&engine)?;
+        }
+        for path in ddl_temporary_manifests.into_inner() {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, path = %path.display(), "failed to remove a recovered temporary DDL manifest");
+                }
+            }
+        }
         let graphs = {
             let tables = engine.registry.read();
             let indexes = engine.indexes.read();
@@ -1896,6 +2052,7 @@ impl Engine {
                 )));
             }
             indexes.push(IndexEntry {
+                name: relation.name.clone(),
                 kind,
                 inverted,
                 index_oid,
@@ -2136,7 +2293,7 @@ impl Engine {
                 self.sequences.relation_pages.lock().insert(oid, first_page);
                 Ok(())
             },
-            || {},
+            |_| {},
         )
     }
 
@@ -2271,25 +2428,29 @@ impl Engine {
 
     /// Create one sequence with an initial high-water mark of zero.
     ///
-    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
-    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
-    pub fn create_sequence(&self, _txn: Option<&TxnHandle>, name: &str) -> Result<Oid> {
-        if _txn.is_some() {
-            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
-        }
+    /// `txn = None` creates the sequence in auto-commit mode; `Some` keeps its
+    /// state private to the caller until commit.
+    pub fn create_sequence(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<Oid> {
         if name.is_empty() {
             return Err(EngineError::InvalidArgument(
                 "sequence name must not be empty".to_string(),
             ));
         }
         let _ddl = self.ddl_lock.lock();
-        if self.relation_name_exists(name)?
+        let dropped_sequences = txn.map_or_else(HashSet::new, |txn| {
+            self.ddl_states
+                .lock()
+                .get(&txn.xid())
+                .map(|state| state.dropped_sequences.keys().copied().collect())
+                .unwrap_or_default()
+        });
+        if self.relation_name_exists_for(txn, name)?
             || self
                 .sequences
                 .states
                 .lock()
-                .values()
-                .any(|state| state.name == name)
+                .iter()
+                .any(|(oid, state)| state.name == name && !dropped_sequences.contains(oid))
         {
             return Err(EngineError::InvalidArgument(format!(
                 "sequence {name:?} already exists"
@@ -2297,7 +2458,8 @@ impl Engine {
         }
         let oid = self.catalog.oid_allocator().alloc();
         let mut states = self.sequences.states.lock();
-        self.auto_commit_with_hooks(
+        self.run_ddl_statement(
+            txn,
             |snap| {
                 self.lock_oid(snap.current_xid(), oid, LockMode::AccessExclusive)?;
                 self.insert_catalog_row(snap, &PG_CLASS, &sequence_class_row(oid, name))?;
@@ -2313,36 +2475,96 @@ impl Engine {
                 )
             },
             || {
-                states.insert(
-                    oid,
-                    crate::sequence::SequenceState {
-                        name: name.to_string(),
-                        high_water: 0,
-                        reserved_high_water: 0,
-                    },
-                );
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    states
+                        .get_mut(&txn.xid())
+                        .expect("DDL transaction state exists")
+                        .created_sequences
+                        .insert(
+                            oid,
+                            crate::sequence::SequenceState {
+                                name: name.to_string(),
+                                high_water: 0,
+                                reserved_high_water: 0,
+                            },
+                        );
+                } else {
+                    states.insert(
+                        oid,
+                        crate::sequence::SequenceState {
+                            name: name.to_string(),
+                            high_water: 0,
+                            reserved_high_water: 0,
+                        },
+                    );
+                }
                 Ok(())
             },
-            || {},
+            |_| {
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    if let Some(state) = states.get_mut(&txn.xid()) {
+                        state.created_sequences.remove(&oid);
+                    }
+                }
+            },
         )?;
+        self.reserve_ddl_name(txn, name);
         Ok(oid)
     }
 
     /// Return and record the next value of a named sequence in this session.
     pub fn nextval(&self, session: &mut SqlSession, name: &str) -> Result<i64> {
-        let oid = self.sequence_oid(name)?;
-        let value = self.nextval_oid(oid)?;
-        session.record_nextval(oid, value);
-        Ok(value)
+        self.nextval_for_xid(session, name, None)
     }
 
     /// Return this session's current value of a named sequence.
     pub fn currval(&self, session: &SqlSession, name: &str) -> Result<i64> {
-        let oid = self.sequence_oid(name)?;
+        self.currval_for_xid(session, name, None)
+    }
+
+    fn nextval_for_xid(
+        &self,
+        session: &mut SqlSession,
+        name: &str,
+        txn: Option<&TxnHandle<'_>>,
+    ) -> Result<i64> {
+        let oid = self.sequence_oid_for_xid(txn.map_or(TxnId::INVALID, |txn| txn.xid()), name)?;
+        let value = self.nextval_oid_for_xid(oid, txn)?;
+        session.record_nextval(oid, value);
+        Ok(value)
+    }
+
+    fn currval_for_xid(
+        &self,
+        session: &SqlSession,
+        name: &str,
+        txn: Option<&TxnHandle<'_>>,
+    ) -> Result<i64> {
+        let oid = self.sequence_oid_for_xid(txn.map_or(TxnId::INVALID, |txn| txn.xid()), name)?;
         session.currval(oid)
     }
 
-    fn sequence_oid(&self, name: &str) -> Result<Oid> {
+    fn sequence_oid_for_xid(&self, xid: TxnId, name: &str) -> Result<Oid> {
+        let states = self.ddl_states.lock();
+        if let Some(state) = states.get(&xid) {
+            if let Some((oid, _)) = state.created_sequences.iter().find(|(oid, sequence)| {
+                sequence.name == name && !state.dropped_sequences.contains_key(oid)
+            }) {
+                return Ok(*oid);
+            }
+            if state
+                .dropped_sequences
+                .values()
+                .any(|sequence| sequence.name == name)
+            {
+                return Err(EngineError::InvalidArgument(format!(
+                    "sequence {name:?} does not exist"
+                )));
+            }
+        }
+        drop(states);
         self.sequences
             .states
             .lock()
@@ -2353,8 +2575,8 @@ impl Engine {
             })
     }
 
-    fn nextval_oid(&self, oid: Oid) -> Result<i64> {
-        self.nextval_oid_with_batch(oid, 1)
+    fn nextval_oid_for_xid(&self, oid: Oid, txn: Option<&TxnHandle<'_>>) -> Result<i64> {
+        self.nextval_oid_with_batch(oid, 1, txn)
     }
 
     /// Issue one sequence value, durably reserving `batch` values when the
@@ -2362,32 +2584,46 @@ impl Engine {
     /// Graph edge IDs use a larger batch because rollback and crash holes are
     /// explicitly allowed. The issued and reserved bounds are separate so a
     /// cached value never needs its own WAL flush or catalog update.
-    fn nextval_oid_with_batch(&self, oid: Oid, batch: i64) -> Result<i64> {
+    fn nextval_oid_with_batch(
+        &self,
+        oid: Oid,
+        batch: i64,
+        txn: Option<&TxnHandle<'_>>,
+    ) -> Result<i64> {
+        let xid = txn.map_or(TxnId::INVALID, |txn| txn.xid());
         let mut states = self.sequences.states.lock();
-        let (current, reserved) = states
-            .get(&oid)
-            .map(|state| (state.high_water, state.reserved_high_water))
-            .ok_or_else(|| {
+        let mut ddl_states = self.ddl_states.lock();
+        let state = if let Some(state) = ddl_states.get_mut(&xid) {
+            if state.dropped_sequences.contains_key(&oid) {
+                return Err(EngineError::InvalidArgument(format!(
+                    "sequence OID {oid} does not exist"
+                )));
+            }
+            if let Some(sequence) = state.created_sequences.get_mut(&oid) {
+                sequence
+            } else {
+                states.get_mut(&oid).ok_or_else(|| {
+                    EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
+                })?
+            }
+        } else {
+            states.get_mut(&oid).ok_or_else(|| {
                 EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
-            })?;
+            })?
+        };
+        let (current, reserved) = (state.high_water, state.reserved_high_water);
         let next = current.checked_add(1).ok_or_else(|| {
             EngineError::InvalidArgument(format!("sequence OID {oid} exhausted Int64 values"))
         })?;
         if current < reserved {
-            states
-                .get_mut(&oid)
-                .expect("sequence state disappeared while its lock was held")
-                .high_water = next;
+            state.high_water = next;
             return Ok(next);
         }
 
         // A short final reservation is still progress: the last valid value
         // must be issued before the sequence is reported as exhausted.
         let reserve_to = current.saturating_add(batch.max(1));
-        self.persist_sequence_high_water_locked(&mut states, oid, reserve_to)?;
-        let state = states
-            .get_mut(&oid)
-            .expect("sequence state disappeared while its lock was held");
+        self.persist_sequence_high_water_locked(state, oid, reserve_to, txn)?;
         state.reserved_high_water = state.reserved_high_water.max(reserve_to);
         state.high_water = next;
         Ok(next)
@@ -2395,12 +2631,15 @@ impl Engine {
 
     fn advance_sequence_to(&self, oid: Oid, high_water: i64) -> Result<i64> {
         let mut states = self.sequences.states.lock();
-        self.advance_sequence_to_locked(&mut states, oid, high_water)
+        let current = states.get_mut(&oid).ok_or_else(|| {
+            EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
+        })?;
+        self.advance_sequence_to_locked(current, oid, high_water)
     }
 
     fn advance_sequence_to_locked(
         &self,
-        states: &mut HashMap<Oid, crate::sequence::SequenceState>,
+        current: &mut crate::sequence::SequenceState,
         oid: Oid,
         high_water: i64,
     ) -> Result<i64> {
@@ -2409,18 +2648,12 @@ impl Engine {
                 "sequence high water must be non-negative".to_string(),
             ));
         }
-        let current = states.get(&oid).ok_or_else(|| {
-            EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
-        })?;
         if high_water <= current.high_water {
             return Ok(current.high_water);
         }
-        self.persist_sequence_high_water_locked(states, oid, high_water)?;
-        let state = states
-            .get_mut(&oid)
-            .expect("sequence state disappeared while its lock was held");
-        state.high_water = high_water;
-        state.reserved_high_water = state.reserved_high_water.max(high_water);
+        self.persist_sequence_high_water_locked(current, oid, high_water, None)?;
+        current.high_water = high_water;
+        current.reserved_high_water = current.reserved_high_water.max(high_water);
         Ok(high_water)
     }
 
@@ -2428,23 +2661,22 @@ impl Engine {
     /// The caller updates its in-memory bounds only after this succeeds.
     fn persist_sequence_high_water_locked(
         &self,
-        states: &mut HashMap<Oid, crate::sequence::SequenceState>,
+        current: &mut crate::sequence::SequenceState,
         oid: Oid,
         high_water: i64,
+        txn: Option<&TxnHandle<'_>>,
     ) -> Result<()> {
         if high_water < 0 {
             return Err(EngineError::InvalidArgument(
                 "sequence high water must be non-negative".to_string(),
             ));
         }
-        let current = states.get(&oid).ok_or_else(|| {
-            EngineError::InvalidArgument(format!("sequence OID {oid} does not exist"))
-        })?;
         if high_water <= current.reserved_high_water {
             return Ok(());
         }
         let name = current.name.clone();
-        self.auto_commit_with_hooks(
+        self.run_ddl(
+            txn,
             |snap| {
                 let record = WalRecord::sequence_advance(oid, high_water, snap.current_xid())?;
                 let record_len = record.record_size() as u64;
@@ -2476,7 +2708,7 @@ impl Engine {
                 )
             },
             || Ok(()),
-            || {},
+            |_| {},
         )
     }
 
@@ -2547,14 +2779,33 @@ impl Engine {
         def: &SystemTableDef,
         oid: Oid,
     ) -> Result<(Tid, i64)> {
+        self.find_sequence_row_optional(snap, def, oid)?
+            .ok_or_else(|| {
+                EngineError::Corrupted(format!(
+                    "sequence OID {oid} has no committed high-water row"
+                ))
+            })
+    }
+
+    fn find_sequence_row_optional(
+        &self,
+        snap: &Snapshot,
+        def: &SystemTableDef,
+        oid: Oid,
+    ) -> Result<Option<(Tid, i64)>> {
         let columns = def.column_types();
+        // A single INSERT may reserve several SERIAL values in one command.
+        // Read one command ahead so the latest high-water version remains
+        // visible even when this transaction inserted its base sequence row.
+        let mut read_snap = snap.clone();
+        read_snap.advance_curcid();
         let rows = self.heap.scan(ScanContext {
             rel: RelationDesc {
                 rel_oid: def.oid.raw(),
                 first_page: def.first_page,
                 columns: &columns,
             },
-            snapshot: snap,
+            snapshot: &read_snap,
             clog: self.clog.as_ref(),
         })?;
         for (tid, values) in rows {
@@ -2564,12 +2815,10 @@ impl Engine {
                         "malformed pg_rust_sequences high water".to_string(),
                     ));
                 };
-                return Ok((tid, *high_water));
+                return Ok(Some((tid, *high_water)));
             }
         }
-        Err(EngineError::Corrupted(format!(
-            "sequence OID {oid} has no committed high-water row"
-        )))
+        Ok(None)
     }
 
     /// Add hidden TOAST heaps to pre-Stage-D tables. Catalog updates and the
@@ -2616,7 +2865,7 @@ impl Engine {
                     live.toast = Some(toast);
                     Ok(())
                 },
-                || {
+                |_| {
                     self.heap.unregister_toast_relation(entry.oid);
                     self.heap.drop_relation(toast_oid);
                 },
@@ -2729,10 +2978,10 @@ impl Engine {
 
     /// Create a table and register it in the system catalog.
     ///
-    /// Runs as one auto-commit transaction: allocate an OID, allocate the
-    /// first heap page, insert the `pg_class` / `pg_attribute` /
-    /// `pg_rust_relpages` rows **through the heap AM**, register TOAST before
-    /// commit, and publish the in-memory registry only after a durable commit.
+    /// Allocates an OID and the first heap page, inserts the `pg_class` /
+    /// `pg_attribute` / `pg_rust_relpages` rows **through the heap AM**, and
+    /// registers TOAST. Auto-commit publishes immediately; an explicit
+    /// transaction publishes only after its durable commit.
     /// Registration or commit failure cleans up before table locks release.
     ///
     /// Fails with [`EngineError::TableExists`] if the name is taken, and
@@ -2742,6 +2991,7 @@ impl Engine {
         &self,
         name: &str,
         columns: Vec<crate::sql::ColumnSpec>,
+        txn: Option<&TxnHandle<'_>>,
     ) -> Result<Oid> {
         let mut defaults = Vec::with_capacity(columns.len());
         let mut sequences = Vec::new();
@@ -2763,29 +3013,26 @@ impl Engine {
                 ..Default::default()
             })
             .collect::<Vec<_>>();
-        self.create_table_with_defaults(name, &schema, &defaults, &sequences)
+        self.create_table_with_defaults(name, &schema, &defaults, &sequences, txn)
     }
 
     /// Create a table and persist its schema in the catalog.
     ///
-    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
-    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    /// `txn = None` runs as one auto-commit transaction; `Some` registers the
+    /// table in the caller's transaction without publishing it early.
     pub fn create_table(
         &self,
-        _txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         name: &str,
         schema: &[ColumnDef],
     ) -> Result<Oid> {
-        if _txn.is_some() {
-            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
-        }
         if schema.iter().any(|column| column.not_null) {
             return Err(EngineError::Unsupported("Phase E Stage 12a".to_string()));
         }
         if schema.iter().any(|column| column.default.is_some()) {
             return Err(EngineError::Unsupported("Phase E Stage 6".to_string()));
         }
-        self.create_table_with_defaults(name, schema, &vec![None; schema.len()], &[])
+        self.create_table_with_defaults(name, schema, &vec![None; schema.len()], &[], txn)
     }
 
     fn create_table_with_defaults(
@@ -2794,6 +3041,7 @@ impl Engine {
         schema: &[ColumnDef],
         defaults: &[Option<Oid>],
         sequences: &[(Oid, String)],
+        txn: Option<&TxnHandle<'_>>,
     ) -> Result<Oid> {
         if defaults.len() != schema.len() {
             return Err(EngineError::InvalidArgument(
@@ -2812,13 +3060,22 @@ impl Engine {
         }
         let _ddl = self.ddl_lock.lock();
         for (_, sequence_name) in sequences {
-            if self.relation_name_exists(sequence_name)? {
+            if self.relation_name_exists_for(txn, sequence_name)? {
                 return Err(EngineError::InvalidArgument(format!(
                     "sequence {sequence_name:?} already exists"
                 )));
             }
         }
-        if self.registry.read().contains_key(name) || self.relation_name_exists(name)? {
+        let table_is_dropped = txn.is_some_and(|txn| {
+            self.ddl_states
+                .lock()
+                .get(&txn.xid())
+                .is_some_and(|state| state.table_is_dropped(name))
+        });
+        if !table_is_dropped
+            && (self.registry.read().contains_key(name)
+                || self.relation_name_exists_for(txn, name)?)
+        {
             return Err(EngineError::TableExists(name.to_string()));
         }
 
@@ -2839,7 +3096,8 @@ impl Engine {
         // HERE, before commit: a registration error aborts the table instead
         // of returning an error after the table has already become durable.
         let created_metadata = RefCell::new(None);
-        let result = self.auto_commit_with_hooks(
+        let result = self.run_ddl_statement(
+            txn,
             |snap| {
                 self.lock_oid(snap.current_xid(), oid, LockMode::AccessExclusive)?;
                 let created = self.create_table_inner(snap, oid, toast_oid, name, schema)?;
@@ -2888,10 +3146,27 @@ impl Engine {
                 let (first_page, toast) = created_metadata
                     .borrow()
                     .expect("successful create_table installs metadata before commit");
-                {
-                    let mut states = self.sequences.states.lock();
+                let entry = TableEntry {
+                    oid,
+                    first_page,
+                    defaults: defaults.to_vec(),
+                    columns: schema.to_vec(),
+                    toast,
+                };
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    let state = states
+                        .get_mut(&txn.xid())
+                        .expect("DDL transaction state exists");
+                    state.created_tables.insert(
+                        oid,
+                        ddl_txn::DdlObject {
+                            name: name.to_string(),
+                            value: entry.clone(),
+                        },
+                    );
                     for (sequence_oid, sequence_name) in sequences {
-                        states.insert(
+                        state.created_sequences.insert(
                             *sequence_oid,
                             crate::sequence::SequenceState {
                                 name: sequence_name.clone(),
@@ -2900,20 +3175,27 @@ impl Engine {
                             },
                         );
                     }
+                    drop(states);
+                    Ok(())
+                } else {
+                    {
+                        let mut states = self.sequences.states.lock();
+                        for (sequence_oid, sequence_name) in sequences {
+                            states.insert(
+                                *sequence_oid,
+                                crate::sequence::SequenceState {
+                                    name: sequence_name.clone(),
+                                    high_water: 0,
+                                    reserved_high_water: 0,
+                                },
+                            );
+                        }
+                    }
+                    self.registry.write().insert(name.to_string(), entry);
+                    Ok(())
                 }
-                self.registry.write().insert(
-                    name.to_string(),
-                    TableEntry {
-                        oid,
-                        first_page,
-                        defaults: defaults.to_vec(),
-                        columns: schema.to_vec(),
-                        toast,
-                    },
-                );
-                Ok(())
             },
-            || {
+            |_| {
                 // Runs before lock release on op or commit failure. The pages
                 // themselves may leak after a crash, but no failed relation or
                 // TOAST registration remains visible to later DML.
@@ -2922,9 +3204,37 @@ impl Engine {
                 if let Some(toast_oid) = toast_oid {
                     self.heap.drop_relation(toast_oid);
                 }
+                if let Some(txn) = txn {
+                    self.mark_ddl_dropped_oid(txn.xid(), oid);
+                    if let Some(toast_oid) = toast_oid {
+                        self.mark_ddl_dropped_oid(txn.xid(), toast_oid);
+                    }
+                    self.drop_cleanup
+                        .release_relation(&self.storage, oid, "DDL rollback");
+                    self.registry
+                        .write()
+                        .retain(|_, candidate| candidate.oid != oid);
+                    let mut ddl_states = self.ddl_states.lock();
+                    if let Some(state) = ddl_states.get_mut(&txn.xid()) {
+                        state.created_tables.remove(&oid);
+                        for (sequence_oid, _) in sequences {
+                            state.created_sequences.remove(sequence_oid);
+                        }
+                    }
+                    drop(ddl_states);
+                    let mut states = self.sequences.states.lock();
+                    for (sequence_oid, _) in sequences {
+                        states.remove(sequence_oid);
+                    }
+                }
             },
         );
-        result.map(|()| oid)
+        result?;
+        self.reserve_ddl_name(txn, name);
+        for (_, sequence_name) in sequences {
+            self.reserve_ddl_name(txn, sequence_name);
+        }
+        Ok(oid)
     }
 
     /// The catalog-writing half of `create_table`, inside transaction `snap`.
@@ -2939,15 +3249,46 @@ impl Engine {
         ensure_float8_storage_supported(self.catalog.type_by_oid(FLOAT8_OID).is_some(), schema)?;
         ensure_jsonb_storage_supported(self.catalog.type_by_oid(JSONB_OID).is_some(), schema)?;
         let first_page = self.heap.create_heap(oid)?;
+        if self.ddl_probe_hit(phase_e::DdlProbeMark::HeapRootAllocated) {
+            return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+        }
         let toast = toast_oid
             .map(|rel_oid| {
                 let first_page = self.heap.create_heap(rel_oid)?;
+                if self.ddl_probe_hit(phase_e::DdlProbeMark::ToastRootAllocated) {
+                    return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+                }
                 Ok::<ToastRelation, EngineError>(ToastRelation {
                     rel_oid,
                     first_page,
                 })
             })
             .transpose()?;
+        let heap_generation = self
+            .storage
+            .buffer_pool()
+            .page_generation(first_page)
+            .unwrap_or(0);
+        let toast_generation =
+            toast.and_then(|toast| self.storage.buffer_pool().page_generation(toast.first_page));
+        self.update_ddl_manifest(snap.current_xid(), |manifest| {
+            manifest.record_create(
+                oid,
+                oid,
+                ddl_manifest::DdlObjectKind::Heap,
+                first_page,
+                heap_generation,
+            );
+            if let Some(toast) = toast {
+                manifest.record_create(
+                    oid,
+                    toast.rel_oid,
+                    ddl_manifest::DdlObjectKind::Toast,
+                    toast.first_page,
+                    toast_generation.unwrap_or(0),
+                );
+            }
+        })?;
 
         let class_row = vec![
             Some(Datum::Int8(oid.0 as i64)),
@@ -2995,8 +3336,8 @@ impl Engine {
     /// Drop a table: write `relkind = 'd'`, then perform physical cleanup
     /// only after the commit is durable.
     ///
-    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
-    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    /// `txn = None` drops in auto-commit mode; `Some` stages the DROP in the
+    /// caller's transaction and performs physical cleanup only at commit.
     ///
     /// The marker is an MVCC **update through the heap AM**, not a physical
     /// row removal. Physical page freeing, heap/table/index registry removal
@@ -3014,17 +3355,33 @@ impl Engine {
     ///
     /// Fails with [`EngineError::TableNotFound`] if the table does not
     /// exist.
-    pub fn drop_table(&self, _txn: Option<&TxnHandle>, name: &str) -> Result<()> {
-        if _txn.is_some() {
-            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
+    ///
+    /// Inside an explicit transaction a statement error is compensated: the
+    /// catalog marker, the SERIAL ownership rows and the manifest entry are
+    /// restored, and the transaction may go on and commit. That compensation
+    /// does not release the table's `AccessExclusive` lock — locks last until
+    /// the transaction ends — so other sessions keep waiting for the owner's
+    /// transaction although the owner sees the table as intact. End the
+    /// transaction promptly after a failed DROP.
+    pub fn drop_table(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<()> {
+        self.drop_table_with_if_exists(txn, name, false)
+    }
+
+    fn drop_table_with_if_exists(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<()> {
+        match self.drop_table_impl(txn, name) {
+            Err(EngineError::TableNotFound(_)) if if_exists => Ok(()),
+            result => result,
         }
+    }
+
+    fn drop_table_impl(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<()> {
         let _ddl = self.ddl_lock.lock();
-        let entry = self
-            .registry
-            .read()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| EngineError::TableNotFound(name.to_string()))?;
+        let entry = self.table_entry_for(txn, name)?;
         if graph::is_graph_relation(self, &entry) {
             return Err(EngineError::Unsupported(
                 "graph relations cannot be dropped as ordinary tables".to_string(),
@@ -3034,19 +3391,94 @@ impl Engine {
         let toast_undo = entry
             .toast
             .map(|toast| self.gc.cancel_relation(toast.rel_oid));
-        let sequence_states = RefCell::new(None);
+        let sequence_states = RefCell::new(BTreeMap::new());
         let serial_sequences = RefCell::new(Vec::new());
+        let dropped_serial_count = RefCell::new(0usize);
+        let table_marker_written = RefCell::new(false);
+        let dropped_index_oids = RefCell::new(Vec::new());
 
-        self.auto_commit_with_hooks(
+        self.run_ddl_statement_compensated(
+            txn,
             |snap| {
                 // Acquire the table lock BEFORE the sequence mutex, matching
-                // SERIAL INSERT's RowExclusive -> nextval order. The mutex is
-                // then held through commit and pre-unlock in-memory cleanup.
-                self.lock_table(snap.current_xid(), &entry, LockMode::AccessExclusive)?;
+                // SERIAL INSERT's RowExclusive -> nextval order. Clone the
+                // sequence states before releasing that mutex: no sequence
+                // lock is held beyond this DDL statement.
+                self.lock_table_entry(snap.current_xid(), name, LockMode::AccessExclusive)?;
                 // Phase one of the page release. The table is locked and the
                 // DROP can still abort: make its page list durable now, so
                 // that a crash right after the commit finds it.
                 self.stage_relation_pages(&entry)?;
+                self.mark_ddl_dropped(
+                    snap.current_xid(),
+                    entry.oid,
+                    entry.oid,
+                    ddl_manifest::DdlObjectKind::Heap,
+                    entry.first_page,
+                )?;
+                if let Some(toast) = entry.toast {
+                    self.mark_ddl_dropped(
+                        snap.current_xid(),
+                        entry.oid,
+                        toast.rel_oid,
+                        ddl_manifest::DdlObjectKind::Toast,
+                        toast.first_page,
+                    )?;
+                }
+                for (index, _) in self.indexes_of_for_xid(snap.current_xid(), &entry) {
+                    dropped_index_oids.borrow_mut().push(index.index_oid);
+                    let created_in_txn = txn.is_some_and(|txn| {
+                        self.ddl_states
+                            .lock()
+                            .get(&txn.xid())
+                            .is_some_and(|state| {
+                                state.created_indexes.contains_key(&index.index_oid)
+                            })
+                    });
+                    if created_in_txn {
+                        // The base-registry collector below cannot see this
+                        // index. Stage its current pages now, including HNSW
+                        // node and sidecar-map growth after CREATE INDEX.
+                        self.stage_index_pages(&index)?;
+                    }
+                    match index.kind {
+                        crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                            self.mark_ddl_dropped(
+                                snap.current_xid(),
+                                index.index_oid,
+                                index.index_oid,
+                                ddl_manifest::DdlObjectKind::Btree,
+                                index.meta_page,
+                            )?;
+                        }
+                        crate::planner::AmKind::Hnsw => {
+                            self.mark_ddl_dropped(
+                                snap.current_xid(),
+                                index.index_oid,
+                                index.index_oid,
+                                ddl_manifest::DdlObjectKind::Hnsw,
+                                index.meta_page,
+                            )?;
+                        }
+                        crate::planner::AmKind::Inverted => {}
+                    }
+                }
+                let created_sequences = txn.and_then(|txn| {
+                    self.ddl_states.lock().get(&txn.xid()).map(|state| {
+                        entry
+                            .defaults
+                            .iter()
+                            .flatten()
+                            .filter_map(|oid| {
+                                state
+                                    .created_sequences
+                                    .get(oid)
+                                    .cloned()
+                                    .map(|sequence| (*oid, sequence))
+                            })
+                            .collect::<BTreeMap<_, _>>()
+                    })
+                });
                 let states = self.sequences.states.lock();
                 let sequences = entry
                     .defaults
@@ -3054,38 +3486,122 @@ impl Engine {
                     .enumerate()
                     .filter_map(|(index, sequence_oid)| {
                         sequence_oid.map(|sequence_oid| {
-                            let state = states.get(&sequence_oid).ok_or_else(|| {
-                                EngineError::Corrupted(format!(
-                                    "SERIAL default references missing sequence {sequence_oid}"
-                                ))
-                            })?;
-                            Ok((index as i32 + 1, sequence_oid, state.name.clone()))
+                            let state = created_sequences
+                                .as_ref()
+                                .and_then(|created| created.get(&sequence_oid))
+                                .or_else(|| states.get(&sequence_oid))
+                                .ok_or_else(|| {
+                                    EngineError::Corrupted(format!(
+                                        "SERIAL default references missing sequence {sequence_oid}"
+                                    ))
+                                })?;
+                            Ok((index as i32 + 1, sequence_oid, state.clone()))
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                self.drop_serial_sequences(snap, &entry, &sequences)?;
-                *serial_sequences.borrow_mut() = sequences;
-                *sequence_states.borrow_mut() = Some(states);
-                self.drop_table_marker(snap, name, &entry)
-            },
-            || {
-                self.drop_table_storage(name, &entry)?;
-                let mut states = sequence_states.borrow_mut();
-                let states = states
-                    .as_mut()
-                    .expect("successful DROP holds its sequence mutex");
-                for (_, sequence_oid, _) in serial_sequences.borrow().iter() {
-                    states.remove(sequence_oid);
+                drop(states);
+                let serial_names = sequences
+                    .iter()
+                    .map(|(attnum, oid, state)| (*attnum, *oid, state.name.clone()))
+                    .collect::<Vec<_>>();
+                *serial_sequences.borrow_mut() = serial_names;
+                *sequence_states.borrow_mut() = sequences
+                    .into_iter()
+                    .map(|(_, oid, state)| (oid, state))
+                    .collect();
+                self.drop_serial_sequences(
+                    snap,
+                    &entry,
+                    &serial_sequences.borrow(),
+                    &mut dropped_serial_count.borrow_mut(),
+                )?;
+                self.drop_table_marker(snap, name, &entry)?;
+                *table_marker_written.borrow_mut() = true;
+                if self.ddl_probe_hit(phase_e::DdlProbeMark::AfterDropStaged) {
+                    return Err(EngineError::Unsupported("DDL crash probe".to_string()));
                 }
                 Ok(())
             },
             || {
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    let state = states
+                        .get_mut(&txn.xid())
+                        .expect("DDL transaction state exists");
+                    state.dropped_tables.insert(
+                        entry.oid,
+                        ddl_txn::DroppedTable {
+                            name: name.to_string(),
+                            entry: entry.clone(),
+                            heap_undo: heap_undo.clone(),
+                            toast_undo: toast_undo.clone(),
+                        },
+                    );
+                    let sequence_states = sequence_states.borrow();
+                    for (_, sequence_oid, _) in serial_sequences.borrow().iter() {
+                        let sequence =
+                            sequence_states.get(sequence_oid).cloned().ok_or_else(|| {
+                                EngineError::Corrupted(format!(
+                                    "missing sequence state for {sequence_oid}"
+                                ))
+                            })?;
+                        state.dropped_sequences.insert(*sequence_oid, sequence);
+                    }
+                    Ok(())
+                } else {
+                    self.drop_table_storage(name, &entry)?;
+                    let mut states = self.sequences.states.lock();
+                    for (_, sequence_oid, _) in serial_sequences.borrow().iter() {
+                        states.remove(sequence_oid);
+                    }
+                    Ok(())
+                }
+            },
+            |_| {
+                let mut compensation_failed = false;
+                if let Some(txn) = txn {
+                    let marker_written = *table_marker_written.borrow();
+                    let serial_count = *dropped_serial_count.borrow();
+                    if marker_written || serial_count > 0 {
+                        txn.advance_curcid();
+                        let snap = txn.snapshot();
+                        if let Err(error) = self.restore_table_drop(
+                            &snap,
+                            name,
+                            &entry,
+                            &serial_sequences.borrow(),
+                            &sequence_states.borrow(),
+                            marker_written,
+                            serial_count,
+                        ) {
+                            compensation_failed = true;
+                            tracing::error!(%error, "failed to restore the DROP marker after a statement error");
+                        }
+                    }
+                    let mut unmark_oids = vec![entry.oid];
+                    unmark_oids.extend(entry.toast.map(|toast| toast.rel_oid));
+                    unmark_oids.extend(dropped_index_oids.borrow().iter().copied());
+                    if let Err(error) = self.unmark_ddl_dropped_oids(txn.xid(), unmark_oids) {
+                        compensation_failed = true;
+                        tracing::error!(%error, "failed to cancel a failed DROP in its manifest");
+                    }
+                    let mut states = self.ddl_states.lock();
+                    if let Some(state) = states.get_mut(&txn.xid()) {
+                        state.dropped_tables.remove(&entry.oid);
+                        for (_, sequence_oid, _) in serial_sequences.borrow().iter() {
+                            state.dropped_sequences.remove(sequence_oid);
+                        }
+                    }
+                }
                 // The marker did not commit: the staged list must release
                 // nothing.
                 self.drop_cleanup.unstage(entry.oid);
-                self.gc.restore_relation(entry.oid, heap_undo);
-                if let Some(undo) = toast_undo {
+                self.gc.restore_relation(entry.oid, heap_undo.clone());
+                if let Some(undo) = toast_undo.clone() {
                     self.gc.restore_relation(entry.toast.unwrap().rel_oid, undo);
+                }
+                if compensation_failed {
+                    self.require_ddl_abort(txn.expect("explicit transaction").xid());
                 }
             },
         )
@@ -3099,6 +3615,7 @@ impl Engine {
         snap: &Snapshot,
         entry: &TableEntry,
         serial_sequences: &[(i32, Oid, String)],
+        completed: &mut usize,
     ) -> Result<()> {
         if serial_sequences.is_empty() {
             return Ok(());
@@ -3126,6 +3643,9 @@ impl Engine {
         }
         let sequence_def = self.sequence_relation()?;
         for (attnum, sequence_oid, sequence_name) in serial_sequences {
+            if self.ddl_probe_hit(phase_e::DdlProbeMark::SerialSequenceDropped) {
+                return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+            }
             let mut matching = parent_rows.iter().filter(|(_, values)| {
                 values.get(1) == Some(&Some(Datum::Int4(*attnum)))
                     && values.get(2) == Some(&Some(Datum::Int8(sequence_oid.0 as i64)))
@@ -3147,10 +3667,150 @@ impl Engine {
             let mut class_row = sequence_class_row(*sequence_oid, sequence_name);
             class_row[2] = Some(Datum::Text(RELKIND_DROPPED.to_string()));
             self.update_catalog_row(snap, &PG_CLASS, class_tid, &class_row)?;
+            *completed += 1;
+            if self.ddl_probe_hit(phase_e::DdlProbeMark::SerialSequenceClassDropped) {
+                return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+            }
             self.delete_catalog_row(snap, &sequence_def, sequence_tid)?;
             self.delete_catalog_row(snap, &default_def, *default_tid)?;
         }
         Ok(())
+    }
+
+    /// Undo the parts of a failed explicit-transaction DROP that actually
+    /// executed. Auto-commit needs no such repair: aborting its statement
+    /// already makes every marker and deletion invisible again.
+    #[allow(clippy::too_many_arguments)]
+    fn restore_table_drop(
+        &self,
+        snap: &Snapshot,
+        name: &str,
+        entry: &TableEntry,
+        serial_sequences: &[(i32, Oid, String)],
+        sequence_states: &BTreeMap<Oid, crate::sequence::SequenceState>,
+        marker_written: bool,
+        serial_count: usize,
+    ) -> Result<()> {
+        if marker_written {
+            let class_tid = self.find_live_class_row(snap, entry.oid, RELKIND_DROPPED)?;
+            let class_row = vec![
+                Some(Datum::Int8(entry.oid.0 as i64)),
+                Some(Datum::Text(name.to_string())),
+                Some(Datum::Text(RELKIND_TABLE.to_string())),
+                Some(Datum::Int4(entry.columns.len() as i32)),
+                Some(Datum::Int8(
+                    entry.toast.map_or(0, |toast| toast.rel_oid.0) as i64
+                )),
+                Some(Datum::Int8(HEAP_AM_OID.0 as i64)),
+            ];
+            self.update_catalog_row(snap, &PG_CLASS, class_tid, &class_row)?;
+        }
+        let serial_count = serial_count.min(serial_sequences.len());
+        self.restore_serial_sequences(
+            snap,
+            entry,
+            &serial_sequences[..serial_count],
+            sequence_states,
+        )
+    }
+
+    fn restore_serial_sequences(
+        &self,
+        snap: &Snapshot,
+        entry: &TableEntry,
+        serial_sequences: &[(i32, Oid, String)],
+        sequence_states: &BTreeMap<Oid, crate::sequence::SequenceState>,
+    ) -> Result<()> {
+        if serial_sequences.is_empty() {
+            return Ok(());
+        }
+        let sequence_def = self.sequence_relation()?;
+        let default_def = self.attrdefaults_relation()?;
+        let default_columns = default_def.column_types();
+        let default_rows = self.heap.scan(ScanContext {
+            rel: RelationDesc {
+                rel_oid: default_def.oid.raw(),
+                first_page: default_def.first_page,
+                columns: &default_columns,
+            },
+            snapshot: snap,
+            clog: self.clog.as_ref(),
+        })?;
+        for (attnum, sequence_oid, sequence_name) in serial_sequences {
+            let state = sequence_states.get(sequence_oid).ok_or_else(|| {
+                EngineError::Corrupted(format!(
+                    "missing sequence state for restored sequence {sequence_oid}"
+                ))
+            })?;
+            let class_tid = self.find_live_class_row(snap, *sequence_oid, RELKIND_DROPPED)?;
+            self.update_catalog_row(
+                snap,
+                &PG_CLASS,
+                class_tid,
+                &sequence_class_row(*sequence_oid, sequence_name),
+            )?;
+            if self
+                .find_sequence_row_optional(snap, &sequence_def, *sequence_oid)?
+                .is_none()
+            {
+                self.insert_catalog_row(
+                    snap,
+                    &sequence_def,
+                    &[
+                        Some(Datum::Int8(sequence_oid.0 as i64)),
+                        Some(Datum::Text(sequence_name.clone())),
+                        Some(Datum::Int8(state.reserved_high_water)),
+                    ],
+                )?;
+            }
+            let default_exists = default_rows.iter().any(|(_, values)| {
+                values.first() == Some(&Some(Datum::Int8(entry.oid.0 as i64)))
+                    && values.get(1) == Some(&Some(Datum::Int4(*attnum)))
+                    && values.get(2) == Some(&Some(Datum::Int8(sequence_oid.0 as i64)))
+            });
+            if !default_exists {
+                self.insert_catalog_row(
+                    snap,
+                    &default_def,
+                    &[
+                        Some(Datum::Int8(entry.oid.0 as i64)),
+                        Some(Datum::Int4(*attnum)),
+                        Some(Datum::Int8(sequence_oid.0 as i64)),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_index_drop(&self, snap: &Snapshot, name: &str, index: &IndexEntry) -> Result<()> {
+        let access_method_oid = match index.kind {
+            crate::planner::AmKind::BTree => BTREE_AM_OID,
+            crate::planner::AmKind::Hnsw => HNSW_AM_OID,
+            crate::planner::AmKind::Inverted => INVERTED_AM_OID,
+            crate::planner::AmKind::Graph => pg_am_graph::GRAPH_AM_OID,
+        };
+        let class_tid = self.find_live_class_row(snap, index.index_oid, RELKIND_DROPPED)?;
+        let class_row = vec![
+            Some(Datum::Int8(index.index_oid.0 as i64)),
+            Some(Datum::Text(name.to_string())),
+            Some(Datum::Text(RELKIND_INDEX.to_string())),
+            Some(Datum::Int4(1)),
+            Some(Datum::Int8(0)),
+            Some(Datum::Int8(access_method_oid.0 as i64)),
+        ];
+        self.update_catalog_row(snap, &PG_CLASS, class_tid, &class_row)?;
+        self.insert_catalog_row(
+            snap,
+            &PG_INDEX,
+            &[
+                Some(Datum::Int8(index.index_oid.0 as i64)),
+                Some(Datum::Int8(index.table_oid.0 as i64)),
+                Some(Datum::Int4(1)),
+                Some(Datum::Int4(0)),
+                Some(Datum::Int4(0)),
+            ],
+        )
     }
 
     /// Write only the drop marker inside the transaction. Physical cleanup
@@ -3214,6 +3874,40 @@ impl Engine {
         self.drop_cleanup.stage(entry.oid, staged)
     }
 
+    /// Persist the pages allocated by a newly created index before the DDL
+    /// transaction ends. Commit unstages them; rollback releases them.
+    fn stage_index_pages(&self, index: &IndexEntry) -> Result<()> {
+        let mut pages = Vec::new();
+        match index.kind {
+            crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                let btree = self.open_btree(index)?;
+                pages.extend(btree.relation_pages()?);
+            }
+            _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                self.collect_hnsw_index_pages(index.table_oid, index, &mut pages);
+            }
+            _ => {}
+        }
+        self.stage_pages(index.index_oid, pages)
+    }
+
+    fn stage_pages(&self, relation_oid: Oid, pages: Vec<PageId>) -> Result<()> {
+        let mut seen = HashSet::new();
+        let staged = pages
+            .into_iter()
+            .filter(|page| *page != PageId::INVALID && seen.insert(*page))
+            .map(|page| {
+                let generation = self
+                    .storage
+                    .buffer_pool()
+                    .page_generation(page)
+                    .unwrap_or(0);
+                (page, generation)
+            })
+            .collect();
+        self.drop_cleanup.stage(relation_oid, staged)
+    }
+
     /// Pages of `entry` and of everything hanging off it: its indexes — B+Tree
     /// meta and tree, HNSW meta, directory and node pages, HNSW sidecar maps —
     /// its heap chain and its TOAST chain. Best effort: a failure leaks the
@@ -3260,20 +3954,31 @@ impl Engine {
     }
 
     /// Pages of an HNSW index: its meta page, directory chain and node pages,
-    /// plus the sidecar NodeId→ctid map B+Tree (meta and tree). Must run
-    /// while the index is still registered (`open_hnsw_map` looks its map
-    /// page up by index OID).
+    /// plus the sidecar NodeId→ctid map B+Tree (meta and tree). Opening the
+    /// map through `index.map_page` also covers an index that is still private
+    /// to a DDL transaction and absent from the committed registry.
     fn collect_hnsw_index_pages(&self, relation: Oid, index: &IndexEntry, pages: &mut Vec<PageId>) {
-        match self.open_hnsw_map(index.index_oid) {
-            Ok(Some(map)) => match map.relation_pages() {
+        let map = index.map_page.and_then(|map_page| {
+            match pg_am_btree::BTreeIndex::open(
+                std::sync::Arc::clone(self.storage.buffer_pool()),
+                std::sync::Arc::clone(self.storage.wal_writer()),
+                index.index_oid,
+                map_page,
+                ColumnType::Int8,
+            ) {
+                Ok(map) => Some(map),
+                Err(error) => {
+                    tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to open a dropped HNSW map; leaving its pages leaked");
+                    None
+                }
+            }
+        });
+        if let Some(map) = map {
+            match map.relation_pages() {
                 Ok(map_pages) => pages.extend(map_pages),
                 Err(error) => {
                     tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to walk the pages of a dropped HNSW map; leaving them leaked")
                 }
-            },
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, relation = %relation, index = %index.index_oid, "failed to open a dropped HNSW map; leaving its pages leaked")
             }
         }
         match pg_am_hnsw::relation_pages(self.storage.buffer_pool(), index.meta_page) {
@@ -3290,28 +3995,34 @@ impl Engine {
     /// HNSW maps are opened by index OID.
     fn retire_dropped_generations(&self, entry: &TableEntry, index_entries: &[IndexEntry]) {
         for index in index_entries {
-            match index.kind {
-                crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
-                    if let Ok(mut btree) = self.open_btree(index) {
-                        if let Err(error) = btree.advance_relation_generation() {
-                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to advance the generation of a dropped index");
-                        }
-                    }
-                }
-                _ if matches!(index.key_type, ColumnType::Vector(_)) => {
-                    if let Ok(Some(mut map)) = self.open_hnsw_map(index.index_oid) {
-                        if let Err(error) = map.advance_relation_generation() {
-                            tracing::warn!(%error, relation = %entry.oid, index = %index.index_oid, "failed to advance the generation of a dropped HNSW map");
-                        }
-                    }
-                }
-                _ => {}
-            }
+            self.retire_dropped_index_generations(entry.oid, index);
         }
         for oid in std::iter::once(entry.oid).chain(entry.toast.map(|toast| toast.rel_oid)) {
             if let Err(error) = self.heap.advance_relation_generation(oid) {
                 tracing::warn!(%error, relation = %entry.oid, %oid, "failed to advance the generation of a dropped relation");
             }
+        }
+    }
+
+    /// Advance only an index and its optional sidecar map, never the parent
+    /// heap's generation (DROP INDEX must not invalidate the table).
+    fn retire_dropped_index_generations(&self, relation: Oid, index: &IndexEntry) {
+        match index.kind {
+            crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                if let Ok(mut btree) = self.open_btree(index) {
+                    if let Err(error) = btree.advance_relation_generation() {
+                        tracing::warn!(%error, %relation, index = %index.index_oid, "failed to advance the generation of a dropped index");
+                    }
+                }
+            }
+            _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                if let Ok(Some(mut map)) = self.open_hnsw_map(index.index_oid) {
+                    if let Err(error) = map.advance_relation_generation() {
+                        tracing::warn!(%error, %relation, index = %index.index_oid, "failed to advance the generation of a dropped HNSW map");
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3400,16 +4111,259 @@ impl Engine {
         // Phase two of the page release, then the coordinator lets go of the
         // relation. Pages that cannot be released now stay listed and retry
         // after the next reopen, guarded by their page generation.
-        self.drop_cleanup.release(&self.storage, "table DROP");
+        self.drop_cleanup
+            .release_relation(&self.storage, entry.oid, "table DROP");
         self.forget_dropped_relation(entry);
         Ok(())
+    }
+
+    /// Physical cleanup of one dropped index. The parent heap and its other
+    /// indexes stay live; only the index and its sidecar resources are touched.
+    fn drop_index_storage(&self, index: &IndexEntry) -> Result<()> {
+        let index_oids = HashSet::from([index.index_oid]);
+        let mut handle_arcs = self
+            .inverted_handles
+            .lock()
+            .iter()
+            .filter(|(oid, _)| index_oids.contains(oid))
+            .map(|(oid, handle)| (*oid, Arc::clone(handle)))
+            .collect::<Vec<_>>();
+        handle_arcs.sort_by_key(|(oid, _)| *oid);
+        let _inverted_guards = handle_arcs
+            .iter()
+            .map(|(_, handle)| handle.lock())
+            .collect::<Vec<_>>();
+
+        self.retire_dropped_index_generations(index.table_oid, index);
+        self.indexes
+            .write()
+            .retain(|candidate| candidate.index_oid != index.index_oid);
+        self.hnsw_handles.lock().remove(&index.index_oid);
+        self.inverted_handles.lock().remove(&index.index_oid);
+        self.pending_inverted.lock().remove(&index.index_oid);
+        self.inverted_lag.lock().remove(&index.index_oid);
+        remove_inverted_directory(self.storage.data_dir(), index.index_oid);
+        self.drop_cleanup
+            .release_relation(&self.storage, index.index_oid, "index DROP");
+        Ok(())
+    }
+
+    /// Drop one index by relation name, deferring physical cleanup to commit.
+    ///
+    /// Inside an explicit transaction a statement error is compensated and the
+    /// transaction may go on and commit, but the table's `AccessExclusive`
+    /// lock taken by the statement lasts until the transaction ends: other
+    /// sessions keep waiting for the owner's transaction. See
+    /// [`Self::drop_table`].
+    pub fn drop_index(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<()> {
+        self.drop_index_with_if_exists(txn, name, false)
+    }
+
+    fn drop_index_with_if_exists(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<()> {
+        match self.drop_index_impl(txn, name) {
+            Err(EngineError::IndexNotFound(_)) if if_exists => Ok(()),
+            result => result,
+        }
+    }
+
+    fn drop_index_impl(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<()> {
+        let _ddl = self.ddl_lock.lock();
+        let index = self.index_entry_by_name(txn, name)?;
+        let index_marker_written = RefCell::new(false);
+        self.run_ddl_statement_compensated(
+            txn,
+            |snap| {
+                self.lock_oid(
+                    snap.current_xid(),
+                    index.table_oid,
+                    LockMode::AccessExclusive,
+                )?;
+                let current_index = self.index_entry_by_name(txn, name)?;
+                if current_index.index_oid != index.index_oid {
+                    return Err(EngineError::IndexNotFound(name.to_string()));
+                }
+                let index = current_index;
+                self.drop_index_marker(snap, name, &index)?;
+                *index_marker_written.borrow_mut() = true;
+                self.stage_index_pages(&index)?;
+                match index.kind {
+                    crate::planner::AmKind::BTree | crate::planner::AmKind::Graph => {
+                        self.mark_ddl_dropped(
+                            snap.current_xid(),
+                            index.index_oid,
+                            index.index_oid,
+                            ddl_manifest::DdlObjectKind::Btree,
+                            index.meta_page,
+                        )?;
+                    }
+                    _ if matches!(index.key_type, ColumnType::Vector(_)) => {
+                        self.mark_ddl_dropped(
+                            snap.current_xid(),
+                            index.index_oid,
+                            index.index_oid,
+                            ddl_manifest::DdlObjectKind::Hnsw,
+                            index.meta_page,
+                        )?;
+                    }
+                    _ => {}
+                }
+                if self.ddl_probe_hit(phase_e::DdlProbeMark::AfterDropStaged) {
+                    return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+                }
+                Ok(())
+            },
+            || {
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    states
+                        .get_mut(&txn.xid())
+                        .expect("DDL transaction state exists")
+                        .dropped_indexes
+                        .insert(
+                            index.index_oid,
+                            ddl_txn::DdlObject {
+                                name: name.to_string(),
+                                value: index.clone(),
+                            },
+                        );
+                } else {
+                    self.drop_index_storage(&index)?;
+                }
+                Ok(())
+            },
+            |_| {
+                let mut compensation_failed = false;
+                if let Some(txn) = txn {
+                    if *index_marker_written.borrow() {
+                        txn.advance_curcid();
+                        let snap = txn.snapshot();
+                        if let Err(error) = self.restore_index_drop(&snap, name, &index) {
+                            compensation_failed = true;
+                            tracing::error!(%error, "failed to restore the DROP INDEX marker after a statement error");
+                        }
+                    }
+                    if let Err(error) = self
+                        .unmark_ddl_dropped_oids(txn.xid(), std::iter::once(index.index_oid))
+                    {
+                        compensation_failed = true;
+                        tracing::error!(%error, oid = %index.index_oid, "failed to cancel a failed DROP INDEX in its manifest");
+                    }
+                    let mut states = self.ddl_states.lock();
+                    if let Some(state) = states.get_mut(&txn.xid()) {
+                        state.dropped_indexes.remove(&index.index_oid);
+                    }
+                }
+                self.drop_cleanup.unstage(index.index_oid);
+                if compensation_failed {
+                    self.require_ddl_abort(txn.expect("explicit transaction").xid());
+                }
+            },
+        )
+    }
+
+    fn index_entry_by_name(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<IndexEntry> {
+        let xid = txn.map_or(TxnId::INVALID, |txn| txn.xid());
+        if let Some(txn) = txn {
+            let states = self.ddl_states.lock();
+            if let Some(state) = states.get(&txn.xid()) {
+                if let Some(index) = state.index_entry(name) {
+                    return Ok(index);
+                }
+                if state.index_is_dropped(name) {
+                    return Err(EngineError::IndexNotFound(name.to_string()));
+                }
+            }
+        }
+        if let Some(index) = self
+            .indexes
+            .read()
+            .iter()
+            .find(|index| index.name == name)
+            .cloned()
+        {
+            return Ok(index);
+        }
+        let (mut snapshot, _guard) = self.txn.snapshot(xid);
+        snapshot.set_curcid(txn.map_or(1, |txn| txn.snapshot().curcid().saturating_add(1)));
+        let columns = PG_CLASS.column_types();
+        let rows = self.heap.scan(ScanContext {
+            rel: RelationDesc {
+                rel_oid: PG_CLASS.oid.raw(),
+                first_page: PG_CLASS.first_page,
+                columns: &columns,
+            },
+            snapshot: &snapshot,
+            clog: self.clog.as_ref(),
+        })?;
+        for (_, values) in rows {
+            if values.get(1) != Some(&Some(Datum::Text(name.to_string())))
+                || values.get(2) != Some(&Some(Datum::Text(RELKIND_INDEX.to_string())))
+            {
+                continue;
+            }
+            let Some(Some(Datum::Int8(oid))) = values.first() else {
+                continue;
+            };
+            return self
+                .indexes
+                .read()
+                .iter()
+                .find(|index| index.index_oid.0 as i64 == *oid)
+                .cloned()
+                .ok_or_else(|| EngineError::IndexNotFound(name.to_string()));
+        }
+        Err(EngineError::IndexNotFound(name.to_string()))
+    }
+
+    fn drop_index_marker(&self, snap: &Snapshot, name: &str, index: &IndexEntry) -> Result<()> {
+        let access_method_oid = match index.kind {
+            crate::planner::AmKind::BTree => BTREE_AM_OID,
+            crate::planner::AmKind::Hnsw => HNSW_AM_OID,
+            crate::planner::AmKind::Inverted => INVERTED_AM_OID,
+            crate::planner::AmKind::Graph => pg_am_graph::GRAPH_AM_OID,
+        };
+        let class_tid = self.find_live_class_row(snap, index.index_oid, RELKIND_INDEX)?;
+        let class_row = vec![
+            Some(Datum::Int8(index.index_oid.0 as i64)),
+            Some(Datum::Text(name.to_string())),
+            Some(Datum::Text(RELKIND_DROPPED.to_string())),
+            Some(Datum::Int4(1)),
+            Some(Datum::Int8(0)),
+            Some(Datum::Int8(access_method_oid.0 as i64)),
+        ];
+        self.update_catalog_row(snap, &PG_CLASS, class_tid, &class_row)?;
+
+        let columns = PG_INDEX.column_types();
+        let rows = self.heap.scan(ScanContext {
+            rel: RelationDesc {
+                rel_oid: PG_INDEX.oid.raw(),
+                first_page: PG_INDEX.first_page,
+                columns: &columns,
+            },
+            snapshot: snap,
+            clog: self.clog.as_ref(),
+        })?;
+        for (tid, values) in rows {
+            if values.first() == Some(&Some(Datum::Int8(index.index_oid.0 as i64))) {
+                return self.delete_catalog_row(snap, &PG_INDEX, tid);
+            }
+        }
+        Err(EngineError::Corrupted(format!(
+            "pg_index has no row for index OID {}",
+            index.index_oid.0
+        )))
     }
 
     /// Create a B+Tree index on `table(column)` (M2b Stage M wave 2,
     /// blocking build) and return the index relation's OID.
     ///
-    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
-    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    /// `txn = None` builds and publishes in one auto-commit transaction;
+    /// `Some` keeps the new index private to the caller until commit.
     ///
     /// Steps: scan the table through the heap AM (visible rows only),
     /// extract and encode the key column (SQL NULLs are **not indexed** —
@@ -3434,13 +4388,26 @@ impl Engine {
     /// the meta record is written last by the loader).
     ///
     /// Fails with [`EngineError::IndexExists`] if (table, column) already
-    /// has an index (M2b: one index per column, no `DROP INDEX`).
-    pub fn create_index(&self, _txn: Option<&TxnHandle>, table: &str, column: &str) -> Result<Oid> {
-        if _txn.is_some() {
-            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
-        }
+    /// has an index (currently one index per column).
+    pub fn create_index(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        table: &str,
+        column: &str,
+    ) -> Result<Oid> {
+        self.create_index_on_named(table, column, None, txn)
+    }
+
+    /// SQL named form of [`Self::create_index`].
+    fn create_index_on_named(
+        &self,
+        table: &str,
+        column: &str,
+        index_name: Option<&str>,
+        txn: Option<&TxnHandle<'_>>,
+    ) -> Result<Oid> {
         let _ddl = self.ddl_lock.lock();
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for(txn, table)?;
         if graph::is_graph_relation(self, &entry) {
             return Err(EngineError::Unsupported(
                 "graph relations use only identity/out/in graph indexes".to_string(),
@@ -3459,16 +4426,13 @@ impl Engine {
                 "column {column:?} of type {key_type:?} is not an indexable M2b key type"
             )));
         }
-        if self
-            .indexes
-            .read()
-            .iter()
-            .any(|e| e.table_oid == entry.oid && e.column == column)
-        {
+        if self.index_exists_for(txn, &entry, column) {
             return Err(EngineError::IndexExists(format!("{table}({column})")));
         }
-        let index_name = format!("{}_{column}_idx", entry.oid.0);
-        if self.relation_name_exists(&index_name)? {
+        let index_name = index_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}_{column}_idx", entry.oid.0));
+        if self.relation_name_exists_for(txn, &index_name)? {
             return Err(EngineError::IndexExists(index_name));
         }
 
@@ -3489,7 +4453,10 @@ impl Engine {
         // transaction, leaving only unreachable pages — the documented
         // "leak, never corruption" policy.
         let col_types = column_types(&entry);
-        let result = self.auto_commit_with_hooks(
+        let created_index = RefCell::new(None);
+        let pending_manifest_pages = RefCell::new(Vec::new());
+        let result = self.run_ddl_statement(
+            txn,
             |snap| {
                 let entry =
                     self.lock_table_entry(snap.current_xid(), table, LockMode::Exclusive)?;
@@ -3501,8 +4468,9 @@ impl Engine {
                 // fresh snapshot sees exactly the committed contents the index
                 // must cover. `_re_guard` keeps the re-snapshot registered
                 // until this auto-commit closure ends (M3 Stage A, §3.3).
+                let curcid = snap.curcid();
                 let (mut snap, _re_guard) = self.txn.snapshot(snap.current_xid());
-                snap.advance_curcid();
+                snap.set_curcid(curcid);
 
                 // Collect (key_bytes, tid) from a full heap scan (M2b: simple
                 // scan, no ordering assumption on the source).
@@ -3533,13 +4501,75 @@ impl Engine {
                     Arc::clone(self.storage.buffer_pool()),
                     Arc::clone(self.storage.wal_writer()),
                 );
-                let index = btree.build_index(index_oid, key_type, entries)?;
+                let index =
+                    btree.build_index_with_observer(index_oid, key_type, entries, |event| {
+                        let result = (|| -> Result<()> {
+                            match event {
+                                pg_am_btree::bulkload::BulkLoadEvent::MetaAllocated(page) => {
+                                    if self.ddl_probe_hit(phase_e::DdlProbeMark::BtreeMetaAllocated)
+                                    {
+                                        return Err(EngineError::Unsupported(
+                                            "DDL crash probe".to_string(),
+                                        ));
+                                    }
+                                    self.record_ddl_create(
+                                        snap.current_xid(),
+                                        index_oid,
+                                        index_oid,
+                                        ddl_manifest::DdlObjectKind::Btree,
+                                        page,
+                                    )?;
+                                    self.record_ddl_pages(snap.current_xid(), index_oid, &[page])
+                                }
+                                pg_am_btree::bulkload::BulkLoadEvent::PagesAllocated(pages) => {
+                                    let mut pending = pending_manifest_pages.borrow_mut();
+                                    pending.extend(pages);
+                                    while pending.len() >= self.ddl_manifest_chunk_pages {
+                                        let chunk =
+                                            pending[..self.ddl_manifest_chunk_pages].to_vec();
+                                        self.record_ddl_pages(
+                                            snap.current_xid(),
+                                            index_oid,
+                                            &chunk,
+                                        )?;
+                                        if self
+                                            .ddl_probe_hit(phase_e::DdlProbeMark::BtreeChunkFlushed)
+                                        {
+                                            return Err(EngineError::Unsupported(
+                                                "DDL crash probe".to_string(),
+                                            ));
+                                        }
+                                        pending.drain(..self.ddl_manifest_chunk_pages);
+                                    }
+                                    Ok(())
+                                }
+                                pg_am_btree::bulkload::BulkLoadEvent::RootPublished(_) => {
+                                    let pages = pending_manifest_pages
+                                        .borrow_mut()
+                                        .drain(..)
+                                        .collect::<Vec<_>>();
+                                    self.record_ddl_pages(snap.current_xid(), index_oid, &pages)?;
+                                    if self.ddl_probe_hit(phase_e::DdlProbeMark::BtreeRootPublished)
+                                    {
+                                        return Err(EngineError::Unsupported(
+                                            "DDL crash probe".to_string(),
+                                        ));
+                                    }
+                                    Ok(())
+                                }
+                            }
+                        })();
+                        result.map_err(|error| {
+                            BTreeError::InvalidArgument(format!("DDL manifest: {error}"))
+                        })
+                    })?;
                 let meta_page = index.meta_page();
 
                 self.create_index_catalog_rows(
                     &snap,
                     &entry,
                     column,
+                    &index_name,
                     index_oid,
                     meta_page,
                     BTREE_AM_OID,
@@ -3549,7 +4579,8 @@ impl Engine {
                 // where a concurrent INSERT saw no index and wrote rows without
                 // index maintenance. The registry is in-memory (crash-rebuilt
                 // from the catalog), so the in-transaction push is safe.
-                self.indexes.write().push(IndexEntry {
+                let index_entry = IndexEntry {
+                    name: index_name.clone(),
                     kind: AmKind::BTree,
                     inverted: None,
                     index_oid,
@@ -3558,19 +4589,53 @@ impl Engine {
                     key_type,
                     meta_page,
                     map_page: None,
-                });
+                };
+                *created_index.borrow_mut() = Some(index_entry.clone());
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    states
+                        .get_mut(&txn.xid())
+                        .expect("DDL transaction state exists")
+                        .created_indexes
+                        .insert(
+                            index_oid,
+                            ddl_txn::DdlObject {
+                                name: index_name.clone(),
+                                value: index_entry,
+                            },
+                        );
+                }
                 Ok(())
             },
-            || Ok(()),
             || {
+                if txn.is_none() {
+                    let index_entry = created_index
+                        .borrow()
+                        .clone()
+                        .expect("successful CREATE INDEX installs metadata");
+                    self.indexes.write().push(index_entry);
+                }
+                Ok(())
+            },
+            |_| {
                 // Registry publication is in-memory and OID-scoped: a failed
                 // commit must not leave a usable ghost index behind.
                 self.indexes
                     .write()
                     .retain(|index| index.index_oid != index_oid);
+                if let Some(txn) = txn {
+                    self.mark_ddl_dropped_oid(txn.xid(), index_oid);
+                    self.drop_cleanup
+                        .release_relation(&self.storage, index_oid, "DDL rollback");
+                    let mut states = self.ddl_states.lock();
+                    if let Some(state) = states.get_mut(&txn.xid()) {
+                        state.created_indexes.remove(&index_oid);
+                    }
+                }
             },
         );
         result?;
+        self.reserve_ddl_name(txn, &index_name);
         Ok(index_oid)
     }
 
@@ -3582,9 +4647,10 @@ impl Engine {
         table: &str,
         column: &str,
         index_name: Option<&str>,
+        txn: Option<&TxnHandle<'_>>,
     ) -> Result<Oid> {
         let _ddl = self.ddl_lock.lock();
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for(txn, table)?;
         if graph::is_graph_relation(self, &entry) {
             return Err(EngineError::Unsupported(
                 "graph relations use only identity/out/in graph indexes".to_string(),
@@ -3603,28 +4669,25 @@ impl Engine {
                 entry.columns[col_index].col_type
             )));
         }
-        if self
-            .indexes
-            .read()
-            .iter()
-            .any(|index| index.table_oid == entry.oid && index.column == column)
-        {
+        if self.index_exists_for(txn, &entry, column) {
             return Err(EngineError::IndexExists(format!("{table}({column})")));
         }
         let index_name = index_name
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}_{column}_inverted_idx", entry.oid.0));
-        if self.relation_name_exists(&index_name)? {
+        if self.relation_name_exists_for(txn, &index_name)? {
             return Err(EngineError::IndexExists(index_name));
         }
         let index_oid = self.catalog.oid_allocator().alloc();
         let pending_store = Mutex::new(None);
-        let result = self.auto_commit_with_hooks(
+        let result = self.run_ddl_statement(
+            txn,
             |snap| {
                 let _locked =
                     self.lock_table_entry(snap.current_xid(), table, LockMode::AccessExclusive)?;
+                let curcid = snap.curcid();
                 let (mut snap, _re_guard) = self.txn.snapshot(snap.current_xid());
-                snap.advance_curcid();
+                snap.set_curcid(curcid);
                 let col_types = column_types(&entry);
                 let rows = self.heap.scan(ScanContext {
                     rel: relation_desc(&entry, &col_types),
@@ -3667,6 +4730,7 @@ impl Engine {
                     &snap,
                     &entry,
                     column,
+                    &index_name,
                     index_oid,
                     PageId::INVALID,
                     INVERTED_AM_OID,
@@ -3685,11 +4749,9 @@ impl Engine {
                 // catalog commit cannot skip a document change.
                 store.advance_consumed(self.storage.wal_writer().synced_lsn());
                 let metadata = InvertedIndexMetadata::from_store(&store);
-                self.inverted_handles.lock().insert(
-                    index_oid,
-                    Arc::new(Mutex::new(pg_am_inverted::InvertedIndex::from_store(store))),
-                );
-                self.indexes.write().push(IndexEntry {
+                let handle = Arc::new(Mutex::new(pg_am_inverted::InvertedIndex::from_store(store)));
+                let index_entry = IndexEntry {
+                    name: index_name.clone(),
                     kind: AmKind::Inverted,
                     inverted: Some(metadata),
                     index_oid,
@@ -3698,15 +4760,43 @@ impl Engine {
                     key_type: ColumnType::Text,
                     meta_page: PageId::INVALID,
                     map_page: None,
-                });
-                Ok(())
+                };
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    let state = states
+                        .get_mut(&txn.xid())
+                        .expect("DDL transaction state exists");
+                    state.created_inverted_handles.insert(index_oid, handle);
+                    state.created_indexes.insert(
+                        index_oid,
+                        ddl_txn::DdlObject {
+                            name: index_name.clone(),
+                            value: index_entry,
+                        },
+                    );
+                    Ok(())
+                } else {
+                    self.inverted_handles.lock().insert(index_oid, handle);
+                    self.indexes.write().push(index_entry);
+                    Ok(())
+                }
             },
-            || {
+            |_| {
                 pending_store.lock().take();
                 self.inverted_handles.lock().remove(&index_oid);
                 self.indexes
                     .write()
                     .retain(|index| index.index_oid != index_oid);
+                if let Some(txn) = txn {
+                    self.mark_ddl_dropped_oid(txn.xid(), index_oid);
+                    self.drop_cleanup
+                        .release_relation(&self.storage, index_oid, "DDL rollback");
+                    let mut states = self.ddl_states.lock();
+                    if let Some(state) = states.get_mut(&txn.xid()) {
+                        state.created_indexes.remove(&index_oid);
+                        state.created_inverted_handles.remove(&index_oid);
+                    }
+                }
             },
         );
         if let Err(error) = result {
@@ -3718,14 +4808,15 @@ impl Engine {
             }
             return Err(error);
         }
+        self.reserve_ddl_name(txn, &index_name);
         Ok(index_oid)
     }
 
     /// Create an HNSW index ON a table column (M6 Stage C, tech-selection
     /// §7/§11): the table-linked form of [`Self::create_hnsw_index`].
     ///
-    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
-    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    /// `txn = None` builds and publishes in one auto-commit transaction;
+    /// `Some` keeps the index private to the caller until that transaction commits.
     /// Validates the column is `VECTOR(dim)` with the same dim, creates the
     /// graph and the sidecar NodeId→ctid map, registers the catalog rows
     /// (pg_class/pg_attribute/pg_index/relpages with `last_page` = map),
@@ -3733,7 +4824,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn create_hnsw_index_on(
         &self,
-        _txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         table: &str,
         column: &str,
         params: pg_am_hnsw::HnswParams,
@@ -3742,11 +4833,8 @@ impl Engine {
         selection: pg_am_hnsw::NeighborSelection,
         rng_seed: u64,
     ) -> Result<(Oid, PageId)> {
-        if _txn.is_some() {
-            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
-        }
         self.create_hnsw_index_on_named(
-            table, column, None, params, dim, metric, selection, rng_seed,
+            table, column, None, params, dim, metric, selection, rng_seed, txn,
         )
     }
 
@@ -3763,9 +4851,10 @@ impl Engine {
         metric: pg_am_hnsw::Metric,
         selection: pg_am_hnsw::NeighborSelection,
         rng_seed: u64,
+        txn: Option<&TxnHandle<'_>>,
     ) -> Result<(Oid, PageId)> {
         let _ddl = self.ddl_lock.lock();
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for(txn, table)?;
         if graph::is_graph_relation(self, &entry) {
             return Err(EngineError::Unsupported(
                 "graph relations use only identity/out/in graph indexes".to_string(),
@@ -3789,12 +4878,7 @@ impl Engine {
                 "hnsw index dim {dim} does not match column {table}({column}) VECTOR({col_dim})"
             )));
         }
-        if self
-            .indexes
-            .read()
-            .iter()
-            .any(|e| e.table_oid == entry.oid && e.column == column)
-        {
+        if self.index_exists_for(txn, &entry, column) {
             return Err(EngineError::IndexExists(format!("{table}({column})")));
         }
         // M6 Stage C review P2-2: at most ONE HNSW index per table — the
@@ -3802,10 +4886,9 @@ impl Engine {
         // vector index would never be maintained by the DML hooks (they
         // take the first match). Refuse loudly.
         if self
-            .indexes
-            .read()
+            .indexes_of_for_xid(txn.map_or(TxnId::INVALID, |txn| txn.xid()), &entry)
             .iter()
-            .any(|e| e.table_oid == entry.oid && matches!(e.key_type, ColumnType::Vector(_)))
+            .any(|(index, _)| matches!(index.kind, crate::planner::AmKind::Hnsw))
         {
             return Err(EngineError::InvalidArgument(format!(
                 "table {table:?} already has an HNSW index (one per table: the row carries a single NodeId)"
@@ -3814,7 +4897,7 @@ impl Engine {
         let index_name = index_name
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}_{column}_hnsw_idx", entry.oid.0));
-        if self.relation_name_exists(&index_name)? {
+        if self.relation_name_exists_for(txn, &index_name)? {
             return Err(EngineError::IndexExists(index_name));
         }
         // Multi-page catalogs remove the free-space precheck, but a row that
@@ -3829,18 +4912,23 @@ impl Engine {
         // encode rows with no NodeId, permanently invisible to ANN search.
         // The registry is published inside that lock-holding transaction.
         let index_oid = self.catalog.oid_allocator().alloc();
-        let result = self.auto_commit_with_hooks(|snap| {
+        let created_index = RefCell::new(None);
+        let created_hnsw_handle = RefCell::new(None);
+        let result = self.run_ddl_statement(
+            txn,
+            |snap| {
             let _locked = self.lock_table_entry(snap.current_xid(), table, LockMode::Exclusive)?;
             // Re-take the snapshot AFTER the lock wait (the auto-commit
             // snapshot predates it — btree create_index's precedent).
+            let curcid = snap.curcid();
             let (mut snap, _re_guard) = self.txn.snapshot(snap.current_xid());
-            snap.advance_curcid();
+            snap.set_curcid(curcid);
             if !self.scan_inner(&snap, table, None)?.is_empty() {
                 return Err(EngineError::InvalidArgument(format!(
                     "create_hnsw_index_on: table {table:?} is not empty (M6 creates indexes on empty tables only — no backfill)"
                 )));
             }
-            let index = pg_am_hnsw::index::create(
+            let index = pg_am_hnsw::index::create_with_observer(
                 self.storage.buffer_pool(),
                 self.storage.wal_writer(),
                 params,
@@ -3848,6 +4936,7 @@ impl Engine {
                 metric,
                 selection,
                 rng_seed,
+                |event| self.observe_hnsw_create(event),
             )?;
             let meta_page = index.meta_page_id();
             let map = pg_am_btree::BTreeIndex::create(
@@ -3857,6 +4946,18 @@ impl Engine {
                 ColumnType::Int8,
             )?;
             let map_page = map.meta_page();
+            if self.ddl_probe_hit(phase_e::DdlProbeMark::HnswMapAllocated) {
+                return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+            }
+            self.record_ddl_create(
+                snap.current_xid(),
+                index_oid,
+                index_oid,
+                ddl_manifest::DdlObjectKind::Hnsw,
+                meta_page,
+            )?;
+            let map_pages = map.relation_pages()?;
+            self.record_ddl_pages(snap.current_xid(), index_oid, &map_pages)?;
             self.create_hnsw_index_catalog_rows(
                 &snap,
                 &entry,
@@ -3873,26 +4974,246 @@ impl Engine {
             // permanently invisible to ANN search. `meta_page` is captured
             // before the handle moves into the cache.
             let meta_page = index.meta_page_id();
-            self.hnsw_handles.lock().insert(index_oid, Arc::new(index));
-            self.indexes.write().push(IndexEntry {
+            let index_entry = IndexEntry {
+                name: index_name.clone(),
                 kind: AmKind::Hnsw,
-            inverted: None,
+                inverted: None,
                 index_oid,
                 table_oid: entry.oid,
                 column: column.to_string(),
                 key_type: ColumnType::Vector(u32::from(dim)),
                 meta_page,
                 map_page: Some(map_page),
-            });
+            };
+            *created_index.borrow_mut() = Some(index_entry.clone());
+            if let Some(txn) = txn {
+                let mut states = self.ddl_states.lock();
+                let state = states
+                    .get_mut(&txn.xid())
+                    .expect("DDL transaction state exists");
+                state.created_hnsw_handles.insert(index_oid, Arc::new(index));
+                state.created_indexes.insert(
+                    index_oid,
+                    ddl_txn::DdlObject {
+                        name: index_name.clone(),
+                        value: index_entry,
+                    },
+                );
+            } else {
+                *created_hnsw_handle.borrow_mut() = Some(Arc::new(index));
+            }
             Ok(meta_page)
-        }, || Ok(()), || {
+        }, || {
+            if txn.is_none() {
+                let handle = created_hnsw_handle
+                    .borrow()
+                    .clone()
+                    .expect("successful CREATE HNSW INDEX installs a handle");
+                self.hnsw_handles.lock().insert(index_oid, handle);
+                let index_entry = created_index
+                    .borrow()
+                    .clone()
+                    .expect("successful CREATE HNSW INDEX installs metadata");
+                self.indexes.write().push(index_entry);
+            }
+            Ok(())
+        }, |_| {
             self.hnsw_handles.lock().remove(&index_oid);
             self.indexes
                 .write()
                 .retain(|index| index.index_oid != index_oid);
+            if let Some(txn) = txn {
+                self.mark_ddl_dropped_oid(txn.xid(), index_oid);
+                self.drop_cleanup.release_relation(&self.storage, index_oid, "DDL rollback");
+                let mut states = self.ddl_states.lock();
+                if let Some(state) = states.get_mut(&txn.xid()) {
+                    state.created_indexes.remove(&index_oid);
+                    state.created_hnsw_handles.remove(&index_oid);
+                }
+            }
         });
         let meta_page = result?;
+        self.reserve_ddl_name(txn, &index_name);
         Ok((index_oid, meta_page))
+    }
+
+    fn observe_hnsw_create(&self, event: pg_am_hnsw::HnswCreateEvent) -> pg_am_hnsw::Result<()> {
+        let mark = match event {
+            pg_am_hnsw::HnswCreateEvent::DirAllocated(_) => phase_e::DdlProbeMark::HnswDirAllocated,
+            pg_am_hnsw::HnswCreateEvent::MetaAllocated(_) => {
+                phase_e::DdlProbeMark::HnswMetaAllocated
+            }
+        };
+        if self.ddl_probe_hit(mark) {
+            return Err(pg_am_hnsw::HnswError::InvalidOperation(
+                "DDL crash probe".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn update_ddl_manifest(
+        &self,
+        xid: TxnId,
+        update: impl FnOnce(&mut ddl_manifest::DdlManifest),
+    ) -> Result<()> {
+        let mut manifests = self.ddl_manifests.lock();
+        let manifest = manifests
+            .entry(xid)
+            .or_insert_with(|| ddl_manifest::DdlManifest::new(self.storage.data_dir(), xid));
+        update(manifest);
+        manifest.persist()?;
+        drop(manifests);
+        if self.ddl_probe_hit(phase_e::DdlProbeMark::ManifestFlushed) {
+            return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+        }
+        Ok(())
+    }
+
+    fn record_ddl_create(
+        &self,
+        xid: TxnId,
+        owner_oid: Oid,
+        oid: Oid,
+        kind: ddl_manifest::DdlObjectKind,
+        root_page: PageId,
+    ) -> Result<()> {
+        let generation = self
+            .storage
+            .buffer_pool()
+            .page_generation(root_page)
+            .unwrap_or(0);
+        self.update_ddl_manifest(xid, |manifest| {
+            manifest.record_create(owner_oid, oid, kind, root_page, generation);
+        })
+    }
+
+    fn mark_ddl_dropped(
+        &self,
+        xid: TxnId,
+        owner_oid: Oid,
+        oid: Oid,
+        kind: ddl_manifest::DdlObjectKind,
+        root_page: PageId,
+    ) -> Result<()> {
+        let generation = self
+            .storage
+            .buffer_pool()
+            .page_generation(root_page)
+            .unwrap_or(0);
+        self.update_ddl_manifest(xid, |manifest| {
+            manifest.mark_dropped(owner_oid, oid, kind, root_page, generation);
+        })
+    }
+
+    fn mark_ddl_dropped_oid(&self, xid: TxnId, oid: Oid) {
+        if let Err(error) = self.update_ddl_manifest(xid, |manifest| {
+            manifest.mark_dropped_oid(oid);
+        }) {
+            tracing::warn!(%error, %oid, "failed to mark a failed DDL object in its manifest");
+        }
+    }
+
+    fn unmark_ddl_dropped_oids(
+        &self,
+        xid: TxnId,
+        oids: impl IntoIterator<Item = Oid>,
+    ) -> Result<()> {
+        self.update_ddl_manifest(xid, |manifest| {
+            for oid in oids {
+                manifest.unmark_dropped_oid(oid);
+            }
+        })
+    }
+
+    fn require_ddl_abort(&self, xid: TxnId) {
+        if let Some(state) = self.ddl_states.lock().get_mut(&xid) {
+            state.abort_required = true;
+        }
+    }
+
+    /// Mark a transaction in which a write statement failed: nothing undid
+    /// what the statement wrote before failing, so commit is refused and the
+    /// handle's rollback discards it. The first failure is the one reported.
+    fn require_statement_abort(&self, xid: TxnId, error: &str) {
+        if let Some(state) = self.ddl_states.lock().get_mut(&xid) {
+            state
+                .failed_statement
+                .get_or_insert_with(|| error.to_string());
+        }
+    }
+
+    #[cfg(any(test, feature = "test-harness"))]
+    fn note_catalog_compaction(&self) {
+        self.ddl_probe.note_catalog_compaction();
+    }
+
+    #[cfg(not(any(test, feature = "test-harness")))]
+    fn note_catalog_compaction(&self) {}
+
+    fn record_ddl_pages(&self, xid: TxnId, owner_oid: Oid, pages: &[PageId]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let pages = pages
+            .iter()
+            .map(|page| {
+                let generation = self
+                    .storage
+                    .buffer_pool()
+                    .page_generation(*page)
+                    .unwrap_or(0);
+                (*page, generation)
+            })
+            .collect::<Vec<_>>();
+        self.update_ddl_manifest(xid, |manifest| {
+            manifest.record_pages(owner_oid, &pages);
+        })
+    }
+
+    fn finish_ddl_manifest(&self, xid: TxnId, committed: bool) {
+        let manifest = self.ddl_manifests.lock().remove(&xid);
+        if let Some(manifest) = manifest {
+            #[cfg(any(test, feature = "test-harness"))]
+            self.run_after_ddl_release_hook();
+            manifest.resolve(&self.storage, committed, &self.drop_cleanup, || {
+                self.ddl_probe_hit(phase_e::DdlProbeMark::AfterRollbackRelease)
+            });
+        }
+    }
+
+    #[cfg(any(test, feature = "test-harness"))]
+    fn ddl_probe_hit(&self, mark: phase_e::DdlProbeMark) -> bool {
+        self.ddl_probe.hit(mark)
+    }
+
+    #[cfg(not(any(test, feature = "test-harness")))]
+    fn ddl_probe_hit(&self, _mark: phase_e::DdlProbeMark) -> bool {
+        false
+    }
+
+    /// Reserve a successfully created relation name until its transaction ends.
+    /// The statement-level `ddl_lock` makes conflicting reservations impossible;
+    /// keeping the owner's existing reservation supports drop-and-recreate.
+    fn reserve_ddl_name(&self, txn: Option<&TxnHandle<'_>>, name: &str) {
+        let Some(txn) = txn else {
+            return;
+        };
+        let mut names = self.ddl_names.lock();
+        match names.get(name) {
+            Some(owner) => assert_eq!(
+                *owner,
+                txn.xid(),
+                "DDL name reserved by another transaction"
+            ),
+            None => {
+                names.insert(name.to_string(), txn.xid());
+            }
+        }
+    }
+
+    fn release_ddl_names(&self, xid: TxnId) {
+        self.ddl_names.lock().retain(|_, owner| *owner != xid);
     }
 
     /// Whether a committed live table, index, or sequence already owns `name`.
@@ -3901,6 +5222,78 @@ impl Engine {
     /// MVCC snapshot. Drop markers (`relkind='d'`) and relations whose parent
     /// table is dropped do not block reuse.
     fn relation_name_exists(&self, name: &str) -> Result<bool> {
+        self.relation_name_exists_for(None, name)
+    }
+
+    fn dropped_index_oids(
+        &self,
+        txn: &TxnHandle<'_>,
+        table_oid: Oid,
+        column: &str,
+    ) -> HashSet<Oid> {
+        self.ddl_states
+            .lock()
+            .get(&txn.xid())
+            .map(|state| {
+                state
+                    .dropped_indexes
+                    .values()
+                    .filter(|object| {
+                        object.value.table_oid == table_oid && object.value.column == column
+                    })
+                    .map(|object| object.value.index_oid)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn index_exists_for(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        entry: &TableEntry,
+        column: &str,
+    ) -> bool {
+        let dropped = txn.map_or_else(HashSet::new, |txn| {
+            self.dropped_index_oids(txn, entry.oid, column)
+        });
+        if self.indexes.read().iter().any(|index| {
+            index.table_oid == entry.oid
+                && index.column == column
+                && !dropped.contains(&index.index_oid)
+        }) {
+            return true;
+        }
+        txn.is_some_and(|txn| {
+            self.ddl_states.lock().get(&txn.xid()).is_some_and(|state| {
+                state.created_indexes.values().any(|object| {
+                    object.value.table_oid == entry.oid
+                        && object.value.column == column
+                        && !state.dropped_indexes.contains_key(&object.value.index_oid)
+                })
+            })
+        })
+    }
+
+    /// Name lookup through the caller's XID and its DDL overlay. A snapshot
+    /// created with TxnId::INVALID would not see the caller's own DROP.
+    fn relation_name_exists_for(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<bool> {
+        let xid = txn.map_or(TxnId::INVALID, |txn| txn.xid());
+        if self
+            .ddl_names
+            .lock()
+            .get(name)
+            .is_some_and(|owner| *owner != xid)
+        {
+            return Ok(true);
+        }
+        if let Some(txn) = txn {
+            let states = self.ddl_states.lock();
+            if let Some(state) = states.get(&txn.xid()) {
+                if state.relation_name_is_created(name) {
+                    return Ok(true);
+                }
+            }
+        }
         // Bootstrap rows use the reserved XID, which Catalog::open marks
         // committed and is therefore visible to ordinary MVCC scans. System
         // relations may use the open-time snapshot because they are immutable;
@@ -3914,7 +5307,8 @@ impl Engine {
         }) {
             return Ok(true);
         }
-        let (snapshot, _guard) = self.txn.snapshot(TxnId::INVALID);
+        let (mut snapshot, _guard) = self.txn.snapshot(xid);
+        snapshot.set_curcid(txn.map_or(1, |txn| txn.snapshot().curcid().saturating_add(1)));
         let scan = |def: &SystemTableDef| -> Result<Vec<(Tid, Vec<Value>)>> {
             let columns = def.column_types();
             Ok(self.heap.scan(ScanContext {
@@ -4132,22 +5526,19 @@ impl Engine {
     ///
     /// Returns `(index_oid, meta_page_id)`.
     ///
-    /// `txn` is accepted for forward compatibility; until Phase E Stage 2 only
-    /// `None` is supported. Passing `Some` returns `Unsupported("Phase E Stage 2")`.
+    /// `txn = None` registers in auto-commit mode; `Some` keeps the
+    /// registration private to the caller's transaction until commit.
     pub fn create_hnsw_index(
         &self,
-        _txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         params: pg_am_hnsw::HnswParams,
         dim: u16,
         metric: pg_am_hnsw::Metric,
         selection: pg_am_hnsw::NeighborSelection,
         rng_seed: u64,
     ) -> Result<(Oid, PageId)> {
-        if _txn.is_some() {
-            return Err(EngineError::Unsupported("Phase E Stage 2".to_string()));
-        }
         let _ddl = self.ddl_lock.lock();
-        let index = pg_am_hnsw::index::create(
+        let index = pg_am_hnsw::index::create_with_observer(
             self.storage.buffer_pool(),
             self.storage.wal_writer(),
             params,
@@ -4155,6 +5546,7 @@ impl Engine {
             metric,
             selection,
             rng_seed,
+            |event| self.observe_hnsw_create(event),
         )?;
         let meta_page_id = index.meta_page_id();
         let index_oid = self.catalog.oid_allocator().alloc();
@@ -4170,15 +5562,36 @@ impl Engine {
             pg_am_heap::tuple::ColumnType::Int8,
         )?;
         let map_page = map.meta_page();
-        self.auto_commit(|snap| {
-            let relpages_row = vec![
-                Some(Datum::Int8(index_oid.0 as i64)),
-                Some(Datum::Int8(meta_page_id.0 as i64)),
-                Some(Datum::Int8(map_page.0 as i64)),
-                Some(Datum::Int8(1)),
-            ];
-            self.insert_catalog_row(snap, &PG_RELPAGES, &relpages_row)
-        })?;
+        self.run_ddl_statement(
+            txn,
+            |snap| {
+                if self.ddl_probe_hit(phase_e::DdlProbeMark::HnswMapAllocated) {
+                    return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+                }
+                self.record_ddl_create(
+                    snap.current_xid(),
+                    index_oid,
+                    index_oid,
+                    ddl_manifest::DdlObjectKind::Hnsw,
+                    meta_page_id,
+                )?;
+                let map_pages = map.relation_pages()?;
+                self.record_ddl_pages(snap.current_xid(), index_oid, &map_pages)?;
+                let relpages_row = vec![
+                    Some(Datum::Int8(index_oid.0 as i64)),
+                    Some(Datum::Int8(meta_page_id.0 as i64)),
+                    Some(Datum::Int8(map_page.0 as i64)),
+                    Some(Datum::Int8(1)),
+                ];
+                self.insert_catalog_row(snap, &PG_RELPAGES, &relpages_row)
+            },
+            || Ok(()),
+            |_| {
+                if let Some(txn) = txn {
+                    self.mark_ddl_dropped_oid(txn.xid(), index_oid);
+                }
+            },
+        )?;
         Ok((index_oid, meta_page_id))
     }
 }
@@ -4212,6 +5625,24 @@ impl Engine {
     }
 
     fn hnsw_relpages_field(&self, oid: Oid, field: RelpagesField) -> Result<Option<PageId>> {
+        self.hnsw_relpages_field_for_xid(TxnId::INVALID, oid, field)
+    }
+
+    fn hnsw_relpages_field_for_xid(
+        &self,
+        xid: TxnId,
+        oid: Oid,
+        field: RelpagesField,
+    ) -> Result<Option<PageId>> {
+        let (mut snapshot, _guard) = self.txn.snapshot(xid);
+        // This lookup may run after the current statement's catalog writes.
+        // Use the transaction's next command id so those rows are visible.
+        let curcid = self
+            .ddl_states
+            .lock()
+            .get(&xid)
+            .map_or(1, |state| state.curcid.saturating_add(1));
+        snapshot.set_curcid(curcid);
         let columns = PG_RELPAGES.column_types();
         let rows = self.heap.scan(ScanContext {
             rel: RelationDesc {
@@ -4219,7 +5650,7 @@ impl Engine {
                 first_page: PG_RELPAGES.first_page,
                 columns: &columns,
             },
-            snapshot: &Snapshot::everything(),
+            snapshot: &snapshot,
             clog: self.clog.as_ref(),
         })?;
         for (_tid, values) in rows {
@@ -4297,6 +5728,7 @@ impl Engine {
         let key = encode_key(&Datum::Int8(i64::from(node_id)))?;
         map.insert(&key, tid)?;
         let map_entry = IndexEntry {
+            name: idx.name.clone(),
             kind: AmKind::Hnsw,
             inverted: None,
             index_oid: idx.index_oid,
@@ -4310,8 +5742,14 @@ impl Engine {
         Ok(())
     }
 
-    fn open_hnsw_map(&self, index_oid: Oid) -> Result<Option<pg_am_btree::BTreeIndex>> {
-        let Some(meta_page) = self.hnsw_index_map_page(index_oid)? else {
+    fn open_hnsw_map_for_xid(
+        &self,
+        xid: TxnId,
+        index_oid: Oid,
+    ) -> Result<Option<pg_am_btree::BTreeIndex>> {
+        let Some(meta_page) =
+            self.hnsw_relpages_field_for_xid(xid, index_oid, RelpagesField::MapPage)?
+        else {
             return Ok(None);
         };
         Ok(Some(pg_am_btree::BTreeIndex::open(
@@ -4321,6 +5759,10 @@ impl Engine {
             meta_page,
             pg_am_heap::tuple::ColumnType::Int8,
         )?))
+    }
+
+    fn open_hnsw_map(&self, index_oid: Oid) -> Result<Option<pg_am_btree::BTreeIndex>> {
+        self.open_hnsw_map_for_xid(TxnId::INVALID, index_oid)
     }
 
     /// The shared HNSW handle for an index OID (M6 Stage C): cache-hit
@@ -4344,6 +5786,22 @@ impl Engine {
                 hook();
             }
         });
+    }
+
+    pub(crate) fn hnsw_handle_for_xid(
+        &self,
+        xid: TxnId,
+        idx: &IndexEntry,
+    ) -> Result<Arc<pg_am_hnsw::HnswIndex>> {
+        if let Some(handle) = self
+            .ddl_states
+            .lock()
+            .get(&xid)
+            .and_then(|state| state.created_hnsw_handles.get(&idx.index_oid))
+        {
+            return Ok(Arc::clone(handle));
+        }
+        self.hnsw_handle(idx)
     }
 
     pub(crate) fn hnsw_handle(&self, idx: &IndexEntry) -> Result<Arc<pg_am_hnsw::HnswIndex>> {
@@ -4487,22 +5945,24 @@ impl Engine {
         max_retry_rounds: u8,
         snap: &Snapshot,
     ) -> Result<Vec<(Tid, f64)>> {
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for_xid(snap.current_xid(), table)?;
         let col_types = column_types(&entry);
         let (idx, _col_index) = self
-            .indexes_of(&entry)
+            .indexes_of_for_xid(snap.current_xid(), &entry)
             .into_iter()
             .find(|(i, _)| matches!(i.key_type, ColumnType::Vector(_)))
             .ok_or_else(|| EngineError::IndexNotFound(format!("{table}: no HNSW index")))?;
-        let handle = self.hnsw_handle(&idx)?;
+        let handle = self.hnsw_handle_for_xid(snap.current_xid(), &idx)?;
         // Loud Err (not panic) on a corrupted registration: an M5-shape or
         // hand-forged relpages row (last == first) means no sidecar map.
-        let map = self.open_hnsw_map(idx.index_oid)?.ok_or_else(|| {
-            EngineError::Corrupted(format!(
-                "hnsw index {:?} has no sidecar map (relpages row is M5-shape or corrupt)",
-                idx.index_oid
-            ))
-        })?;
+        let map = self
+            .open_hnsw_map_for_xid(snap.current_xid(), idx.index_oid)?
+            .ok_or_else(|| {
+                EngineError::Corrupted(format!(
+                    "hnsw index {:?} has no sidecar map (relpages row is M5-shape or corrupt)",
+                    idx.index_oid
+                ))
+            })?;
 
         if k == 0 {
             return Ok(Vec::new());
@@ -4672,7 +6132,7 @@ impl Engine {
                 .into_iter()
                 .find(|(i, _)| matches!(i.key_type, ColumnType::Vector(_)))
                 .ok_or_else(|| EngineError::IndexNotFound(format!("{table}: no HNSW index")))?;
-            let handle = self.hnsw_handle(&idx)?;
+            let handle = self.hnsw_handle_for_xid(snap.current_xid(), &idx)?;
             Ok(handle.redirect_tombstoned_in_edges(
                 self.storage.buffer_pool(),
                 self.storage.wal_writer(),
@@ -4725,11 +6185,13 @@ impl Engine {
     }
 
     /// The catalog-writing half of `create_index`, inside transaction `snap`.
+    #[allow(clippy::too_many_arguments)]
     fn create_index_catalog_rows(
         &self,
         snap: &Snapshot,
         entry: &TableEntry,
         column: &str,
+        index_name: &str,
         index_oid: Oid,
         meta_page: PageId,
         access_method_oid: Oid,
@@ -4743,7 +6205,7 @@ impl Engine {
 
         let class_row = vec![
             Some(Datum::Int8(index_oid.0 as i64)),
-            Some(Datum::Text(format!("{}_{column}_idx", entry.oid.0))),
+            Some(Datum::Text(index_name.to_string())),
             Some(Datum::Text(RELKIND_INDEX.to_string())),
             Some(Datum::Int4(1)),
             Some(Datum::Int8(0)),
@@ -4912,17 +6374,21 @@ impl Engine {
     /// Open the B+Tree handle for the index on `table(column)` (testing /
     /// advanced use — e.g. native `range_scan` / `validate`).
     pub fn btree_index(&self, table: &str, column: &str) -> Result<pg_am_btree::BTreeIndex> {
-        let entry = self.table_entry(table)?;
+        self.btree_index_for_xid(TxnId::INVALID, table, column)
+    }
+
+    pub(crate) fn btree_index_for_xid(
+        &self,
+        xid: TxnId,
+        table: &str,
+        column: &str,
+    ) -> Result<pg_am_btree::BTreeIndex> {
+        let entry = self.table_entry_for_xid(xid, table)?;
         let idx = self
-            .indexes
-            .read()
-            .iter()
-            .find(|e| {
-                matches!(e.kind, AmKind::BTree)
-                    && e.table_oid == entry.oid
-                    && e.column.eq_ignore_ascii_case(column)
-            })
-            .cloned()
+            .indexes_of_for_xid(xid, &entry)
+            .into_iter()
+            .find(|(e, _)| matches!(e.kind, AmKind::BTree) && e.column.eq_ignore_ascii_case(column))
+            .map(|(e, _)| e)
             .ok_or_else(|| EngineError::IndexNotFound(format!("{table}({column})")))?;
         let btree = BTreeAM::new(
             Arc::clone(self.storage.buffer_pool()),
@@ -5087,6 +6553,22 @@ impl Engine {
         });
     }
 
+    pub(crate) fn inverted_handle_for_xid(
+        &self,
+        xid: TxnId,
+        index_oid: Oid,
+    ) -> Result<Arc<Mutex<pg_am_inverted::InvertedIndex>>> {
+        if let Some(handle) = self
+            .ddl_states
+            .lock()
+            .get(&xid)
+            .and_then(|state| state.created_inverted_handles.get(&index_oid))
+        {
+            return Ok(Arc::clone(handle));
+        }
+        self.inverted_handle(index_oid)
+    }
+
     /// Catch one inverted index up to the durable WAL frontier. Heap changes
     /// remain private per XID until Commit; Abort discards them. The consumed
     /// frontier is an end-LSN prefix, so replay starts at it directly (or at
@@ -5096,7 +6578,16 @@ impl Engine {
         index_entry: &IndexEntry,
         entry: &TableEntry,
     ) -> Result<InvertedIndexMetadata> {
-        let handle = self.inverted_handle(index_entry.index_oid)?;
+        self.refresh_inverted_for_xid(index_entry, entry, TxnId::INVALID)
+    }
+
+    pub(crate) fn refresh_inverted_for_xid(
+        &self,
+        index_entry: &IndexEntry,
+        entry: &TableEntry,
+        xid: TxnId,
+    ) -> Result<InvertedIndexMetadata> {
+        let handle = self.inverted_handle_for_xid(xid, index_entry.index_oid)?;
         let mut index = handle.lock();
         let start = index.watermark().consumed_lsn;
         let current = self.storage.wal_writer().current_lsn();
@@ -5712,7 +7203,7 @@ impl Engine {
     /// redundant recursive `registry.read()` per row.
     fn insert_inner(&self, snap: &Snapshot, entry: &TableEntry, values: &[Value]) -> Result<Tid> {
         let col_types = column_types(entry);
-        let indexes = self.indexes_of(entry);
+        let indexes = self.indexes_of_for_xid(snap.current_xid(), entry);
         if indexes.iter().any(|(index, _)| index.kind == AmKind::Graph) {
             return Err(EngineError::Unsupported(
                 "graph relations require GRAPH DML, not ordinary table INSERT".to_string(),
@@ -5734,7 +7225,7 @@ impl Engine {
             // slice must fall through to encode_row's length check with a
             // loud InvalidArgument, never panic (round-4 P3-A).
             if let Some(Some(Datum::Vector(v))) = values.get(*col_index) {
-                let handle = self.hnsw_handle(idx)?;
+                let handle = self.hnsw_handle_for_xid(snap.current_xid(), idx)?;
                 // Transactional form (M6 §6.2/§10): NO per-insert flush —
                 // the commit record's flush covers this sequence (WAL
                 // prefix property). The utility form (`hnsw_insert`)
@@ -5833,7 +7324,7 @@ impl Engine {
         table: &str,
         predicate: Option<&Predicate>,
     ) -> Result<Vec<(Tid, Vec<Value>)>> {
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for_xid(snap.current_xid(), table)?;
         let col_types = column_types(&entry);
         validate_predicate(table, &entry, predicate)?;
         let mut rows = self.heap.scan(ScanContext {
@@ -5867,9 +7358,9 @@ impl Engine {
         tid: Tid,
         values: &[Value],
     ) -> Result<Tid> {
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for_xid(snap.current_xid(), table)?;
         let col_types = column_types(&entry);
-        let indexes = self.indexes_of(&entry);
+        let indexes = self.indexes_of_for_xid(snap.current_xid(), &entry);
         if indexes.iter().any(|(index, _)| index.kind == AmKind::Graph) {
             return Err(EngineError::Unsupported(
                 "graph relations require GRAPH DML, not ordinary table UPDATE/DELETE".to_string(),
@@ -5904,7 +7395,7 @@ impl Engine {
         if let Some((idx, ci)) = hnsw {
             match (vector_changed, values.get(*ci)) {
                 (true, Some(Some(Datum::Vector(v)))) => {
-                    let handle = self.hnsw_handle(idx)?;
+                    let handle = self.hnsw_handle_for_xid(snap.current_xid(), idx)?;
                     let id = handle
                         .insert_unflushed(self.storage.buffer_pool(), self.storage.wal_writer(), v)?
                         .0;
@@ -6052,9 +7543,9 @@ impl Engine {
     }
 
     fn delete_inner(&self, snap: &Snapshot, table: &str, tid: Tid) -> Result<()> {
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for_xid(snap.current_xid(), table)?;
         let col_types = column_types(&entry);
-        let indexes = self.indexes_of(&entry);
+        let indexes = self.indexes_of_for_xid(snap.current_xid(), &entry);
         if indexes.iter().any(|(index, _)| index.kind == AmKind::Graph) {
             return Err(EngineError::Unsupported(
                 "graph relations require GRAPH DML, not ordinary table UPDATE/DELETE".to_string(),
@@ -6274,7 +7765,7 @@ impl Engine {
                     // next pass — both operations are idempotent /
                     // EntryNotFound-tolerant.
                     if let Some(mut map) = self.open_hnsw_map(idx.index_oid)? {
-                        let handle = self.hnsw_handle(idx)?;
+                        let handle = self.hnsw_handle_for_xid(snap.current_xid(), idx)?;
                         for (tid, _) in &keys {
                             // The chain root still lies unread on its page
                             // (phase 5 has not run); re-read it for just
@@ -6379,6 +7870,28 @@ impl Engine {
                     .map(|pos| (e.clone(), pos))
             })
             .collect()
+    }
+
+    /// `indexes_of` with the transaction's uncommitted indexes included and
+    /// its dropped indexes removed. The global registry is consulted only as
+    /// the committed baseline.
+    pub(crate) fn indexes_of_for_xid(
+        &self,
+        xid: TxnId,
+        entry: &TableEntry,
+    ) -> Vec<(IndexEntry, usize)> {
+        let states = self.ddl_states.lock();
+        let Some(state) = states.get(&xid) else {
+            return self.indexes_of(entry);
+        };
+        let mut indexes = self.indexes_of(entry);
+        indexes.retain(|(index, _)| !state.dropped_indexes.contains_key(&index.index_oid));
+        for index in state.indexes_of(entry.oid) {
+            if let Some(position) = entry.columns.iter().position(|c| c.name == index.column) {
+                indexes.push((index, position));
+            }
+        }
+        indexes
     }
 
     /// Open the B+Tree handle for a registry index entry.
@@ -6784,10 +8297,23 @@ impl Engine {
     /// mutate. Begin also takes NO table locks: the first statement touching
     /// a table acquires what it needs (`lock_table`), and commit/abort/Drop
     /// release everything (`LockManager::release_all`).
-    pub fn begin_txn(&self) -> Result<TxnHandle> {
+    pub fn begin_txn(&self) -> Result<TxnHandle<'_>> {
+        self.begin_txn_with_engine(EngineRef::Borrowed(self))
+    }
+
+    /// Begin a transaction whose handle may be owned by a long-lived session.
+    pub fn begin_txn_arc(self: &Arc<Self>) -> Result<TxnHandle<'static>> {
+        self.begin_txn_with_engine(EngineRef::Owned(Arc::clone(self)))
+    }
+
+    fn begin_txn_with_engine<'e>(&self, engine: EngineRef<'e>) -> Result<TxnHandle<'e>> {
         let xid = self.txn.begin_txn();
         let (snapshot, snapshot_guard) = self.txn.snapshot(xid);
+        self.ddl_states
+            .lock()
+            .insert(xid, ddl_txn::DdlTxnState::default());
         Ok(TxnHandle {
+            engine,
             txn: Arc::clone(&self.txn),
             xid: Some(xid),
             snapshot: RefCell::new(snapshot),
@@ -6799,6 +8325,7 @@ impl Engine {
             wal_writer: Arc::clone(self.storage.wal_writer()),
             hnsw_handles: Arc::clone(&self.hnsw_handles),
             pending_hnsw: Arc::clone(&self.pending_hnsw),
+            ddl_states: Arc::clone(&self.ddl_states),
             #[cfg(test)]
             inverted_commit_finished: Arc::clone(&self.inverted_commit_finished),
         })
@@ -6814,9 +8341,11 @@ impl Engine {
     ///
     /// # No statement-level rollback (M2b)
     ///
-    /// There are no subtransactions: if a statement inside an explicit
-    /// transaction fails mid-way, the rows it already wrote REMAIN in the
-    /// transaction, and the only safe follow-up is [`TxnHandle::abort`].
+    /// There are no subtransactions: if a write statement (DML, or DDL other
+    /// than `DROP`) inside an explicit transaction fails, what it wrote
+    /// before failing REMAINS in the transaction and [`TxnHandle::commit`]
+    /// then refuses to commit it; finish it with [`TxnHandle::abort`]. Only a
+    /// failed `DROP` that was compensated lets the transaction continue.
     ///
     /// # Row locks: `SELECT ... FOR UPDATE` (M2c Stage P)
     ///
@@ -6841,7 +8370,7 @@ impl Engine {
     /// and are not recorded. The typed API (`scan` / `insert` / `update` /
     /// `delete` / `index_lookup`) never passes through here and produces
     /// NO entries (§6.3 另注).
-    pub fn exec(&self, txn: Option<&TxnHandle>, sql: &str) -> Result<QueryResult> {
+    pub fn exec(&self, txn: Option<&TxnHandle<'_>>, sql: &str) -> Result<QueryResult> {
         let mut session = SqlSession::new(NEXT_SQL_SESSION_ID.fetch_add(1, Ordering::Relaxed));
         self.exec_in_session(&mut session, txn, sql)
     }
@@ -6850,7 +8379,7 @@ impl Engine {
     pub fn exec_in_session(
         &self,
         session: &mut SqlSession,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
     ) -> Result<QueryResult> {
         let started = Instant::now();
@@ -6862,7 +8391,7 @@ impl Engine {
     #[cfg(feature = "datafusion")]
     pub fn exec_datafusion(
         self: &Arc<Self>,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
     ) -> Result<QueryResult> {
         match tokio::runtime::Handle::try_current() {
@@ -6897,7 +8426,7 @@ impl Engine {
     #[cfg(feature = "datafusion")]
     pub async fn exec_datafusion_async(
         self: &Arc<Self>,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
     ) -> Result<QueryResult> {
         self.exec_datafusion_inner(txn, sql).await
@@ -6906,7 +8435,7 @@ impl Engine {
     #[cfg(feature = "datafusion")]
     async fn exec_datafusion_inner(
         self: &Arc<Self>,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
     ) -> Result<QueryResult> {
         if let Some(handle) = txn {
@@ -6951,7 +8480,7 @@ impl Engine {
     #[cfg(not(feature = "datafusion"))]
     pub fn exec_datafusion(
         self: &Arc<Self>,
-        _txn: Option<&TxnHandle>,
+        _txn: Option<&TxnHandle<'_>>,
         _sql: &str,
     ) -> Result<QueryResult> {
         let _ = (self, _txn, _sql);
@@ -6971,7 +8500,7 @@ impl Engine {
     /// Query statistics retain the original SQL text, including placeholders.
     pub fn exec_with_params(
         &self,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult> {
@@ -6983,7 +8512,7 @@ impl Engine {
     pub fn exec_with_params_in_session(
         &self,
         session: &mut SqlSession,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult> {
@@ -6995,7 +8524,7 @@ impl Engine {
     /// Execute one SQL statement with explicit Graph traversal budgets.
     pub fn exec_with_options(
         &self,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
         graph_options: pg_am_graph::GraphTraversalOptions,
     ) -> Result<QueryResult> {
@@ -7033,7 +8562,7 @@ impl Engine {
     fn exec_parsed(
         &self,
         session: &mut SqlSession,
-        txn: Option<&TxnHandle>,
+        txn: Option<&TxnHandle<'_>>,
         sql: &str,
         started: Instant,
         stmt: Statement,
@@ -7041,16 +8570,29 @@ impl Engine {
         graph_options: Option<pg_am_graph::GraphTraversalOptions>,
     ) -> Result<QueryResult> {
         let mut path = ExecutionPath::of(&stmt);
-        let result = match params {
-            Some(params) => self
-                .bind_parameters(stmt, params)
-                .and_then(|stmt| match txn {
-                    None => self.exec_auto(session, stmt, &mut path, graph_options),
-                    Some(handle) => self.exec_txn(session, handle, stmt, &mut path, graph_options),
-                }),
-            None => match txn {
+        // A write statement that fails inside an explicit transaction may
+        // have left part of its rows behind, and nothing undoes them: the
+        // transaction is marked so that it can no longer commit. DDL is
+        // marked where it runs (`run_ddl_statement`); a failed parameter
+        // binding or read statement writes nothing and leaves it usable.
+        let writes = Self::is_write_statement(&stmt);
+        let bound = match params {
+            Some(params) => self.bind_parameters(stmt, params),
+            None => Ok(stmt),
+        };
+        let result = match bound {
+            Err(error) => Err(error),
+            Ok(stmt) => match txn {
                 None => self.exec_auto(session, stmt, &mut path, graph_options),
-                Some(handle) => self.exec_txn(session, handle, stmt, &mut path, graph_options),
+                Some(handle) => {
+                    let result = self.exec_txn(session, handle, stmt, &mut path, graph_options);
+                    if let Err(error) = &result {
+                        if writes {
+                            self.require_statement_abort(handle.xid(), &error.to_string());
+                        }
+                    }
+                    result
+                }
             },
         };
         // F2 (Stage E review): capacity 0 means "stats off" — skip the
@@ -7070,6 +8612,23 @@ impl Engine {
             });
         }
         result
+    }
+
+    /// Whether a statement writes rows. If such a statement fails inside an
+    /// explicit transaction, part of its work may already be in the
+    /// transaction, which then must not commit.
+    fn is_write_statement(stmt: &Statement) -> bool {
+        matches!(
+            stmt,
+            Statement::Insert { .. }
+                | Statement::Update { .. }
+                | Statement::Delete { .. }
+                | Statement::GraphAddNode { .. }
+                | Statement::GraphAddEdge { .. }
+                | Statement::GraphUpdateNode { .. }
+                | Statement::GraphDeleteNode { .. }
+                | Statement::GraphDeleteEdge { .. }
+        )
     }
 
     fn bind_parameters(&self, mut stmt: Statement, params: &[Value]) -> Result<Statement> {
@@ -7101,10 +8660,11 @@ impl Engine {
         session: &mut SqlSession,
         function: SequenceFunction,
         sequence: &str,
+        txn: Option<&TxnHandle<'_>>,
     ) -> Result<QueryResult> {
         let (name, value) = match function {
-            SequenceFunction::NextVal => ("nextval", self.nextval(session, sequence)?),
-            SequenceFunction::CurrVal => ("currval", self.currval(session, sequence)?),
+            SequenceFunction::NextVal => ("nextval", self.nextval_for_xid(session, sequence, txn)?),
+            SequenceFunction::CurrVal => ("currval", self.currval_for_xid(session, sequence, txn)?),
         };
         Ok(QueryResult::Rows {
             columns: vec![name.to_string()],
@@ -7163,7 +8723,7 @@ impl Engine {
                 self.create_sequence(None, &name).map(|_| QueryResult::Ok)
             }
             Statement::SequenceQuery { function, sequence } => {
-                self.sequence_query(session, function, &sequence)
+                self.sequence_query(session, function, &sequence, None)
             }
             Statement::Explain(inner) => {
                 if let Some(result) = self.explain_graph(&inner) {
@@ -7201,8 +8761,14 @@ impl Engine {
                     &limit,
                 )
             }
+            Statement::DropTable { name, if_exists } => self
+                .drop_table_with_if_exists(None, &name, if_exists)
+                .map(|_| QueryResult::Ok),
+            Statement::DropIndex { name, if_exists } => self
+                .drop_index_with_if_exists(None, &name, if_exists)
+                .map(|_| QueryResult::Ok),
             Statement::CreateTable { name, columns } => {
-                self.create_table_from_spec(&name, columns)?;
+                self.create_table_from_spec(&name, columns, None)?;
                 Ok(QueryResult::Ok)
             }
             Statement::CreateIndex {
@@ -7212,6 +8778,7 @@ impl Engine {
                 method,
                 opclass,
                 fulltext_index,
+                if_not_exists,
             } => {
                 if method == Some(sql::IndexMethod::Inverted) {
                     if fulltext_index.as_deref().unwrap_or("bm25") != "bm25" {
@@ -7219,8 +8786,11 @@ impl Engine {
                             "only fulltext_index='bm25' is supported".to_string(),
                         ));
                     }
-                    self.create_inverted_index_on_named(&table, &column, name.as_deref())?;
-                    return Ok(QueryResult::Ok);
+                    return finish_create_index(
+                        self.create_inverted_index_on_named(&table, &column, name.as_deref(), None)
+                            .map(|_| QueryResult::Ok),
+                        if_not_exists,
+                    );
                 }
                 if method == Some(sql::IndexMethod::Hnsw) {
                     let opclass = opclass.ok_or_else(|| {
@@ -7255,31 +8825,31 @@ impl Engine {
                             "VECTOR dim {dim} exceeds the HNSW u16 parameter range"
                         ))
                     })?;
-                    self.create_hnsw_index_on_named(
-                        &table,
-                        &column,
-                        name.as_deref(),
-                        pg_am_hnsw::HnswParams::default(),
-                        dim,
-                        metric,
-                        pg_am_hnsw::NeighborSelection::Heuristic,
-                        42,
-                    )?;
-                    return Ok(QueryResult::Ok);
-                }
-                if name.is_some() {
-                    return Err(EngineError::InvalidArgument(
-                        "named BTree index DDL is not yet supported in this execution path"
-                            .to_string(),
-                    ));
+                    let result = self
+                        .create_hnsw_index_on_named(
+                            &table,
+                            &column,
+                            name.as_deref(),
+                            pg_am_hnsw::HnswParams::default(),
+                            dim,
+                            metric,
+                            pg_am_hnsw::NeighborSelection::Heuristic,
+                            42,
+                            None,
+                        )
+                        .map(|_| QueryResult::Ok);
+                    return finish_create_index(result, if_not_exists);
                 }
                 if opclass.is_some() {
                     return Err(EngineError::InvalidArgument(
                         "a vector opclass is only valid with USING hnsw".to_string(),
                     ));
                 }
-                self.create_index(None, &table, &column)?;
-                Ok(QueryResult::Ok)
+                finish_create_index(
+                    self.create_index_on_named(&table, &column, name.as_deref(), None)
+                        .map(|_| QueryResult::Ok),
+                    if_not_exists,
+                )
             }
             Statement::Insert {
                 table,
@@ -7291,7 +8861,8 @@ impl Engine {
                         self.lock_table_entry(snap.current_xid(), &table, LockMode::RowExclusive)?;
                     let mut count = 0;
                     for row in &rows {
-                        let values = self.build_insert_values(session, &entry, &columns, row)?;
+                        let values =
+                            self.build_insert_values(session, &entry, &columns, row, None)?;
                         self.insert_inner(snap, &entry, &values)?;
                         count += 1;
                     }
@@ -7442,7 +9013,7 @@ impl Engine {
     fn exec_txn(
         &self,
         session: &mut SqlSession,
-        handle: &TxnHandle,
+        handle: &TxnHandle<'_>,
         stmt: Statement,
         path: &mut ExecutionPath,
         graph_options: Option<pg_am_graph::GraphTraversalOptions>,
@@ -7455,7 +9026,16 @@ impl Engine {
                 "transaction handle belongs to a different Engine instance".to_string(),
             ));
         }
-        handle.advance_curcid();
+        if !matches!(
+            &stmt,
+            Statement::CreateTable { .. }
+                | Statement::CreateIndex { .. }
+                | Statement::CreateSequence { .. }
+                | Statement::DropTable { .. }
+                | Statement::DropIndex { .. }
+        ) {
+            handle.advance_curcid();
+        }
         let snap = handle.snapshot.borrow();
         match stmt {
             Statement::Begin => Err(EngineError::InvalidArgument(
@@ -7468,7 +9048,7 @@ impl Engine {
                 "ROLLBACK via exec is not supported; call TxnHandle::abort() instead".to_string(),
             )),
             Statement::SequenceQuery { function, sequence } => {
-                self.sequence_query(session, function, &sequence)
+                self.sequence_query(session, function, &sequence, Some(handle))
             }
             Statement::Explain(inner) => {
                 if let Some(result) = self.explain_graph(&inner) {
@@ -7501,14 +9081,115 @@ impl Engine {
                     &limit,
                 )
             }
-            Statement::CreateTable { .. }
-            | Statement::CreateIndex { .. }
-            | Statement::CreateSequence { .. }
-            | Statement::CreateGraph { .. } => {
+            Statement::DropTable { name, if_exists } => {
+                drop(snap);
+                self.drop_table_with_if_exists(Some(handle), &name, if_exists)
+                    .map(|_| QueryResult::Ok)
+            }
+            Statement::DropIndex { name, if_exists } => {
+                drop(snap);
+                self.drop_index_with_if_exists(Some(handle), &name, if_exists)
+                    .map(|_| QueryResult::Ok)
+            }
+            Statement::CreateTable { name, columns } => {
+                drop(snap);
+                self.create_table_from_spec(&name, columns, Some(handle))
+                    .map(|_| QueryResult::Ok)
+            }
+            Statement::CreateSequence { name } => {
+                drop(snap);
+                self.create_sequence(Some(handle), &name)
+                    .map(|_| QueryResult::Ok)
+            }
+            Statement::CreateGraph { .. } => {
                 drop(snap);
                 Err(EngineError::InvalidArgument(
-                    "DDL inside explicit transactions is not supported in M2b; run DDL in auto-commit mode (exec(None, ...))".to_string(),
+                    "CREATE GRAPH inside explicit transactions is not supported".to_string(),
                 ))
+            }
+            Statement::CreateIndex {
+                table,
+                column,
+                name,
+                method,
+                opclass,
+                fulltext_index,
+                if_not_exists,
+            } => {
+                if method == Some(sql::IndexMethod::Inverted) {
+                    if fulltext_index.as_deref().unwrap_or("bm25") != "bm25" {
+                        return Err(EngineError::Unsupported(
+                            "only fulltext_index='bm25' is supported".to_string(),
+                        ));
+                    }
+                    drop(snap);
+                    return finish_create_index(
+                        self.create_inverted_index_on_named(
+                            &table,
+                            &column,
+                            name.as_deref(),
+                            Some(handle),
+                        )
+                        .map(|_| QueryResult::Ok),
+                        if_not_exists,
+                    );
+                }
+                if method == Some(sql::IndexMethod::Hnsw) {
+                    let opclass = opclass.ok_or_else(|| {
+                        EngineError::InvalidArgument(
+                            "USING hnsw requires an explicit vector opclass".to_string(),
+                        )
+                    })?;
+                    let metric = match opclass {
+                        sql::VectorOpclass::VectorL2Ops => pg_am_hnsw::Metric::L2,
+                        sql::VectorOpclass::VectorCosineOps => pg_am_hnsw::Metric::Cosine,
+                        sql::VectorOpclass::VectorIpOps => pg_am_hnsw::Metric::InnerProduct,
+                    };
+                    let entry = self.table_entry_for(Some(handle), &table)?;
+                    let column_def =
+                        entry
+                            .columns
+                            .iter()
+                            .find(|c| c.name == column)
+                            .ok_or_else(|| {
+                                EngineError::InvalidArgument(format!(
+                                    "table {table:?} has no column {column:?}"
+                                ))
+                            })?;
+                    let ColumnType::Vector(dim) = column_def.col_type else {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "hnsw index requires a VECTOR column; {table}({column}) is {:?}",
+                            column_def.col_type
+                        )));
+                    };
+                    let dim = u16::try_from(dim).map_err(|_| {
+                        EngineError::InvalidArgument(format!(
+                            "VECTOR dim {dim} exceeds the HNSW u16 parameter range"
+                        ))
+                    })?;
+                    drop(snap);
+                    return finish_create_index(
+                        self.create_hnsw_index_on_named(
+                            &table,
+                            &column,
+                            name.as_deref(),
+                            pg_am_hnsw::HnswParams::default(),
+                            dim,
+                            metric,
+                            pg_am_hnsw::NeighborSelection::Heuristic,
+                            42,
+                            Some(handle),
+                        )
+                        .map(|_| QueryResult::Ok),
+                        if_not_exists,
+                    );
+                }
+                drop(snap);
+                finish_create_index(
+                    self.create_index_on_named(&table, &column, name.as_deref(), Some(handle))
+                        .map(|_| QueryResult::Ok),
+                    if_not_exists,
+                )
             }
             Statement::Insert {
                 table,
@@ -7518,7 +9199,8 @@ impl Engine {
                 let entry = self.lock_table_entry(handle.xid(), &table, LockMode::RowExclusive)?;
                 let mut count = 0;
                 for row in &rows {
-                    let values = self.build_insert_values(session, &entry, &columns, row)?;
+                    let values =
+                        self.build_insert_values(session, &entry, &columns, row, Some(handle))?;
                     self.insert_inner(&snap, &entry, &values)?;
                     count += 1;
                 }
@@ -7729,7 +9411,7 @@ impl Engine {
         shared: bool,
         path: &mut ExecutionPath,
     ) -> Result<QueryResult> {
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for_xid(snap.current_xid(), table)?;
         Self::validate_select_shape(&entry, columns, order_by)?;
         let output = crate::executor::execute(
             self,
@@ -7906,6 +9588,36 @@ impl Engine {
     /// before unwinding continues. The guard is disarmed immediately when
     /// `op` returns, so it can never abort a transaction after commit starts.
     #[cfg(any(test, feature = "test-harness"))]
+    fn run_after_ddl_release_hook(&self) {
+        AFTER_DDL_RELEASE_HOOK.with(|hook| {
+            if let Some(hook) = hook.get() {
+                hook(self);
+            }
+        });
+    }
+
+    #[cfg(any(test, feature = "test-harness"))]
+    fn run_after_abort_oid_persist_hook(&self) {
+        AFTER_ABORT_OID_PERSIST_HOOK.with(|hook| {
+            if let Some(hook) = hook.get() {
+                hook(self);
+            }
+        });
+    }
+
+    #[cfg(not(any(test, feature = "test-harness")))]
+    fn run_after_abort_oid_persist_hook(&self) {}
+
+    #[cfg(any(test, feature = "test-harness"))]
+    fn run_before_auto_commit_hook_with_engine(&self) {
+        BEFORE_AUTO_COMMIT_HOOK_WITH_ENGINE.with(|hook| {
+            if let Some(hook) = hook.get() {
+                hook(self);
+            }
+        });
+    }
+
+    #[cfg(any(test, feature = "test-harness"))]
     fn run_before_auto_commit_hook() {
         BEFORE_AUTO_COMMIT_HOOK.with(|hook| {
             if let Some(hook) = hook.get() {
@@ -8021,8 +9733,280 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    fn resolve_ddl_commit(&self, state: ddl_txn::DdlTxnState) -> Result<bool> {
+        let dropped_table_oids: HashSet<Oid> = state.dropped_tables.keys().copied().collect();
+        let dropped_index_oids: HashSet<Oid> = state.dropped_indexes.keys().copied().collect();
+        let dropped_sequence_oids: HashSet<Oid> = state.dropped_sequences.keys().copied().collect();
+        let index_tables: HashMap<Oid, Oid> = state
+            .created_indexes
+            .iter()
+            .map(|(oid, object)| (*oid, object.value.table_oid))
+            .collect();
+
+        // Physical DROPs precede CREATE publication so a same-name recreate
+        // never deletes the new object by mistake. Indexes belonging to a
+        // dropped table are retired even when the table itself was created in
+        // this transaction and therefore has no committed registry entry.
+        for dropped in state.dropped_tables.values() {
+            self.drop_table_storage(&dropped.name, &dropped.entry)?;
+        }
+        for object in state.dropped_indexes.values() {
+            self.drop_index_storage(&object.value)?;
+        }
+        for object in state.created_indexes.values() {
+            if dropped_table_oids.contains(&object.value.table_oid)
+                && !dropped_index_oids.contains(&object.value.index_oid)
+            {
+                self.drop_index_storage(&object.value)?;
+            }
+        }
+        for (_, object) in state.created_tables {
+            if dropped_table_oids.contains(&object.value.oid) {
+                continue;
+            }
+            self.drop_cleanup.unstage(object.value.oid);
+            self.registry.write().insert(object.name, object.value);
+        }
+        for (oid, sequence) in state.created_sequences {
+            if !dropped_sequence_oids.contains(&oid) {
+                self.sequences.states.lock().insert(oid, sequence);
+            }
+        }
+        for (_, object) in state.created_indexes {
+            let index = object.value;
+            if dropped_index_oids.contains(&index.index_oid)
+                || dropped_table_oids.contains(&index.table_oid)
+            {
+                continue;
+            }
+            self.drop_cleanup.unstage(index.index_oid);
+            self.indexes.write().push(index);
+        }
+        for (oid, handle) in state.created_hnsw_handles {
+            let table_dropped = index_tables
+                .get(&oid)
+                .is_some_and(|table_oid| dropped_table_oids.contains(table_oid));
+            if !dropped_index_oids.contains(&oid) && !table_dropped {
+                self.hnsw_handles.lock().insert(oid, handle);
+            }
+        }
+        for (oid, handle) in state.created_inverted_handles {
+            let table_dropped = index_tables
+                .get(&oid)
+                .is_some_and(|table_oid| dropped_table_oids.contains(table_oid));
+            if !dropped_index_oids.contains(&oid) && !table_dropped {
+                self.inverted_handles.lock().insert(oid, handle);
+            }
+        }
+        for (oid, _sequence) in state.dropped_sequences {
+            self.sequences.states.lock().remove(&oid);
+        }
+        Ok(false)
+    }
+
+    fn resolve_ddl_abort(&self, state: ddl_txn::DdlTxnState) -> Result<bool> {
+        let has_ddl_writes = !state.created_tables.is_empty()
+            || !state.dropped_tables.is_empty()
+            || !state.created_indexes.is_empty()
+            || !state.dropped_indexes.is_empty()
+            || !state.created_sequences.is_empty()
+            || !state.dropped_sequences.is_empty();
+        let created_table_oids: HashSet<Oid> = state.created_tables.keys().copied().collect();
+        let created_index_oids: HashSet<Oid> = state.created_indexes.keys().copied().collect();
+        let created_sequence_oids: HashSet<Oid> = state.created_sequences.keys().copied().collect();
+
+        for (_, object) in state.created_tables {
+            let entry = object.value;
+            self.drop_cleanup
+                .release_relation(&self.storage, entry.oid, "DDL rollback");
+            self.heap.unregister_toast_relation(entry.oid);
+            self.heap.drop_relation(entry.oid);
+            if let Some(toast) = entry.toast {
+                self.heap.drop_relation(toast.rel_oid);
+            }
+            self.registry
+                .write()
+                .retain(|_, candidate| candidate.oid != entry.oid);
+        }
+        for (_, object) in state.created_indexes {
+            let index = object.value;
+            self.drop_cleanup
+                .release_relation(&self.storage, index.index_oid, "DDL rollback");
+            self.indexes
+                .write()
+                .retain(|candidate| candidate.index_oid != index.index_oid);
+            self.hnsw_handles.lock().remove(&index.index_oid);
+            self.inverted_handles.lock().remove(&index.index_oid);
+            remove_inverted_directory(self.storage.data_dir(), index.index_oid);
+        }
+        for (oid, _sequence) in state.created_sequences {
+            self.sequences.states.lock().remove(&oid);
+        }
+
+        // Committed objects never leave the base registries before commit.
+        // Restoring them must therefore be idempotent, while objects created
+        // in this transaction have already been reclaimed above.
+        for (_, dropped) in state.dropped_tables {
+            if created_table_oids.contains(&dropped.entry.oid) {
+                continue;
+            }
+            self.drop_cleanup.unstage(dropped.entry.oid);
+            self.gc
+                .restore_relation(dropped.entry.oid, dropped.heap_undo);
+            if let Some(undo) = dropped.toast_undo {
+                self.gc
+                    .restore_relation(dropped.entry.toast.unwrap().rel_oid, undo);
+            }
+            self.registry.write().insert(dropped.name, dropped.entry);
+        }
+        for (_, object) in state.dropped_indexes {
+            if !created_index_oids.contains(&object.value.index_oid) {
+                self.drop_cleanup.unstage(object.value.index_oid);
+            }
+        }
+        for (oid, sequence) in state.dropped_sequences {
+            if !created_sequence_oids.contains(&oid) {
+                self.sequences.states.lock().insert(oid, sequence);
+            }
+        }
+
+        Ok(has_ddl_writes)
+    }
+
+    /// Reclaim dead catalog versions only after the transaction's table locks
+    /// have been released. Taking `ddl_lock` before this point can deadlock
+    /// against another session that holds `ddl_lock` and waits for our table.
+    fn compact_aborted_catalogs(&self) -> Result<()> {
+        let _ddl = self.ddl_lock.lock();
+        self.note_catalog_compaction();
+        let mut dead_by_relation = Vec::new();
+        for def in [&PG_CLASS, &PG_ATTRIBUTE, &PG_INDEX, &PG_RELPAGES] {
+            let columns = def.column_types();
+            let dead = self.heap.scan_dead_tuples(
+                RelationDesc {
+                    rel_oid: def.oid.raw(),
+                    first_page: def.first_page,
+                    columns: &columns,
+                },
+                self.oldest_snapshot_xmin(),
+                self.clog.as_ref(),
+            )?;
+            if !dead.is_empty() {
+                dead_by_relation.push((def, dead));
+            }
+        }
+        if dead_by_relation.is_empty() {
+            return Ok(());
+        }
+        // Persist the OID high-water mark once, without flushing unrelated
+        // dirty pages, before any aborted OID evidence is reclaimed. The hook
+        // sits between the two so a test can see that order.
+        self.storage.persist_next_oid()?;
+        self.run_after_abort_oid_persist_hook();
+        for (def, dead) in dead_by_relation {
+            self.reclaim_catalog_relation(def, &dead)?;
+        }
+        Ok(())
+    }
+
+    /// Run one DDL statement with exactly one command-counter increment.
+    /// SQL's generic executor skips DDL so direct library and SQL entry points
+    /// share this path; internal sequence maintenance uses `run_ddl` instead.
+    ///
+    /// Inside an explicit transaction a failed statement cannot be undone in
+    /// place: the catalog rows and pages it already wrote stay, so the
+    /// transaction is marked and can no longer commit. `DROP` statements,
+    /// whose on_error restores what they wrote, run through
+    /// [`Self::run_ddl_statement_compensated`].
+    fn run_ddl_statement<T>(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        op: impl FnOnce(&Snapshot) -> Result<T>,
+        on_success: impl FnOnce() -> Result<()>,
+        on_error: impl FnOnce(Option<&Snapshot>),
+    ) -> Result<T> {
+        self.run_ddl_statement_with_failure_policy(txn, true, op, on_success, on_error)
+    }
+
+    /// [`Self::run_ddl_statement`] for a `DROP`: its on_error compensates the
+    /// statement, so a failure by itself does not stop the transaction from
+    /// committing. A compensation that fails marks the transaction itself.
+    fn run_ddl_statement_compensated<T>(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        op: impl FnOnce(&Snapshot) -> Result<T>,
+        on_success: impl FnOnce() -> Result<()>,
+        on_error: impl FnOnce(Option<&Snapshot>),
+    ) -> Result<T> {
+        self.run_ddl_statement_with_failure_policy(txn, false, op, on_success, on_error)
+    }
+
+    fn run_ddl_statement_with_failure_policy<T>(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        mark_failed: bool,
+        op: impl FnOnce(&Snapshot) -> Result<T>,
+        on_success: impl FnOnce() -> Result<()>,
+        on_error: impl FnOnce(Option<&Snapshot>),
+    ) -> Result<T> {
+        if let Some(txn) = txn {
+            txn.advance_curcid();
+        }
+        match txn {
+            Some(txn) => self.run_ddl_with_txn(txn, mark_failed, op, on_success, on_error),
+            None => self.auto_commit_with_hooks(op, on_success, on_error),
+        }
+    }
+
+    fn run_ddl<T>(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        op: impl FnOnce(&Snapshot) -> Result<T>,
+        on_success: impl FnOnce() -> Result<()>,
+        on_error: impl FnOnce(Option<&Snapshot>),
+    ) -> Result<T> {
+        match txn {
+            // Nested inside a statement (sequence maintenance): the enclosing
+            // statement's own error path decides what its failure means.
+            Some(txn) => self.run_ddl_with_txn(txn, false, op, on_success, on_error),
+            None => self.auto_commit_with_hooks(op, on_success, on_error),
+        }
+    }
+
+    /// `mark_failed` is set only for a whole DDL statement: its failure then
+    /// leaves the explicit transaction unable to commit.
+    fn run_ddl_with_txn<T>(
+        &self,
+        txn: &TxnHandle<'_>,
+        mark_failed: bool,
+        op: impl FnOnce(&Snapshot) -> Result<T>,
+        on_success: impl FnOnce() -> Result<()>,
+        on_error: impl FnOnce(Option<&Snapshot>),
+    ) -> Result<T> {
+        let snap = txn.snapshot();
+        let result = match op(&snap) {
+            Ok(value) => match on_success() {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    on_error(Some(&snap));
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                on_error(Some(&snap));
+                Err(error)
+            }
+        };
+        if let Err(error) = &result {
+            if mark_failed {
+                self.require_statement_abort(txn.xid(), &error.to_string());
+            }
+        }
+        result
+    }
+
     fn auto_commit<T>(&self, op: impl FnOnce(&Snapshot) -> Result<T>) -> Result<T> {
-        self.auto_commit_with_hooks(op, || Ok(()), || {})
+        self.auto_commit_with_hooks(op, || Ok(()), |_| {})
     }
 
     /// Run a short prerequisite before registering the transaction snapshot.
@@ -8033,7 +10017,7 @@ impl Engine {
         pre: impl FnOnce(TxnId) -> Result<R>,
         op: impl FnOnce(&Snapshot, R) -> Result<T>,
     ) -> Result<T> {
-        self.auto_commit_with_hooks_and_pre(pre, op, || Ok(()), || {})
+        self.auto_commit_with_hooks_and_pre(pre, op, || Ok(()), |_| {})
     }
 
     /// `on_success` runs after a durable commit but before table locks are
@@ -8042,7 +10026,7 @@ impl Engine {
         &self,
         op: impl FnOnce(&Snapshot) -> Result<T>,
         on_success: impl FnOnce() -> Result<()>,
-        on_error: impl FnOnce(),
+        on_error: impl FnOnce(Option<&Snapshot>),
     ) -> Result<T> {
         self.auto_commit_with_hooks_and_pre(|_| Ok(()), |snap, ()| op(snap), on_success, on_error)
     }
@@ -8052,7 +10036,7 @@ impl Engine {
         pre: impl FnOnce(TxnId) -> Result<R>,
         op: impl FnOnce(&Snapshot, R) -> Result<T>,
         on_success: impl FnOnce() -> Result<()>,
-        on_error: impl FnOnce(),
+        on_error: impl FnOnce(Option<&Snapshot>),
     ) -> Result<T> {
         let xid = self.txn.begin_txn();
         // The snapshot's registry entry is dropped when `op` returns — the
@@ -8080,8 +10064,17 @@ impl Engine {
         match op_result {
             Ok(v) => {
                 #[cfg(any(test, feature = "test-harness"))]
+                self.run_before_auto_commit_hook_with_engine();
+                #[cfg(any(test, feature = "test-harness"))]
                 Self::run_before_auto_commit_hook();
+                if self.ddl_probe_hit(phase_e::DdlProbeMark::BeforeCommit) {
+                    return Ok(v);
+                }
                 let result = self.txn.commit_txn(xid);
+                if result.is_ok() && self.ddl_probe_hit(phase_e::DdlProbeMark::AfterCommit) {
+                    // Test-only crash boundary before any post-commit cleanup.
+                    return Ok(v);
+                }
                 if result.is_err() {
                     // Same fallback as TxnHandle::commit (F7): a failed
                     // commit would otherwise leak the XID into the active
@@ -8119,9 +10112,10 @@ impl Engine {
                     on_success()
                 } else {
                     self.pending_hnsw.lock().remove(&xid);
-                    on_error();
+                    on_error(None);
                     Ok(())
                 };
+                self.finish_ddl_manifest(xid, result.is_ok());
                 self.lock_manager.release_all(xid);
                 hook_result?;
                 result?;
@@ -8141,7 +10135,8 @@ impl Engine {
                 // Deferred graph actions belong to a now-aborted XID and
                 // must never accumulate across failed statements.
                 self.pending_hnsw.lock().remove(&xid);
-                on_error();
+                on_error(None);
+                self.finish_ddl_manifest(xid, false);
                 self.lock_manager.release_all(xid);
                 Err(e)
             }
@@ -8174,6 +10169,9 @@ impl Engine {
             tuple: &tuple,
             out_tid: None,
         })?;
+        if self.ddl_probe_hit(phase_e::DdlProbeMark::CatalogRow(def.name)) {
+            return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+        }
         Ok(())
     }
 
@@ -8231,18 +10229,24 @@ impl Engine {
         if dead.is_empty() {
             return Ok(());
         }
-        // The next checkpoint may be the only remaining durable record of an
-        // OID whose aborted catalog row is about to be compacted away. Persist
+        // The superblock may be the only remaining durable record of an OID
+        // whose aborted catalog row is about to be compacted away. Persist
         // the allocator high-water mark BEFORE removing that evidence; a crash
         // in the other order would let startup issue the same OID again.
-        self.storage.trigger_checkpoint()?;
+        self.storage.persist_next_oid()?;
+        self.reclaim_catalog_relation(def, &dead)
+    }
+
+    /// Reclaim a previously computed dead-tuple list without another checkpoint.
+    fn reclaim_catalog_relation(&self, def: &SystemTableDef, dead: &[Tid]) -> Result<()> {
+        let columns = def.column_types();
         self.heap.reclaim(
             RelationDesc {
                 rel_oid: def.oid.raw(),
                 first_page: def.first_page,
                 columns: &columns,
             },
-            &dead,
+            dead,
         )?;
         Ok(())
     }
@@ -8321,6 +10325,40 @@ impl Engine {
             .ok_or_else(|| EngineError::TableNotFound(table.to_string()))
     }
 
+    /// Resolve through the optional transaction's DDL overlay first. Other
+    /// transactions never see these uncommitted entries.
+    fn table_entry_for(&self, txn: Option<&TxnHandle<'_>>, table: &str) -> Result<TableEntry> {
+        if let Some(txn) = txn {
+            let states = self.ddl_states.lock();
+            if let Some(state) = states.get(&txn.xid()) {
+                if let Some(entry) = state.table_entry(table) {
+                    return Ok(entry);
+                }
+                if state.table_is_dropped(table) {
+                    return Err(EngineError::TableNotFound(table.to_string()));
+                }
+            }
+        }
+        self.table_entry(table)
+    }
+
+    /// XID-based variant used by lock acquisition, where only the transaction
+    /// id is available.
+    fn table_entry_for_xid(&self, xid: TxnId, table: &str) -> Result<TableEntry> {
+        let states = self.ddl_states.lock();
+
+        if let Some(state) = states.get(&xid) {
+            if let Some(entry) = state.table_entry(table) {
+                return Ok(entry);
+            }
+            if state.table_is_dropped(table) {
+                return Err(EngineError::TableNotFound(table.to_string()));
+            }
+        }
+        drop(states);
+        self.table_entry(table)
+    }
+
     /// Acquire the statement's table lock (M2c Stage P, §9.2) — called
     /// after the TableEntry is resolved, before any data is touched. Locks
     /// key by XID and are held to transaction end (`release_all` at
@@ -8363,14 +10401,9 @@ impl Engine {
         table: &str,
         mode: LockMode,
     ) -> Result<TableEntry> {
-        let entry = self.table_entry(table)?;
+        let entry = self.table_entry_for_xid(xid, table)?;
         self.lock_table(xid, &entry, mode)?;
-        let current = self
-            .registry
-            .read()
-            .get(table)
-            .cloned()
-            .ok_or_else(|| EngineError::TableNotFound(table.to_string()))?;
+        let current = self.table_entry_for_xid(xid, table)?;
         if current.oid != entry.oid {
             return Err(EngineError::TableNotFound(table.to_string()));
         }
@@ -8696,6 +10729,7 @@ impl Engine {
         entry: &TableEntry,
         columns: &Option<Vec<String>>,
         row: &[Literal],
+        txn: Option<&TxnHandle<'_>>,
     ) -> Result<Vec<Value>> {
         let n = entry.columns.len();
         let mut values = match columns {
@@ -8764,8 +10798,9 @@ impl Engine {
                     entry.columns[index].name
                 ))
             })?;
-            let sequence = self.sequence_name(sequence_oid)?;
-            let next = self.nextval(session, &sequence)?;
+            let sequence = self
+                .sequence_name_for_xid(txn.map_or(TxnId::INVALID, |txn| txn.xid()), sequence_oid)?;
+            let next = self.nextval_for_xid(session, &sequence, txn)?;
             let value = i32::try_from(next).map_err(|_| {
                 EngineError::InvalidArgument(format!(
                     "sequence {sequence:?} value {next} is out of range for INT4"
@@ -8776,7 +10811,17 @@ impl Engine {
         Ok(values)
     }
 
-    fn sequence_name(&self, oid: Oid) -> Result<String> {
+    fn sequence_name_for_xid(&self, xid: TxnId, oid: Oid) -> Result<String> {
+        if let Some(state) = self.ddl_states.lock().get(&xid) {
+            if state.dropped_sequences.contains_key(&oid) {
+                return Err(EngineError::InvalidArgument(format!(
+                    "sequence OID {oid} does not exist"
+                )));
+            }
+            if let Some(sequence) = state.created_sequences.get(&oid) {
+                return Ok(sequence.name.clone());
+            }
+        }
         self.sequences
             .states
             .lock()
@@ -8934,6 +10979,13 @@ impl ParameterInference {
     }
 }
 
+fn finish_create_index(result: Result<QueryResult>, if_not_exists: bool) -> Result<QueryResult> {
+    match result {
+        Err(EngineError::IndexExists(_)) if if_not_exists => Ok(QueryResult::Ok),
+        other => other,
+    }
+}
+
 fn infer_statement_parameters(
     engine: &Engine,
     stmt: &Statement,
@@ -9058,6 +11110,8 @@ fn infer_statement_parameters(
         | Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::CreateSequence { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. }
         | Statement::CreateGraph { .. }
         | Statement::SequenceQuery { .. } => {}
     }
@@ -9280,6 +11334,8 @@ fn replace_parameters(stmt: &mut Statement, literals: &[Literal]) -> Result<()> 
         | Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::CreateSequence { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. }
         | Statement::CreateGraph { .. }
         | Statement::SequenceQuery { .. } => {}
     }
@@ -10549,7 +12605,7 @@ mod tests {
                     engine.drop_table_marker(snap, "t", &entry)
                 },
                 || engine.drop_table_storage("t", &entry),
-                || {},
+                |_| {},
             )
             .unwrap();
         engine.shutdown();
@@ -12123,8 +14179,9 @@ mod tests {
             op: CmpOp::FullText,
             value: Literal::Str("contract".to_string()),
         });
+        let (snap, _snap_guard) = engine.txn.snapshot(TxnId::INVALID);
         let request =
-            crate::executor::build_request(&engine, "t", &entry, &filter, &None, &Some(10))
+            crate::executor::build_request(&engine, &snap, "t", &entry, &filter, &None, &Some(10))
                 .unwrap();
         assert_eq!(request.indexes.len(), 1);
         assert_eq!(request.indexes[0].index_oid, index_oid);
@@ -12371,6 +14428,7 @@ mod tests {
         engine.exec(None, "DELETE FROM t WHERE id = 1").unwrap();
         let table_oid = engine.table_entry("t").unwrap().oid;
         engine.indexes.write().push(IndexEntry {
+            name: format!("{}_content_inverted_idx", table_oid.0),
             kind: AmKind::Inverted,
             inverted: Some(InvertedIndexMetadata::initial()),
             index_oid: Oid(9879),

@@ -250,16 +250,16 @@ fn create_index_rejects_duplicates_and_unknown_columns() {
 }
 
 #[test]
-fn sql_create_index_does_not_silently_drop_name_or_opclass() {
+fn sql_create_index_preserves_name_and_rejects_invalid_opclass() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     engine.create_table(None, "t", &schema()).unwrap();
 
-    let err = engine
+    engine
         .exec(None, "CREATE INDEX custom_name ON t (k)")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("named BTree index DDL"), "{err}");
+        .unwrap();
+    assert_eq!(engine.indexes().len(), 1);
+    assert_eq!(engine.indexes()[0].name, "custom_name");
 
     let err = engine
         .exec(None, "CREATE INDEX ON t (k vector_l2_ops)")
@@ -272,7 +272,7 @@ fn sql_create_index_does_not_silently_drop_name_or_opclass() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("requires a VECTOR column"), "{err}");
-    assert!(engine.indexes().is_empty());
+    assert_eq!(engine.indexes().len(), 1);
 }
 
 #[test]

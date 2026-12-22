@@ -2,13 +2,15 @@
 
 mod common;
 
-use common::{allocated_pages, assert_plan, assert_schema, exec_script, open, try_exec_script};
+use common::{
+    allocated_pages, assert_plan, assert_schema, exec_script, exec_script_auto, open,
+    try_exec_script,
+};
 use pg_engine::engine::phase_e::DdlProbeMark;
 use pg_engine::{ColumnDef, ColumnType, Datum, DefaultValue, EngineError};
 
-// Baseline failure: Phase E Stage 2 is unsupported; DDL must not auto-commit.
+// Stage 2a: rollback hides the table and reclaims its pages.
 #[test]
-#[ignore = "Phase E Stage 2a: DDL is rejected inside an explicit transaction"]
 fn transactional_create_table_can_roll_back() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open(tmp.path());
@@ -30,9 +32,8 @@ fn transactional_create_table_can_roll_back() {
     assert_eq!(allocated_pages(&engine), before);
 }
 
-// Baseline failure: DDL inside explicit transactions is not supported in M2b.
+// Stage 2: the full current schema commits as one transaction.
 #[test]
-#[ignore = "Phase E Stage 2: the full current schema runs in one transaction"]
 fn ams_current_schema_runs_as_one_transaction() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open(tmp.path());
@@ -179,9 +180,8 @@ fn on_conflict_and_returning_parse() {
         .unwrap();
 }
 
-// Baseline failure: Phase E Stage 2 is unsupported; the anchor must not survive.
+// Stage 2: one failed statement rolls back the whole schema and its pages.
 #[test]
-#[ignore = "Phase E Stage 2: one failed statement rolls back the whole schema"]
 fn ams_current_schema_rolls_back_after_a_statement_failure() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open(tmp.path());
@@ -362,7 +362,7 @@ fn assert_stage(error: &EngineError, stage: &str) {
 }
 
 #[test]
-fn all_ddl_entry_points_reject_an_explicit_transaction() {
+fn relational_ddl_entry_points_support_an_explicit_transaction() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open(tmp.path());
     let txn = engine.begin_txn().unwrap();
@@ -371,46 +371,34 @@ fn all_ddl_entry_points_reject_an_explicit_transaction() {
         col_type: ColumnType::Int8,
         ..Default::default()
     };
-    assert_stage(
-        &engine
-            .create_table(Some(&txn), "t", std::slice::from_ref(&column))
-            .unwrap_err(),
-        "2",
-    );
-    assert_stage(&engine.drop_table(Some(&txn), "t").unwrap_err(), "2");
-    assert_stage(
-        &engine.create_index(Some(&txn), "t", "id").unwrap_err(),
-        "2",
-    );
-    assert_stage(
-        &engine
-            .create_hnsw_index_on(
-                Some(&txn),
-                "t",
-                "id",
-                pg_am_hnsw::HnswParams::new(2, 4, 16, 16).unwrap(),
-                2,
-                pg_am_hnsw::Metric::L2,
-                pg_am_hnsw::NeighborSelection::Heuristic,
-                42,
-            )
-            .unwrap_err(),
-        "2",
-    );
-    assert_stage(
-        &engine
-            .create_hnsw_index(
-                Some(&txn),
-                pg_am_hnsw::HnswParams::new(2, 4, 16, 16).unwrap(),
-                2,
-                pg_am_hnsw::Metric::L2,
-                pg_am_hnsw::NeighborSelection::Heuristic,
-                42,
-            )
-            .unwrap_err(),
-        "2",
-    );
-    assert_stage(&engine.create_sequence(Some(&txn), "s").unwrap_err(), "2");
+    engine
+        .create_table(Some(&txn), "t", std::slice::from_ref(&column))
+        .unwrap();
+    engine.create_index(Some(&txn), "t", "id").unwrap();
+    engine.create_sequence(Some(&txn), "s").unwrap();
+    engine.drop_table(Some(&txn), "t").unwrap();
+    txn.abort().unwrap();
+    assert!(engine.describe_table("t").is_none());
+}
+
+#[test]
+fn minimal_hnsw_registration_rolls_back_and_releases_pages() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let engine = open(tmp.path());
+    let before = allocated_pages(&engine);
+    let txn = engine.begin_txn().unwrap();
+    engine
+        .create_hnsw_index(
+            Some(&txn),
+            pg_am_hnsw::HnswParams::new(2, 4, 16, 16).unwrap(),
+            2,
+            pg_am_hnsw::Metric::L2,
+            pg_am_hnsw::NeighborSelection::Heuristic,
+            42,
+        )
+        .unwrap();
+    txn.abort().unwrap();
+    assert_eq!(allocated_pages(&engine), before);
 }
 
 #[test]
@@ -449,4 +437,33 @@ fn create_table_rejects_a_constant_default() {
         )
         .unwrap_err();
     assert_stage(&error, "6");
+}
+
+#[test]
+#[ignore = "manual Stage 2 timing gate: single transaction versus 78 auto-commits"]
+fn ams_current_transaction_time_is_within_1_2x_auto_commit() {
+    let auto_tmp = tempfile::TempDir::new().unwrap();
+    let auto_engine = open(auto_tmp.path());
+    let auto_started = std::time::Instant::now();
+    exec_script_auto(&auto_engine, include_str!("fixtures/eam/ams_current.sql"));
+    let auto_elapsed = auto_started.elapsed();
+    auto_engine.shutdown();
+    drop(auto_engine);
+
+    let txn_tmp = tempfile::TempDir::new().unwrap();
+    let txn_engine = open(txn_tmp.path());
+    let txn_started = std::time::Instant::now();
+    let txn = txn_engine.begin_txn().unwrap();
+    exec_script(
+        &txn_engine,
+        &txn,
+        include_str!("fixtures/eam/ams_current.sql"),
+    );
+    txn.commit().unwrap();
+    let txn_elapsed = txn_started.elapsed();
+    eprintln!("ams_current: auto-commit={auto_elapsed:?}, one-transaction={txn_elapsed:?}");
+    assert!(
+        txn_elapsed <= auto_elapsed.mul_f64(1.2),
+        "single transaction {txn_elapsed:?} exceeds 1.2x auto-commit {auto_elapsed:?}"
+    );
 }

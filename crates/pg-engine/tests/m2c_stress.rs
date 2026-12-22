@@ -243,7 +243,7 @@ impl Worker {
     fn do_explicit_txn(&mut self) -> Result<(), String> {
         let txn = self
             .engine
-            .begin_txn()
+            .begin_txn_arc()
             .map_err(|e| format!("conn {}: begin failed: {e}", self.conn))?;
         let result = (|| {
             let id = self.next_id;

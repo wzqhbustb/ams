@@ -731,8 +731,8 @@ fn cross_page_update_under_contention() {
 fn for_share_coexists_with_for_share() {
     let (_tmp, engine) = open_with_counter();
 
-    let a = engine.begin_txn().unwrap();
-    let b = engine.begin_txn().unwrap();
+    let a = engine.begin_txn_arc().unwrap();
+    let b = engine.begin_txn_arc().unwrap();
     let res = engine
         .exec(Some(&a), "SELECT v FROM counter WHERE id = 1 FOR SHARE")
         .unwrap();
@@ -843,8 +843,8 @@ fn for_share_upgrades_within_same_txn() {
     assert_eq!(counter_value(&engine), 5);
 
     // Two holders: one holder's upgrade waits for the OTHER holder.
-    let a = engine.begin_txn().unwrap();
-    let b = engine.begin_txn().unwrap();
+    let a = engine.begin_txn_arc().unwrap();
+    let b = engine.begin_txn_arc().unwrap();
     engine
         .exec(Some(&a), "SELECT v FROM counter WHERE id = 1 FOR SHARE")
         .unwrap();
@@ -888,8 +888,8 @@ fn for_share_upgrade_deadlock_detected() {
         .exec(None, "INSERT INTO counter VALUES (2, 2)")
         .unwrap();
 
-    let a = engine.begin_txn().unwrap();
-    let b = engine.begin_txn().unwrap();
+    let a = engine.begin_txn_arc().unwrap();
+    let b = engine.begin_txn_arc().unwrap();
     assert!(b.xid() > a.xid(), "b is the younger transaction");
     engine
         .exec(Some(&a), "SELECT v FROM counter WHERE id = 1 FOR SHARE")

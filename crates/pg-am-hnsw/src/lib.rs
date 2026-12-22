@@ -89,5 +89,7 @@ pub(crate) mod validate;
 pub use audit::{AuditReport, ReachabilityReport, SymmetryReport};
 pub use error::{HnswError, Result};
 pub use graph::{Hnsw, Metric, NeighborSelection};
-pub use index::{relation_pages, ExpectedParams, HnswIndex, OpenOutcome, RedirectStats};
+pub use index::{
+    relation_pages, ExpectedParams, HnswCreateEvent, HnswIndex, OpenOutcome, RedirectStats,
+};
 pub use params::{HnswParams, NodeId};

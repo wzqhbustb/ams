@@ -1442,6 +1442,17 @@ impl HnswIndex {
     }
 }
 
+/// Allocation boundaries exposed to the engine's transactional-DDL crash
+/// probes. Each event is reported after the page's initialization WAL record
+/// has been appended and before creation advances to the next page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HnswCreateEvent {
+    /// The directory chain head exists.
+    DirAllocated(PageId),
+    /// The metadata page exists.
+    MetaAllocated(PageId),
+}
+
 /// Create a brand-new index (§10.3 creation sequence, §7.2 creation
 /// geometry hard check).
 ///
@@ -1477,6 +1488,32 @@ pub fn create(
     selection: NeighborSelection,
     rng_seed: u64,
 ) -> Result<HnswIndex> {
+    create_with_observer(
+        buffer_pool,
+        wal_writer,
+        params,
+        dim,
+        metric,
+        selection,
+        rng_seed,
+        |_| Ok(()),
+    )
+}
+
+/// [`create`] with allocation-boundary notifications. An observer error
+/// stops creation immediately; pages already reported remain ordinary
+/// unreachable allocations for the caller's DDL inventory or orphan cleanup.
+#[allow(clippy::too_many_arguments)]
+pub fn create_with_observer(
+    buffer_pool: &BufferPool,
+    wal_writer: &WalWriter,
+    params: HnswParams,
+    dim: u16,
+    metric: Metric,
+    selection: NeighborSelection,
+    rng_seed: u64,
+    mut observer: impl FnMut(HnswCreateEvent) -> Result<()>,
+) -> Result<HnswIndex> {
     crate::node::check_creation_geometry(dim, params.m(), params.m_max0())?;
 
     // Step 2: directory chain head.
@@ -1491,6 +1528,7 @@ pub fn create(
             .expect("a buffer frame is exactly PAGE_SIZE");
         crate::page::init_dir_page(&mut *page, 0);
         crate::page::log_page_init(wal_writer, page_id, page)?;
+        observer(HnswCreateEvent::DirAllocated(page_id))?;
         page_id
     };
 
@@ -1521,6 +1559,7 @@ pub fn create(
         crate::page::init_meta_page(&mut *page);
         crate::meta::write_meta(&mut *page, &params);
         crate::page::log_page_init(wal_writer, page_id, page)?;
+        observer(HnswCreateEvent::MetaAllocated(page_id))?;
         page_id
     };
     Ok(HnswIndex {
