@@ -40,6 +40,7 @@ fn float8_columns_roundtrip_through_catalog_and_reopen() {
         vec![Some(Datum::Int4(1)), Some(Datum::Float8(-11.5))]
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(

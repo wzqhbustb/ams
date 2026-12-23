@@ -101,6 +101,7 @@ fn test_checkpoint_v1_v2_migration() {
         }
         v1_checkpoint_lsn = begin_lsn;
 
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 

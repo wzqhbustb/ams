@@ -33,6 +33,7 @@ fn nextval_and_currval_survive_reopen_without_inserts() {
     assert_eq!(engine.currval(&session, "s").unwrap(), 2);
     assert!(engine.currval(&SqlSession::new(2), "s").is_err());
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 3);
@@ -46,12 +47,14 @@ fn nextval_only_crash_does_not_reissue_values() {
     engine.create_sequence(None, "s").unwrap();
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 2);
     engine.checkpoint().unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 3);
@@ -177,6 +180,7 @@ fn sql_sequence_functions_and_serial_defaults_work() {
         Some(pg_engine::Datum::Int8(3))
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     engine
@@ -246,6 +250,7 @@ fn redo_only_high_water_is_repaired_before_checkpoint() {
         .wal_writer()
         .flush_to(pg_storage::types::Lsn(lsn.0 + record_len))
         .unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path());
@@ -253,6 +258,7 @@ fn redo_only_high_water_is_repaired_before_checkpoint() {
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 42);
     engine.checkpoint().unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 43);
@@ -361,7 +367,6 @@ fn sigkill_after_committed_serial_insert_does_not_reissue() {
         .unwrap();
     assert!(status.success());
     let _ = child.wait();
-    std::fs::remove_file(tmp.path().join("lock")).unwrap();
 
     let engine = open(tmp.path());
     let mut session = SqlSession::new(1);
@@ -387,6 +392,7 @@ fn nextval_remains_bounded_after_many_updates() {
     engine.checkpoint().unwrap();
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1_001);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, "s").unwrap(), 1_002);
@@ -481,6 +487,7 @@ fn deleted_and_aborted_internal_rows_are_rebuilt_from_mvcc() {
         .unwrap();
     engine.txn_manager().abort_txn(xid).unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     engine.create_sequence(None, "s").unwrap();
@@ -605,6 +612,7 @@ fn very_long_sequence_names_do_not_brick_reopen() {
     assert_eq!(engine.nextval(&mut session, &name).unwrap(), 1);
     assert_eq!(engine.nextval(&mut session, &name).unwrap(), 2);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, &name).unwrap(), 3);
@@ -636,6 +644,7 @@ fn very_long_serial_sequence_names_also_recover() {
         )
         .unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     engine
@@ -672,6 +681,7 @@ fn generated_sequence_names_are_unique_under_ddl_lock() {
     let mut session = SqlSession::new(1);
     assert_eq!(engine.nextval(&mut session, "a_b_c_seq").unwrap(), 1);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(engine.nextval(&mut session, "a_b_c_seq").unwrap(), 2);
@@ -773,6 +783,7 @@ fn serial_drop_is_transactional_and_allows_recreate() {
     pg_txn::manager::test_hooks::set_commit_txn_force_fail(false);
     assert_eq!(engine.nextval(&mut session, "t_id_seq").unwrap(), 2);
     engine.shutdown();
+    drop(engine);
 
     // Aborted DROP markers and metadata deletes must not hide the sequence.
     let engine = open(tmp.path());
@@ -790,6 +801,7 @@ fn serial_drop_is_transactional_and_allows_recreate() {
     );
     engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     // A committed DROP must not resurrect the old sequence on reopen.
     let engine = open(tmp.path());
@@ -807,6 +819,7 @@ fn serial_drop_is_transactional_and_allows_recreate() {
         Some(Datum::Int4(1))
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     engine

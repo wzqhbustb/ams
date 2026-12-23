@@ -316,6 +316,7 @@ fn crash_uncommitted_toast_row(dir: &Path, with_main_row: bool) {
     engine.storage().wal_writer().flush().unwrap();
     // Keep the XID unresolved and abandon the engine without commit/abort.
     let _ = xid;
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 }
 
@@ -926,6 +927,7 @@ fn inverted_superseded_toast_version_is_skipped_on_replay() {
         .unwrap();
     engine.vacuum("t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     let result = engine

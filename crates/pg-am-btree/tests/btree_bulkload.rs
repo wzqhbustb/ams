@@ -172,6 +172,7 @@ fn bulk_load_survives_crash() {
         let index = build_index(&engine, n);
         meta_page = index.meta_page();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9: no checkpoint, no shutdown
     }
     let engine = StorageEngine::open_with_redo_handlers(

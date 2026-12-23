@@ -122,6 +122,7 @@ fn crash_loser_insert(engine: Engine, k: i32, v: i32) {
     // Make the loser's writes durable, then die without commit/abort.
     engine.storage().wal_writer().flush().unwrap();
     std::mem::forget(txn);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 }
 
@@ -263,6 +264,7 @@ fn crash_window_1_index_cleanup_durable_heap_cleanup_not() {
 
         // Crash: phase-4 WAL durable, reclaim never ran.
         engine.storage().wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (dead.len(), removed)
     };

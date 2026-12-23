@@ -195,7 +195,7 @@ fn run_child(data_dir: &Path, seed: u64) {
         .exec(None, &format!("CREATE INDEX ON {IX_TABLE} (name)"))
         .unwrap();
 
-    let destructive = seed % 2 == 0;
+    let destructive = seed.is_multiple_of(2);
     let mut rng = Rng(seed | 0x9E37_79B9_7F4A_7C15);
     let mut model = ChildModel {
         tables: BASE_TABLES
@@ -569,10 +569,7 @@ fn m2b_crash_rounds() {
         child.kill().expect("failed to kill crash child");
         child.wait().expect("failed to reap crash child");
 
-        // M3 Stage E F1: the SIGKILLed child left its `{data_dir}/lock`
-        // file behind; the harness plays the documented operator action
-        // for crash residue (remove the stale lock) before reopening.
-        let _ = std::fs::remove_file(data_dir.join("lock"));
+        // The kernel released the child's directory lock on SIGKILL.
 
         verify_round(round, &data_dir);
     }
@@ -994,8 +991,7 @@ fn m2b_crash_rounds_concurrent() {
         child.kill().expect("failed to kill crash child");
         child.wait().expect("failed to reap crash child");
 
-        // M3 Stage E F1: same stale-lock cleanup as the serial rounds.
-        let _ = std::fs::remove_file(data_dir.join("lock"));
+        // The kernel released the child's directory lock on SIGKILL.
 
         verify_conc_round(round, &data_dir, threads);
     }

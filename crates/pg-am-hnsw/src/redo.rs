@@ -718,6 +718,7 @@ mod tests {
             let engine = StorageEngine::open(&dir, &config).unwrap();
             let ids = create_env(&engine);
             append_standard_five(&engine, ids.0, ids.1, ids.2);
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // crash: no checkpoint, dirty pool dropped
             (ids.0, ids.1, ids.2)
         };
@@ -895,6 +896,7 @@ mod tests {
                     wal.append(rec).unwrap();
                 }
                 wal.flush().unwrap();
+                engine.release_data_dir_lock_for_test();
                 std::mem::forget(engine); // crash: no checkpoint
                 (ids.0, ids.1, ids.2)
             };

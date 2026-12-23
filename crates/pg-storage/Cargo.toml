@@ -46,6 +46,7 @@ loom = { version = "0.7", optional = true }
 
 [features]
 default = []
+test-harness = []
 page-size-16k = []
 # Model-test build: swap parking_lot/std sync primitives for loom's
 # instrumented ones (crate::sync) so exhaustive interleaving models can drive
@@ -53,9 +54,13 @@ page-size-16k = []
 loom = ["dep:loom"]
 
 [dev-dependencies]
+# Self-reference that enables the crash-only directory-lock release method in
+# integration tests, without enabling it in production builds.
+pg-storage = { path = ".", features = ["test-harness"] }
+
 # property-based testing
 # Pinned to ~1.4 to avoid proptest 1.5+ -> rand 0.9 -> getrandom 0.3 -> wasip2,
-# which requires Rust 1.87. This keeps the workspace MSRV at 1.86.
+# which requires Rust 1.87. This keeps the dependency chain compatible with the workspace MSRV.
 proptest = "~1.4"
 
 # temp directories for tests

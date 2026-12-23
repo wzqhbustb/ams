@@ -1107,6 +1107,7 @@ fn or_filter_and_join_duplicate_columns_preserve_rows() {
         ]
     );
     engine.shutdown();
+    drop(engine);
 }
 
 #[cfg(not(feature = "datafusion"))]

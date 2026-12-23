@@ -250,6 +250,7 @@ fn crash_consistency_multi_page() {
             }
         });
         // kill -9: no checkpoint, no shutdown, no Drop.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -376,6 +377,7 @@ fn clog_survives_checkpoint_and_crash() {
         engine.checkpoint().unwrap();
         // Crash AFTER the checkpoint: the WAL prefix holding both the
         // commit and the abort records may be recycled by the checkpoint.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -395,6 +397,7 @@ fn clog_survives_checkpoint_and_crash() {
             .insert("t", &row(3, "committed-after-reopen"))
             .unwrap();
         engine.checkpoint().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -550,6 +553,7 @@ fn commits_concurrent_with_checkpoint_all_survive_restart() {
 
     assert_eq!(engine.scan("t", None).unwrap().len(), COMMITTERS * OPS_PER);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(
@@ -582,6 +586,7 @@ fn reused_page_recovers_as_fresh_after_crash() {
         engine.checkpoint().unwrap();
         engine.drop_table(None, "a").unwrap();
         // No shutdown of clean state — fall through with pages unflushed.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -593,6 +598,7 @@ fn reused_page_recovers_as_fresh_after_crash() {
         for i in 0..50 {
             engine.insert("b", &row(1000 + i, "tenant-b")).unwrap();
         }
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -681,6 +687,7 @@ fn test_disk_clog_end_to_end() {
         // fsync of the CLOG: after it returns, both nibbles are durable.
         engine.checkpoint().unwrap();
         // Crash AFTER the checkpoint: no shutdown, no Drop.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (committed_xid, aborted_xid)
     };
@@ -753,6 +760,7 @@ fn test_clog_survives_wal_recycle() {
             "WAL segment 0 was not recycled; test is vacuous"
         );
         // Crash AFTER the checkpoint + recycle.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 

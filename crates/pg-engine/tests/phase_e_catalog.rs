@@ -370,6 +370,7 @@ fn catalog_compaction_persists_oid_high_water_before_reclaim() {
     drop(failure);
     engine.compact_catalog_relation_for_test(&PG_CLASS).unwrap();
     engine.storage().buffer_pool().flush_all_dirty().unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     // The aborted sequence had no pg_rust_relpages row. Unless compaction
@@ -399,6 +400,7 @@ fn current_schema_survives_crash_without_a_checkpoint() {
     let engine = open(tmp.path());
     exec_script_auto(&engine, include_str!("fixtures/eam/ams_current.sql"));
     engine.storage().wal_writer().flush().unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path());

@@ -114,6 +114,7 @@ pub fn exec_script_auto(engine: &Engine, sql: &str) {
 
 /// Simulate kill -9: no checkpoint, cleanup, or destructor runs.
 pub fn crash(engine: Engine) {
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 }
 

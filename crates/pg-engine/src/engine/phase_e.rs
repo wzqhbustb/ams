@@ -434,6 +434,23 @@ impl Engine {
 
 #[cfg(any(test, feature = "test-harness"))]
 impl Engine {
+    /// Simulate process death in crash tests: release only the directory lock,
+    /// leaving every other engine subsystem in its current, un-cleaned state.
+    #[doc(hidden)]
+    pub fn release_data_dir_lock_for_test(&self) {
+        self.storage.release_data_dir_lock_for_test();
+    }
+}
+
+#[cfg(not(any(test, feature = "test-harness")))]
+impl Engine {
+    /// No-op outside test builds.
+    #[doc(hidden)]
+    pub fn release_data_dir_lock_for_test(&self) {}
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+impl Engine {
     /// Run a callback immediately before an auto-commit's commit record.
     #[doc(hidden)]
     pub fn set_before_auto_commit_hook_for_test(&self, hook: Option<fn(&Engine)>) {

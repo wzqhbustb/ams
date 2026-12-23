@@ -602,6 +602,7 @@ fn lock_only_stamp_survives_crash_without_hiding_row() {
     // no clean shutdown. The lock-only stamp is on disk, its owner never
     // ended.
     std::mem::forget(locker);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path());

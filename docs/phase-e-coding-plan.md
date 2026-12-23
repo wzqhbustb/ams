@@ -1,7 +1,7 @@
 # Phase E Coding Plan：EAM enablement — 多页目录、事务性 DDL、库接口、类型与完整性
 
-版本：v1.16（2026-12-22）
-依据：`docs/phase-e-tech-selection.md` v1.18（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
+版本：v1.19（2026-12-23）
+依据：`docs/phase-e-tech-selection.md` v1.21（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
 前置：Phase 1–4a 与 Phase 5b-1（PR #10）已合入。本文只写「按什么顺序做、动哪些代码、每个 Stage 怎么验收」；设计与取舍的理由都在技术选型文档里，本文引用它的节号（下文不带文件名的 § 节号都指它），不复述。开工基线是 `77bf129`，文中的行号都对着它。路径约定与技术选型相同：`engine.rs`、`executor.rs`、`planner.rs`、`sql.rs` 在 `crates/pg-engine/src/` 下，其余写 crate 相对路径。
 
 ---
@@ -13,13 +13,13 @@
 - **判别性**的含义与技术选型 §12.2 相同：把实现删掉或改回旧做法，这条测试必须失败。每个 Stage 的验收里写明用哪几条判别。
 - **每个 Stage 一轮对抗审查。** 出口不止是测试通过：Stage 结束时做一轮对抗审查，修复与裁决登记进本文的修订记录（技术选型 §12.3）。Stage 14 的两轮是在此之上的整体复核。
 - 工期是单人估计，含测试与自审，不含对抗审查之后的返工。合计约 75–95 人日；有第二个人时，Stage 11（`ALTER`）与 Stage 9（库接口）可以与主线并行。
-- 文中标「待拍板」的事项卡着 Stage 3、Stage 5 与 Stage 7b 的验收口径，见下一节。
+- 文中标「待拍板」的事项卡着 Stage 5 与 Stage 7b 的验收口径，见下一节；Stage 3 的 MSRV 已拍板为 1.89。
 
 ## 开工前要拍板的事
 
 | # | 事项 | 卡住谁 | 不拍板时的处置 |
 |---|---|---|---|
-| 1 | MSRV 上调到 1.89（技术选型 §5.3） | Stage 3 开不了工 | Stage 3 整体后移，不阻塞其他 Stage；数据目录锁保持现状，A15 不关闭 |
+| 1 | MSRV 上调到 1.89（技术选型 §5.3，**已拍板并实施**） | 无；Stage 3 的阻塞已解除 | 采用 std 文件锁，不引入 `libc` |
 | 2 | `coding_agent` 仓库的可见性与 CI 凭据（§10.1） | Stage 5 只能停在「跳过并说明原因」 | 作业照建，按跳过退出；本地有仓库时手动跑同一条命令 |
 | 3 | 初值：召回门槛 0.95 与 ef 上限、清单分块 256 页、p99 与 DDL 耗时的 1.2 倍（§15 第 3 条） | 不卡开工，卡 Stage 14 的定稿 | 先按初值实现，读数进 `docs/phase-e-benchmarks.md`，收口时定稿 |
 | 4 | BM25 的分数不作为契约（§6.6 第 6 条） | Stage 7b 的验收口径 | 按技术选型的裁决实现：命中集合是契约，分数偏差登记读数。若改为按快照计算统计，Stage 7b 的范围要扩大，另补计划 |
@@ -42,7 +42,7 @@
 12. **唯一性按事务状态分类，不按快照可见性。** 查与插在同一把按索引分片的进程内互斥锁里完成；不等待其他事务，遇到未提交的重复项立即报可重试的 23505；判定沿 HOT 链取链尾，只看链根会放过重复键（§9.3）。
 13. **外键：先锁父行，再用新快照查子表。** 这是跨表读不走事务快照的唯一例外，其余跨表读一律走事务快照（§9.5 第 4 条）。
 14. **HNSW backfill 不改行格式，不新增 WAL 记录类。** `pg-am-hnsw` 继续不依赖 heap、不做 MVCC、不求值谓词（§5.4）。
-15. **零新依赖。** 时间字面量解析自己写；唯一允许的变化是 MSRV 上调本身（待拍板）。
+15. **零新依赖。** 时间字面量解析自己写；唯一允许的变化是 MSRV 上调本身（已拍板为 1.89）。
 16. **依赖方向不变。** `pg-catalog` 不新增依赖（它今天依赖 `pg-storage`、`pg-txn` 与 `pg-am-heap` 的元组编解码）；`pg-storage::gc` 不反向依赖 AM；目录的新列与新表在 `pg-catalog` 定义、在 `pg-engine` 解释；谓词与表达式求值器放在 `pg-engine`。
 17. **约束只覆盖普通表。** 检查点固定在 `insert_inner`、`update_inner`、`delete_inner` 里「值到手之后、编码之前」；Graph 的 DML 是独立路径，不接约束（§9.1）。
 18. **测试先行、判别性、确定性。** 每个 Stage 先写探针与判别测试再写实现；并发用线程加屏障，不用 `sleep` 碰运气；崩溃停点逐个列出，不靠随机撞；性能数字带复现命令，不达标就写「未达标」（§11、§12）。
@@ -224,7 +224,7 @@ cargo test -p pg-wire
 
 ---
 
-## Stage 3：数据目录锁（3–4 天，待 MSRV 拍板）
+## Stage 3：数据目录锁（3–4 天，MSRV 1.89 已拍板）
 
 改动面：`crates/pg-storage/src/data_dir_lock.rs`、`crates/pg-storage/src/engine.rs:140-143`、根 `Cargo.toml`、`.github/workflows/ci.yml`、既有崩溃测试。
 
@@ -233,9 +233,9 @@ cargo test -p pg-wire
 | 平台探针 | 第一件事：在 CI 的两个操作系统（Ubuntu 与 macOS）上各跑一个探针，确认同进程第二次 `try_lock` 失败（Linux 与 macOS 上 std 用 `flock`，锁属于打开文件描述）。某个平台不满足时，那个平台补一张进程内的已打开目录注册表，只作守卫，不影响残留锁的恢复 |
 | 锁原语 | `DataDirLock::acquire` 改用 `std::fs::File::try_lock()`（`data_dir_lock.rs:53-89`）。进程死亡时内核自动释放，不存在残留锁 |
 | `lock` 文件 | 保留，内容仍是 `pid=<n>`，只作诊断；永不删除，不再承担互斥。`Drop` 里的尽力删除（`data_dir_lock.rs:99-105`）去掉。错误文本分两种：内容里的 pid 等于本进程时报「该数据目录已在本进程打开」；否则报「被另一进程占用」，并注明文件内容可能过期、以锁为准 |
-| 取消同 pid 接管 | `data_dir_lock.rs:24-32` 的接管分支删除。崩溃测试改用显式的「模拟崩溃时内核释放锁」入口：只关闭锁文件句柄，不做任何其他清理，只在测试与 `test-harness` 下可见。不提供生产路径上的放行开关 |
-| 既有测试的迁移 | 「忘了引擎再在同进程重开」的模式不只在 pg-engine。各 crate 测试里的 `mem::forget`：pg-engine 53 处（20 个文件）、pg-am-btree 54 处（4 个）、pg-am-heap 21 处（4 个）、pg-am-hnsw 10 处（3 个）、pg-storage 14 处（4 个）、pg-txn 3 处（2 个），多数是这种模式；后面五个 crate 的测试直接打开 `StorageEngine`，同样经过目录锁（`crates/pg-storage/src/engine.rs:143`）。所以「模拟崩溃时内核释放锁」的入口放在 `pg-storage`：给它加一个仅供测试的 feature（先例是 `pg-am-heap` 的 `test-hooks`），在 `StorageEngine` 上暴露只关锁文件句柄的方法。各 crate 的测试统一改成先调它、再 `mem::forget`；pg-engine 侧收口在 `common::crash` 里 |
-| MSRV | 根 `Cargo.toml` 的 `rust-version` 改 1.89，CI 的 `msrv` 作业改钉 1.89.0（`ci.yml:39-45`）。回退方案（保持 1.86、引入 `libc` 做存活检查）违反零新依赖规则，不采用；MSRV 不能上调时本 Stage 不做 |
+| 取消同 pid 接管 | `data_dir_lock.rs:24-32` 的接管分支删除。崩溃测试改用显式的「模拟崩溃时内核释放锁」入口：只释放内核文件锁、保留锁文件句柄，不做任何其他清理。测试与 `test-harness` 构建实际解锁，其他构建为空实现且 API 隐藏；不提供生产路径上的放行开关 |
+| 既有测试的迁移 | 「忘了引擎再在同进程重开」的模式不只在 pg-engine。各 crate 测试里的 `mem::forget`：pg-engine 53 处（20 个文件）、pg-am-btree 54 处（4 个）、pg-am-heap 21 处（4 个）、pg-am-hnsw 10 处（3 个）、pg-storage 14 处（4 个）、pg-txn 3 处（2 个），多数是这种模式；后面五个 crate 的测试直接打开 `StorageEngine`，同样经过目录锁（`crates/pg-storage/src/engine.rs:143`）。所以「模拟崩溃时内核释放锁」的入口放在 `pg-storage`：给它加一个仅供测试的 feature（先例是 `pg-am-heap` 的 `test-hooks`），在 `StorageEngine` 上暴露只释放内核文件锁的方法。各 crate 的测试统一改成先调它、再 `mem::forget`；pg-engine 侧收口在 `common::crash` 里 |
+| MSRV | 根 `Cargo.toml` 的 `rust-version` 与 CI 的 `msrv` 作业已改钉 1.89.0（`ci.yml:39-45`）。回退方案（保持 1.86、引入 `libc` 做存活检查）违反零新依赖规则，不采用 |
 
 **验收**
 
@@ -248,7 +248,7 @@ cargo check --workspace --all-features   # 用 1.89.0 的工具链
 
 - 子进程被 SIGKILL 之后，父进程直接打开成功。
 - 同一进程对活着的引擎第二次打开被拒绝，错误指明是本进程。
-- 「模拟崩溃时内核释放锁」的入口只关锁文件句柄：调用之后未清理的缓冲、未注销的注册表项都原样保留。
+- 「模拟崩溃时内核释放锁」的入口只释放内核文件锁并保留句柄：调用之后未清理的缓冲、未注销的注册表项都原样保留。
 - `lock` 文件永不删除：引擎正常 `Drop` 之后文件仍在，再次打开成功。把 `Drop` 改回「删除文件」，这条必须失败。
 - 读数（`--ignored`）：SIGTERM 与 SIGKILL 各 4 个场景之后重开，全部不需要手工清理。
 
@@ -705,7 +705,7 @@ cargo test -p pg-wire
 主线   0 → 1 → 2 → 7a → 7b → 6 → 8 → 9 → 10 → 12 → 13 → 14
 Stage 4   2 与 7a 之后随时，建议排在 8 之前
 Stage 11  6 之后，可与 8–10 并行
-Stage 3   2 之后随时，不阻塞任何 Stage；待 MSRV 拍板
+Stage 3   已完成；MSRV 1.89 已拍板，不阻塞任何后续 Stage
 Stage 5   2 之后建骨架；第 1 层要等 12 才可能真跑，第 2、3 层在 13
 ```
 
@@ -726,7 +726,7 @@ Stage 5   2 之后建骨架；第 1 层要等 12 才可能真跑，第 2、3 层
 | 3 | `phase_e_dir_lock` 与改写后的 `data_dir_lock` 测试 | `pg-storage` 与 `pg-engine` 的 matrix | 每 push |
 | 4 | 规模化读数：10 万与 100 万行、精确契约、backfill、两条延迟删除的混合负载 | 新 job `phase-e-scale`：release，`-- --ignored`，做法同 siftsmall 的召回门禁 | nightly 与手工触发，不占每次 push 的时间。数据生成器放在 `crates/pg-engine/tests/common`，固定随机种子，10 万与 100 万行两档 |
 | 5 | `eam-contract` 作业 | 新 job | Stage 5 起，条件见 Stage 5 |
-| 6 | MSRV | 既有 `msrv` 作业改钉 1.89.0 | 待拍板 |
+| 6 | MSRV | 既有 `msrv` 作业改钉 1.89.0 | 已拍板 |
 | 7 | loom | 不变，不新增模型 | 每 push |
 | 8 | PostgreSQL 对拍 | 不注册：本地 `--ignored`，结果以 golden 进仓 | 手动 |
 
@@ -775,7 +775,7 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 - **唯一性冲突不等待**：独立服务形态下，两个事务恰好同时写同一个键时后到的立即失败，调用方要重试（技术选型 §9.3 第 5 条）。
 - **外键的子表检查用事务快照**：父行由别的事务在本事务快照之后提交时，子表的插入报 23503，与 PostgreSQL 的 READ COMMITTED 不同（技术选型 §9.5 第 3 条、§15 第 25 条）。多会话形态下父行与子行要在同一个事务里写。
 - **延迟删除的负载代价**：删除密集的负载下，B+Tree 在两轮 GC 之间保留死项，页数与扫描长度上升；p99 的初值是改动前的 1.2 倍，读数不可接受时调 GC 的批量，不退回即时删除。
-- **待拍板的四件事**：MSRV、`coding_agent` 的访问、初值、BM25 的分数口径。各自的处置见「开工前要拍板的事」。
+- **待拍板的三件事**：`coding_agent` 的访问、初值、BM25 的分数口径。各自的处置见「开工前要拍板的事」；MSRV 已拍板为 1.89。
 - **分块登记的 `fsync`**：B+Tree 每 256 页一次，EAM 的表都是空表，总量与今天逐条 auto-commit 的提交刷盘同阶；大表上建索引时多出的刷盘次数在读数里登记。
 
 ---
@@ -808,3 +808,6 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 
 | v1.15 | 2026-12-22 | Stage 2 变异测试返工：新增事务内 B+Tree 与已提交 HNSW 的 manifest 撤销判别，覆盖 600 键、页复用与重开；SERIAL 部分恢复增加重开再插入，确保进度计数可判别。正文补齐 DROP 失败补偿、序列超前读、HNSW map 直开与 PostgreSQL 事务语义偏离；探针清单补两个 SERIAL 停点并注明单槽限制。目录回收改用 `persist_next_oid` 只写 superblock 双副本，避免全量 checkpoint 刷脏页。`phase_e_ddl_txn` 增至 55 条。 |
 | v1.16 | 2026-12-22 | Stage 2 复核返工：库接口下写语句失败后拒绝提交——DROP 以外的 DDL 在语句级入口 `run_ddl_statement` 标记，DML 在 `exec_parsed` 标记，DROP 走补偿路径不标记；写入之前失败的语句不影响事务。测试钩子改名 `set_after_abort_oid_persist_hook_for_test` 并移到 OID 落盘之后，新增压实计数 `catalog_compaction_count_for_test`；superblock 的 `write_metadata` 先写非活动副本并补单测。新增 6 条用例，`phase_e_ddl_txn` 增至 61 条。 |
+| v1.17 | 2026-12-22 | Stage 3 实现与自审：数据目录锁改为 Rust 1.89 的 `File::try_lock()`，锁文件永不删除且 pid 仅作诊断；同进程重复打开活着的引擎返回明确错误。`pg-storage` 在 test/test-harness 下提供只释放锁的崩溃模拟入口，`StorageEngine` 与 `Engine` 转发，六个 crate 的 `mem::forget` 崩溃测试全部迁移。新增 `phase_e_dir_lock` 的同进程、正常关闭与 SIGTERM/SIGKILL 矩阵；既有锁测试改为验证真实互斥。根 MSRV、CI 与 README 升至 1.89；定向崩溃回归、fmt、Clippy、rustdoc 和 MSRV check 通过。正常 shutdown 后重开的用例显式 drop 旧引擎，不放宽锁语义；`mem::forget` 的别名写法也全部覆盖。最终 pg-engine `--all-features` 与 workspace 全量回归通过。 |
+| v1.18 | 2026-12-22 | Stage 3 对抗审查返工：新增非忽略的 SIGTERM/SIGKILL 真实子进程冒烟，父进程不删除任何文件直接重开，CI 不再只覆盖手工矩阵。既有崩溃测试中的手工删锁与旧语义注释全部移除。测试入口明确为“释放内核锁但保留句柄”，非测试构建为空实现并在 rustdoc 隐藏；`StorageEngine::open` 的 `create_new` 旧文档同步更正。 |
+| v1.19 | 2026-12-23 | Stage 3 P3 复核返工：`Engine::open` 与 `StorageEngine::open` 明确同进程和跨进程重复打开都被拒绝、shutdown 不等于释放锁；锁模块补齐平台语义、NFS 不支持与 pid 可能过期。崩溃冒烟在 kill 前先断言第二进程打不开，场景 2 的事务句柄保持到信号送达。清理残余旧注释，并将技术选型 §5.3 的旧实现改为明确过去时。 |

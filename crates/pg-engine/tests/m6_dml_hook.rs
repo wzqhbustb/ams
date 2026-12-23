@@ -125,6 +125,7 @@ fn hook_works_after_engine_reopen() {
         let (engine, oid) = setup(&dir);
         insert(&engine, 1, Some(vec![1.0, 1.0, 1.0]));
         engine.shutdown();
+        drop(engine);
         oid
     };
     // Reopen: the hook's lazy-open path (self-evidencing params) must work.
@@ -304,6 +305,7 @@ fn create_index_on_nonempty_table_refused() {
     assert!(r.is_err(), "non-empty table must refuse index creation");
     assert!(r.unwrap_err().to_string().contains("not empty"));
     engine.shutdown();
+    drop(engine);
 }
 
 /// P2-2: a second HNSW index on the same table is refused (one trailing

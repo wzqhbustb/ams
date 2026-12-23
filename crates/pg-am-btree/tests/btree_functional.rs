@@ -366,6 +366,7 @@ fn reopen_recovers_root_from_meta_page() {
             index.insert(&key(i), tid(i as u64)).unwrap();
         }
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash: no checkpoint, no shutdown
     }
     let engine = StorageEngine::open_with_redo_handlers(
@@ -416,6 +417,7 @@ fn relation_generation_advances_only_on_structure_and_survives_reopen() {
         index.insert(&key(0), tid(0)).unwrap();
         assert_eq!(index.relation_generation(), expected_generation);
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash: no checkpoint, no shutdown
     }
 
@@ -505,6 +507,7 @@ fn second_split_of_incomplete_page_is_rejected() {
         let st = index.split_prepare(left).unwrap();
         meta_page = index.meta_page();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash with only Prepare durable
         let _ = st;
     }
@@ -935,6 +938,7 @@ fn compact_page_then_insert_recovers_without_checkpoint() {
     index.compact_page(root).unwrap();
     index.insert(&large_key(3), tid(3)).unwrap();
     let meta = index.meta_page();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let (_engine, index) = reopen_large_index(tmp.path(), meta);
@@ -960,6 +964,7 @@ fn inline_compact_then_insert_recovers_without_checkpoint() {
     }
     index.insert(&large_key(3), tid(3)).unwrap();
     let meta = index.meta_page();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let (_engine, index) = reopen_large_index(tmp.path(), meta);
@@ -1004,7 +1009,7 @@ fn lookup_survives_deleting_the_tail_of_a_mixed_duplicate_run() {
     const ENTRIES: u64 = 12_000;
     const DELETED_FROM: u64 = 9_000;
     let key_of = |i: u64| {
-        if i % 50 == 0 {
+        if i.is_multiple_of(50) {
             key(1_000 + i as i32)
         } else {
             key(7)
@@ -1192,6 +1197,7 @@ fn empty_leaf_merge_unlinks_frees_and_preserves_tree() {
     // checkpoint; only an unfinished cleanup/free may do that.
     let meta_page = index.meta_page();
     let checkpoint = engine.checkpoint().trigger_checkpoint().unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let (_engine, index) = reopen_int4_index(_tmp.path(), meta_page);
     assert_eq!(_engine.recovered_redo_start(), checkpoint);
@@ -1241,6 +1247,7 @@ fn empty_leaf_merge_recovers_after_cleanup_and_after_free() {
         if checkpoint {
             engine.checkpoint().trigger_checkpoint().unwrap();
         }
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
 
         let (_engine, index) = reopen_int4_index(tmp.path(), meta_page);
@@ -1290,6 +1297,7 @@ fn empty_leaf_merge_replay_never_frees_a_reused_page() {
     let other_meta = other.meta_page();
     assert_eq!(other_meta, target, "the freed page must actually be reused");
     std::mem::forget(other);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let (engine, index) = reopen_int4_index(tmp.path(), meta_page);
@@ -1752,6 +1760,7 @@ fn merge_fpi_is_logged_before_the_unlink_so_recovery_keeps_the_tree_linked() {
     let target = freed[0];
     drop(index);
     // Crash: the WAL is complete, the merge's dirty pages never reached disk.
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let (engine, index) = reopen_bytea_index(tmp.path(), Oid(50_003), meta_page);
@@ -1807,6 +1816,7 @@ fn merge_still_reclaims_pages_allocated_before_the_last_checkpoint() {
     engine.checkpoint().trigger_checkpoint().unwrap();
     drop(index);
     engine.shutdown();
+    drop(engine);
 
     let (_engine, mut index) = reopen_bytea_index(tmp.path(), Oid(50_004), meta_page);
     for i in 4..8u64 {
@@ -1876,6 +1886,7 @@ fn merge_survives_a_crash_between_the_checkpoint_snapshots_and_the_superblock() 
         engine.checkpoint().trigger_checkpoint().unwrap();
         drop(index);
         engine.shutdown();
+        drop(engine);
         // ... and the process dies before its superblock update.
         std::fs::write(&superblock_path, &superblock_before).unwrap();
         match rewritten {
@@ -2413,6 +2424,7 @@ fn merge_records_replayed_over_a_reused_page_image_do_not_fail_recovery() {
     drop(index);
     // Only the later tenant's image is durable; everything else is replayed.
     engine.buffer_pool().flush(target).unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let (engine, index) = reopen_int4_index(tmp.path(), meta_page);
@@ -2552,6 +2564,7 @@ fn concurrent_merges_and_checkpoints_keep_every_page_accounted_for() {
         "before recovery",
     );
 
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let config = StorageConfig::new(tmp.path());
     let engine = StorageEngine::open_with_redo_handlers(
@@ -2883,6 +2896,7 @@ fn drained_range_stays_writable_after_whole_internal_pages_drain() {
 
     // Recovery reproduces the same structure, separator hand-over included.
     drop(index);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let (engine, index) = reopen_bytea_index(tmp.path(), rel_oid, meta_page);
     assert_eq!(single_child_pages(&engine, &index), singles);

@@ -2896,6 +2896,7 @@ dependencies = [
  "criterion",
  "loom",
  "parking_lot",
+ "pg-storage",
  "proptest",
  "serde",
  "tempfile",

@@ -128,6 +128,7 @@ fn aborted_insert_is_invisible_committed_is_visible() {
     assert_eq!(rows[0].1[1], Some(Datum::Text("committed-row".to_string())));
 
     engine.shutdown();
+    drop(engine);
 }
 
 #[test]

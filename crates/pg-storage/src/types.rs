@@ -95,7 +95,7 @@ impl Lsn {
     /// debug_assert.
     pub fn advance(&self, record_size: u64) -> Lsn {
         assert!(
-            record_size % LSN_ALIGNMENT == 0,
+            record_size.is_multiple_of(LSN_ALIGNMENT),
             "record_size must be a multiple of {LSN_ALIGNMENT}"
         );
         Lsn(self.0 + record_size)

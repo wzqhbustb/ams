@@ -139,6 +139,7 @@ fn insert_logged(lab: &mut Lab, v: &[f32]) -> (Result<NodeId, HnswError>, Vec<Pr
 fn crash(lab: Lab) -> (PathBuf, PageId) {
     let meta = lab.index.meta_page_id();
     std::mem::forget(lab.index);
+    lab.engine.release_data_dir_lock_for_test();
     std::mem::forget(lab.engine);
     (lab.dir, meta)
 }
@@ -187,6 +188,7 @@ fn recover_twice(
     let reach1 = pg_am_hnsw::audit::audit_reachability(engine1.buffer_pool(), meta)
         .expect("reachability scan must parse the first recovery");
     std::mem::forget(index1);
+    engine1.release_data_dir_lock_for_test();
     std::mem::forget(engine1);
     let (engine2, index2, report2) = recover(dir, cfg, meta);
     let reach2 = pg_am_hnsw::audit::audit_reachability(engine2.buffer_pool(), meta)

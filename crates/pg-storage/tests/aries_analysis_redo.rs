@@ -149,6 +149,7 @@ fn test_analysis_redo_from_100k_wal() {
             .unwrap();
         wal.flush().unwrap();
 
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -215,6 +216,7 @@ fn test_analysis_redo_from_100k_wal() {
         .append(WalRecord::heap_insert(PageId(1), 1, vec![0xCD; 16], TxnId(2)).unwrap())
         .unwrap();
     engine.wal_writer().flush().unwrap();
+    engine.release_data_dir_lock_for_test();
     mem::forget(engine);
 
     let (heap_handler2, _) = counting_handler(WalRecordType::HeapInsert);
@@ -268,6 +270,7 @@ fn test_analysis_att_tracks_uncommitted_xids() {
                 .unwrap();
         }
         wal.flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -321,6 +324,7 @@ fn test_analysis_uses_att_snapshot_baseline() {
             .append(WalRecord::txn_commit(TxnId(41)).unwrap())
             .unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -380,6 +384,7 @@ fn test_recovered_att_is_filtered_through_rebuilt_clog() {
             .checkpoint()
             .set_att_provider(Arc::new(StaticAttProvider(vec![TxnId(41), TxnId(42)])));
         engine.trigger_checkpoint().unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -486,6 +491,7 @@ fn test_crash_mid_checkpoint_recovers_from_previous_checkpoint_end() {
             .append(WalRecord::checkpoint_begin())
             .unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -544,6 +550,7 @@ fn test_crash_mid_first_checkpoint_replays_from_wal_start() {
             .append(WalRecord::checkpoint_begin())
             .unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -597,6 +604,7 @@ fn test_recovery_with_checkpoint_end_newer_than_superblock() {
         // Roll the superblock back to the pre-checkpoint-2 state: the WAL
         // now holds a CheckpointEnd newer than the superblock's redo point.
         std::fs::write(Superblock::path(tmp.path()), sb_bytes_before_checkpoint2).unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -715,6 +723,7 @@ fn test_corrupted_snapshot_degrades_to_wal_scan() {
         wal.append(WalRecord::heap_insert(PageId(1), 0, vec![0xAB], TxnId(52)).unwrap())
             .unwrap();
         wal.flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 
@@ -784,6 +793,7 @@ fn test_noop_clog_yields_empty_att_even_with_inflight_txns() {
                 .unwrap();
         }
         wal.flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         mem::forget(engine); // kill -9
     }
 

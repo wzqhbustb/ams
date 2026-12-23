@@ -154,6 +154,7 @@ fn create_index_survives_crash() {
         tids = insert_rows(&engine, ROWS);
         engine.create_index(None, "t", "k").unwrap();
         engine.storage().wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9: no checkpoint, no shutdown
     }
 
@@ -197,6 +198,7 @@ fn crash_after_build_before_catalog_is_clean() {
             .unwrap();
         meta_page = index.meta_page();
         engine.storage().wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9 before any catalog row exists
     }
 
@@ -524,12 +526,14 @@ fn dropped_table_allows_btree_index_recreation_and_reopen() {
     engine.create_index(None, "t", "k").unwrap();
     engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     engine.create_table(None, "t", &schema()).unwrap();
     engine.create_index(None, "t", "k").unwrap();
     engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     engine.create_table(None, "t", &schema()).unwrap();

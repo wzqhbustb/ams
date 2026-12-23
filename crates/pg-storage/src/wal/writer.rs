@@ -126,7 +126,7 @@ impl WalWriter {
         config: &StorageConfig,
         start_lsn: Lsn,
     ) -> Result<Self> {
-        if !start_lsn.is_valid() || start_lsn.0 % LSN_ALIGNMENT != 0 {
+        if !start_lsn.is_valid() || !start_lsn.0.is_multiple_of(LSN_ALIGNMENT) {
             return Err(StorageError::InvalidConfig(format!(
                 "invalid WAL start LSN {start_lsn}"
             )));
@@ -307,7 +307,7 @@ impl WalWriter {
     ///   current clock (i.e. it was never reserved);
     /// - the record's encoded size does not match `reserved_size`.
     pub fn append_at(&self, mut record: WalRecord, lsn: Lsn, reserved_size: u64) -> Result<Lsn> {
-        if !lsn.is_valid() || lsn.0 % LSN_ALIGNMENT != 0 {
+        if !lsn.is_valid() || !lsn.0.is_multiple_of(LSN_ALIGNMENT) {
             return Err(StorageError::InvalidConfig(format!(
                 "append_at LSN {lsn} is invalid or unaligned"
             )));

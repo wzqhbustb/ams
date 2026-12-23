@@ -128,6 +128,7 @@ fn bfs_and_dfs_are_deterministic_across_reopen() {
         ]
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_bfs_shape(&engine);
@@ -330,6 +331,7 @@ fn undirected_traversal_treats_every_direction_as_bidirectional() {
     assert!(plan.contains("direction=BOTH"), "{plan}");
     assert!(plan.contains("requested_direction=OUT"), "{plan}");
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     let (_, result) = rows(
@@ -468,6 +470,7 @@ fn duplicate_adjacency_and_toast_properties_preserve_order_and_budgets() {
         ));
     }
     engine.shutdown();
+    drop(engine);
 }
 
 #[test]

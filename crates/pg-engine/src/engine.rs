@@ -1430,6 +1430,14 @@ impl Engine {
     /// See the module docs for the assembly order and the redo-handler /
     /// CLOG wiring.
     ///
+    /// The returned engine holds an exclusive kernel file lock on
+    /// `{data_dir}/lock` until it is dropped. A second open of the same live
+    /// directory fails in this or another process. The lock file is diagnostic
+    /// and is never deleted; process death releases the lock without manual
+    /// cleanup. [`shutdown`](Self::shutdown) stops background workers but does
+    /// not release the lock, so drop the old engine before reopening in one
+    /// process.
+    ///
     /// # Panics
     ///
     /// Panics if `config.clog_buffer_frames` is outside [4, 1024]
@@ -11883,6 +11891,7 @@ mod tests {
         drop(guard);
         engine.checkpoint().unwrap();
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(
@@ -11933,6 +11942,7 @@ mod tests {
         drop(guard);
         engine.checkpoint().unwrap();
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(engine.catalog.type_by_oid(JSONB_OID).is_none());
@@ -11977,6 +11987,7 @@ mod tests {
         assert!(engine.indexes().is_empty());
         assert!(engine.hnsw_handles.lock().is_empty());
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(matches!(
@@ -12018,6 +12029,7 @@ mod tests {
         assert!(engine.indexes().is_empty());
         assert!(engine.hnsw_handles.lock().is_empty());
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(matches!(
@@ -12075,6 +12087,7 @@ mod tests {
             leaked(&engine)
         );
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(
@@ -12289,6 +12302,7 @@ mod tests {
             "the page list must be durable by the time the commit returns"
         );
         assert!(freelist(&engine).is_empty());
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
 
         let engine = open(tmp.path());
@@ -12459,6 +12473,7 @@ mod tests {
         assert!(engine.indexes().is_empty());
         assert!(engine.hnsw_handles.lock().is_empty());
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(matches!(
@@ -12500,6 +12515,7 @@ mod tests {
             Err(EngineError::TableExists(_))
         ));
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert_eq!(engine.scan("t", None).unwrap().len(), 1);
@@ -12516,6 +12532,7 @@ mod tests {
         assert!(engine.indexes().is_empty());
         assert!(engine.hnsw_handles.lock().is_empty());
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(engine.indexes().is_empty());
@@ -12555,6 +12572,7 @@ mod tests {
             Err(EngineError::GraphNotFound(_))
         ));
         engine.shutdown();
+        drop(engine);
 
         // The committed DROP survives the reopen: only with its catalog
         // marker would the graph be gone here rather than back as a live
@@ -12609,6 +12627,7 @@ mod tests {
             )
             .unwrap();
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         engine.exec(None, "CREATE TABLE t (id SERIAL)").unwrap();
@@ -13035,6 +13054,7 @@ mod tests {
         assert_eq!(caught_up.wal_lag_records, 0);
         assert_eq!(caught_up.wal_lag_bytes, 0);
         engine.shutdown();
+        drop(engine);
     }
 
     #[test]
@@ -13068,6 +13088,7 @@ mod tests {
                 if matches!(&rows[0][0], Some(Datum::Text(plan)) if plan.contains("stale_index=true"))
         ));
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         let result = engine
@@ -13075,6 +13096,7 @@ mod tests {
             .unwrap();
         assert!(matches!(result, QueryResult::Rows { rows, .. } if rows.len() == 1));
         engine.shutdown();
+        drop(engine);
     }
 
     #[test]
@@ -13129,6 +13151,7 @@ mod tests {
         let before = engine.indexes()[0].inverted.as_ref().unwrap().watermark;
         assert!(before.consumed_lsn >= before.durable_applied_lsn);
         engine.shutdown();
+        drop(engine);
 
         let engine = Engine::open(tmp.path(), config).unwrap();
         engine
@@ -13140,6 +13163,7 @@ mod tests {
             ExecutionPath::IndexLookup
         );
         engine.shutdown();
+        drop(engine);
     }
 
     #[test]
@@ -13178,6 +13202,7 @@ mod tests {
             previous = current;
         }
         engine.shutdown();
+        drop(engine);
 
         let engine = Engine::open(tmp.path(), config).unwrap();
         let recovered = engine.indexes()[0].inverted.as_ref().unwrap().watermark;
@@ -13271,6 +13296,7 @@ mod tests {
         };
         assert_eq!(query_ids(&engine), vec![1, 2]);
         engine.shutdown();
+        drop(engine);
         let mut config = EngineConfig::new(tmp.path());
         config.allow_stale_inverted = true;
         let engine = Engine::open(tmp.path(), config).unwrap();
@@ -13435,6 +13461,7 @@ mod tests {
         assert_eq!(handle.lock().seal_attempts_for_test(), attempts_before + 1);
         assert_eq!(handle.lock().active_segment_count(), 3);
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         let handle = engine.inverted_handle(index_oid).unwrap();
@@ -13449,6 +13476,7 @@ mod tests {
         assert_eq!(handle.lock().seal_attempts_for_test(), 1);
         assert_eq!(handle.lock().active_segment_count(), 3);
         engine.shutdown();
+        drop(engine);
     }
 
     #[test]
@@ -13557,6 +13585,7 @@ mod tests {
         std::fs::create_dir_all(old_dir.join("segments")).unwrap();
         std::fs::write(old_dir.join("segments").join("orphan.tmp"), b"orphan").unwrap();
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(!old_dir.exists());
@@ -13624,6 +13653,7 @@ mod tests {
         assert!(query_ids(&engine, "unique1").is_empty());
         assert!(query_ids(&engine, "unique2").is_empty());
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert_eq!(query_ids(&engine, "shared"), vec![1, 3, 4]);
@@ -13644,6 +13674,7 @@ mod tests {
             ExecutionPath::IndexLookup
         );
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert_eq!(query_ids(&engine, "shared"), vec![1, 3, 4, 5]);
@@ -13782,6 +13813,7 @@ mod tests {
             ExecutionPath::IndexLookup
         );
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert_eq!(query_count(&engine), 5);
@@ -14013,6 +14045,7 @@ mod tests {
             Vec::<i64>::new()
         );
         engine.shutdown();
+        drop(engine);
 
         let mut config = EngineConfig::new(tmp.path());
         config.allow_stale_inverted = true;
@@ -14037,6 +14070,7 @@ mod tests {
             ExecutionPath::IndexLookup
         );
         engine.shutdown();
+        drop(engine);
     }
 
     #[test]
@@ -14053,6 +14087,7 @@ mod tests {
             )
             .unwrap();
         engine.shutdown();
+        drop(engine);
 
         config.inverted_analyzer = pg_am_inverted::AnalyzerConfig::chinese();
         let Err(error) = Engine::open(tmp.path(), config) else {
@@ -14082,6 +14117,7 @@ mod tests {
                 analyzer.clone(),
             );
             engine.shutdown();
+            drop(engine);
 
             let engine = Engine::open(tmp.path(), config).unwrap();
             let entries = engine.indexes();
@@ -14090,6 +14126,7 @@ mod tests {
             assert_eq!(metadata.analyzer, analyzer);
             assert_eq!(metadata.watermark.consumed_lsn, Lsn(128));
             engine.shutdown();
+            drop(engine);
         }
     }
 
@@ -14129,6 +14166,7 @@ mod tests {
         let engine = open(tmp.path());
         delete_am_row_for_test(&engine, INVERTED_AM_OID);
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         assert!(engine
@@ -14149,6 +14187,7 @@ mod tests {
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         let entries = engine.indexes();
@@ -14171,6 +14210,7 @@ mod tests {
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         let entry = engine.table_entry("t").unwrap();
@@ -14202,6 +14242,7 @@ mod tests {
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         engine.shutdown();
+        drop(engine);
 
         let Err(error) = Engine::open(tmp.path(), EngineConfig::new(tmp.path())) else {
             panic!("missing segment metadata must not be replaced with defaults")
@@ -14229,6 +14270,7 @@ mod tests {
         metadata.analyzer.config_hash = [1; 32];
         std::fs::write(path, metadata.encode().unwrap()).unwrap();
         engine.shutdown();
+        drop(engine);
 
         let Err(error) = Engine::open(tmp.path(), EngineConfig::new(tmp.path())) else {
             panic!("a nonzero but wrong analyzer hash must be rejected")
@@ -14251,6 +14293,7 @@ mod tests {
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         delete_am_row_for_test(&engine, INVERTED_AM_OID);
         engine.shutdown();
+        drop(engine);
 
         let Err(error) = Engine::open(tmp.path(), EngineConfig::new(tmp.path())) else {
             panic!("missing pg_am row must reject the inverted index")
@@ -14269,6 +14312,7 @@ mod tests {
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
         rename_am_for_test(&engine, INVERTED_AM_OID, "btree___");
         engine.shutdown();
+        drop(engine);
 
         let Err(error) = Engine::open(tmp.path(), EngineConfig::new(tmp.path())) else {
             panic!("the inverted OID with a B+Tree name must be rejected")
@@ -14285,6 +14329,7 @@ mod tests {
         let index_oid = engine.indexes()[0].index_oid;
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         engine.shutdown();
+        drop(engine);
 
         let Err(error) = Engine::open(tmp.path(), EngineConfig::new(tmp.path())) else {
             panic!("INT4 inverted index must fail during registry rebuild")
@@ -14308,6 +14353,7 @@ mod tests {
         set_index_am_for_test(&engine, index_oid, INVERTED_AM_OID);
         write_inverted_metadata_for_test(tmp.path(), index_oid, Lsn(128));
         engine.shutdown();
+        drop(engine);
 
         let engine = open(tmp.path());
         engine

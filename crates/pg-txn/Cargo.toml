@@ -32,6 +32,9 @@ serde = { version = "1", features = ["derive"] }
 smallvec = "1"
 
 [dev-dependencies]
+# Enable the crash-only directory-lock release method in integration tests.
+pg-storage = { path = "../pg-storage", features = ["test-harness"] }
+
 tempfile = "3"
 
 # Snapshot.xip construction in integration tests

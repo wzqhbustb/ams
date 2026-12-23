@@ -219,6 +219,7 @@ fn crash_recovery_uncommitted_hot_update_old_version_visible() {
         // transaction still in flight — no commit, no abort record.
         engine.checkpoint().unwrap();
         std::mem::forget(txn);
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 

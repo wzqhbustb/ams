@@ -533,6 +533,7 @@ fn gc_reclaims_graph_items_and_toast_without_reviving_edges() {
         vec![3, 4]
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 1, 64);
     assert_eq!(
@@ -788,6 +789,7 @@ fn gc_joint_multi_am_snapshot_toast_empty_tokens_and_reuse() {
     assert_state(&engine, false);
     // Simulate a process crash: redo must recover every AM without first
     // taking a clean checkpoint.
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path(), 1, 64);
@@ -818,6 +820,7 @@ fn gc_joint_multi_am_snapshot_toast_empty_tokens_and_reuse() {
     engine.gc_once().unwrap();
     assert_state(&engine, true);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 1, 64);
     assert_state(&engine, true);
@@ -1521,6 +1524,7 @@ fn gc_merges_empty_btree_leaves_and_recovers() {
     engine.gc_once().unwrap();
     engine.validate_index("t", "payload").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     engine.validate_index("t", "payload").unwrap();
@@ -1619,6 +1623,7 @@ fn drop_forgets_the_relation_gc_state() {
     engine.gc_once().unwrap();
     assert!(engine.gc_failed_relations().is_empty());
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     assert!(matches!(
@@ -1680,6 +1685,7 @@ fn heap_generation_survives_reopen_and_tracks_structural_changes() {
     let reclaimed = engine.heap().relation_generation(oid);
     assert!(reclaimed > extended, "unlink/free must advance it");
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     assert_eq!(engine.heap().relation_generation(oid), reclaimed);
@@ -1828,6 +1834,7 @@ fn gc_heap_unlink_survives_a_crash_at_every_stop() {
                 if checkpoint {
                     engine.storage().trigger_checkpoint().unwrap();
                 }
+                engine.release_data_dir_lock_for_test();
                 std::mem::forget(engine);
                 (pages_before, generation_before)
             };
@@ -1911,6 +1918,7 @@ fn gc_heap_unlink_survives_a_crash_at_every_stop() {
                 "{label}: each released page costs exactly two advances"
             );
             engine.shutdown();
+            drop(engine);
 
             let engine = open(tmp.path(), 64, 1024 * 1024);
             assert_eq!(
@@ -2047,6 +2055,7 @@ fn gc_merges_keep_the_index_searchable_when_whole_internal_pages_drain() {
     );
 
     engine.shutdown();
+    drop(engine);
     let engine = open(tmp.path(), 64, 1024 * 1024);
     engine.validate_index("t", "k").unwrap();
     for i in survivors {
@@ -2113,6 +2122,7 @@ fn drop_graph_frees_toast_pages() {
         "the new graph must draw its pages from the reclaimed ones"
     );
     engine.shutdown();
+    drop(engine);
 
     // Recovery rebuilds exactly the same freelist: no page lost, none twice.
     let engine = open(tmp.path(), 64, 1024 * 1024);
@@ -2169,6 +2179,7 @@ fn heap_generation_survives_a_checkpoint() {
     assert_eq!(engine.heap().relation_generation(oid), reclaimed);
     engine.checkpoint().unwrap();
     engine.shutdown();
+    drop(engine);
     let engine = open(tmp.path(), 64, 1024 * 1024);
     let redo_start = engine.storage().recovered_redo_start();
     assert!(
@@ -2256,6 +2267,7 @@ fn drop_table_frees_index_pages() {
         "index pages must return to the allocator: {before} -> {freed}"
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     assert!(freelist_len(&engine) >= freed);

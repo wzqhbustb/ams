@@ -47,7 +47,6 @@ fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
 }
 
 fn reopen(dir: &std::path::Path) -> Engine {
-    let _ = std::fs::remove_file(dir.join("lock"));
     Engine::open(dir, EngineConfig::new(dir)).unwrap()
 }
 
@@ -68,6 +67,7 @@ fn vacuum_tombstones_crash_residue_node_and_reclaims_orphan_entry() {
             .exec(Some(&txn), "INSERT INTO t VALUES (1, [1.0, 2.0, 3.0])")
             .unwrap();
         std::mem::forget(txn); // never committed, never aborted
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill: no checkpoint, no clean shutdown
     }
     let engine = reopen(&dir);
@@ -242,6 +242,7 @@ fn hnsw_vacuum_redirects_in_edges_and_reports() {
     assert_eq!(second.redirect.edges_redirected, 0);
     assert_eq!(second.redirect.edges_dropped, 0);
     engine.shutdown();
+    drop(engine);
 }
 
 /// `hnsw_vacuum` on a table without an HNSW index fails loudly.

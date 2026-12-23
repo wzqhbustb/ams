@@ -120,7 +120,7 @@ impl BtreePage {
             header.pd_special as usize,
         );
         if lower < PAGE_HEADER_SIZE
-            || (lower - PAGE_HEADER_SIZE) % LINE_POINTER_SIZE != 0
+            || !(lower - PAGE_HEADER_SIZE).is_multiple_of(LINE_POINTER_SIZE)
             || lower > upper
             || upper > special
             || special != PAGE_SIZE - BTREE_SPECIAL_SIZE

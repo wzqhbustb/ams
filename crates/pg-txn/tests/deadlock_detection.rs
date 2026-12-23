@@ -685,7 +685,7 @@ fn test_detector_churn_soak() {
                 }
                 // Random roll-forward/back; locks always released (engine
                 // order: durable end first, then the 2PL release).
-                if rng.next() % 2 == 0 {
+                if rng.next().is_multiple_of(2) {
                     mgr.commit_txn(x).unwrap();
                 } else {
                     mgr.abort_txn(x).unwrap();

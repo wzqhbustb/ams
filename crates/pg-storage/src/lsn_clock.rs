@@ -24,7 +24,7 @@ impl LsnClock {
             "LsnClock start must be a valid (non-zero) LSN"
         );
         assert!(
-            start.0 % LSN_ALIGNMENT == 0,
+            start.0.is_multiple_of(LSN_ALIGNMENT),
             "LsnClock start must be aligned to {LSN_ALIGNMENT}"
         );
         Self {
@@ -43,7 +43,7 @@ impl LsnClock {
     pub(crate) fn next(&self, record_size: u64) -> Lsn {
         assert!(record_size > 0, "record_size must be > 0");
         assert!(
-            record_size % LSN_ALIGNMENT == 0,
+            record_size.is_multiple_of(LSN_ALIGNMENT),
             "record_size must be a multiple of {LSN_ALIGNMENT}"
         );
         // The clock only protects a single counter. The WAL writer relies on
@@ -69,7 +69,7 @@ impl LsnClock {
     pub fn reserve(&self, record_size: u64) -> Lsn {
         assert!(record_size > 0, "record_size must be > 0");
         assert!(
-            record_size % LSN_ALIGNMENT == 0,
+            record_size.is_multiple_of(LSN_ALIGNMENT),
             "record_size must be a multiple of {LSN_ALIGNMENT}"
         );
         let lsn = self.next.fetch_add(record_size, Ordering::Relaxed);

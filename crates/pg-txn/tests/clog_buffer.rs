@@ -352,6 +352,7 @@ fn txn_redo_rebuilds_disk_clog_after_crash() {
 
         // "Crash": no shutdown, no checkpoint — the CLOG bits exist only in
         // memory and are lost; durability rests on the WAL alone.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -382,6 +383,7 @@ fn txn_redo_rebuilds_disk_clog_after_crash() {
         // WAL, so session 3 can only succeed via the segment files.
         engine.trigger_checkpoint().unwrap();
         engine.shutdown();
+        drop(engine);
     }
 
     // --- Session 3: states come back from the segment files. ---

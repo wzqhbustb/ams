@@ -48,6 +48,7 @@ fn sidecar_map_put_get_remove_roundtrip() {
     assert_eq!(engine.hnsw_map_get(oid, 42).unwrap(), None);
 
     engine.shutdown();
+    drop(engine);
 }
 
 #[test]
@@ -63,6 +64,7 @@ fn sidecar_map_survives_reopen() {
         };
         engine.hnsw_map_put(oid, 7, tid).unwrap();
         engine.shutdown();
+        drop(engine);
         (oid, meta)
     };
     let engine = Engine::open(&dir, EngineConfig::new(&dir)).unwrap();
@@ -72,6 +74,7 @@ fn sidecar_map_survives_reopen() {
     };
     assert_eq!(engine.hnsw_map_get(oid, 7).unwrap(), Some(tid));
     engine.shutdown();
+    drop(engine);
 }
 
 #[test]

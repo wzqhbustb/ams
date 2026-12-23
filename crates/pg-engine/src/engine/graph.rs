@@ -1618,7 +1618,7 @@ fn graph_item_ids_from_tuple(bytes: &[u8]) -> Result<GraphItemIds> {
         ));
     }
     let data = header.t_hoff as usize;
-    if data < TUPLE_HEADER_SIZE || data % 8 != 0 {
+    if data < TUPLE_HEADER_SIZE || !data.is_multiple_of(8) {
         return Err(EngineError::Corrupted(format!(
             "GraphItem has invalid t_hoff {data}"
         )));

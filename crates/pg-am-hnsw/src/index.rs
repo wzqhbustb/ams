@@ -2034,6 +2034,7 @@ mod tests {
             engine.buffer_pool().flush(node_page_id).unwrap();
             engine.buffer_pool().flush(index.dir_head()).unwrap();
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // crash: no checkpoint, no MetaUpdate
             index.meta_page_id()
         };
@@ -2219,6 +2220,7 @@ mod tests {
             engine.buffer_pool().flush(node_page_id).unwrap();
             engine.buffer_pool().flush(index.dir_head()).unwrap();
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine);
             index.meta_page_id()
         };
@@ -2304,6 +2306,7 @@ mod tests {
             engine.buffer_pool().flush(node_page_id).unwrap();
             engine.buffer_pool().flush(index.dir_head()).unwrap();
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // crash: no checkpoint, no MetaUpdate
             index.meta_page_id()
         };
@@ -2447,6 +2450,7 @@ mod tests {
             engine.buffer_pool().flush(node_page_id).unwrap();
             engine.buffer_pool().flush(index.dir_head()).unwrap();
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine);
             index.meta_page_id()
         };
@@ -3021,6 +3025,7 @@ mod tests {
                     .unwrap();
             }
             let meta = index.meta_page_id();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // crash: no checkpoint
             meta
         };
@@ -3378,6 +3383,7 @@ mod tests {
                 pg_storage::page::set_page_pd_lsn(page, lsn);
             }
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // crash: no checkpoint
             index.meta_page_id()
         };

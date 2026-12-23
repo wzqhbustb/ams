@@ -123,7 +123,7 @@ fn vector_at(seed: u64, seq: u64) -> Vec<f32> {
 
 /// Selection alternates by seed parity (Heuristic on even, Simple on odd).
 fn selection_of(seed: u64) -> NeighborSelection {
-    if seed % 2 == 0 {
+    if seed.is_multiple_of(2) {
         NeighborSelection::Heuristic
     } else {
         NeighborSelection::Simple
@@ -169,9 +169,8 @@ fn m5_hnsw_crash_child_entry() {
 
 /// Never returns: the workload runs, then the child sleeps until the
 /// parent's SIGKILL. The engine and index MUST stay in scope until the
-/// kill — returning early would drop them, and `DataDirLock::drop` would
-/// remove the lock file (and any orderly teardown would soften the
-/// "crash of a live engine" shape this harness exists to exercise).
+/// kill — returning early would drop them, and any orderly teardown would
+/// soften the "crash of a live engine" shape this harness exists to exercise.
 fn run_child(data_dir: &Path, seed: u64) -> ! {
     let engine = Engine::open(data_dir, EngineConfig::new(data_dir)).unwrap();
     fs::write(data_dir.join(ENGINE_READY_MARKER), b"").unwrap();
@@ -396,12 +395,11 @@ fn m5_hnsw_crash_rounds() {
         // documented operator action before reopening (m2b precedent). The
         // lock's PRESENCE is itself the pin that we killed a live engine:
         // the child keeps the engine in scope until the kill (the
-        // `run_child` `-> !` contract), so `DataDirLock::drop` never runs.
+        // `run_child` `-> !` contract), so the engine's destructor never runs.
         assert!(
             data_dir.join("lock").exists(),
             "round {round}: lock file missing after SIGKILL — the child's engine was already dropped (the kill hit a torn-down process, not a live engine)"
         );
-        let _ = std::fs::remove_file(data_dir.join("lock"));
 
         verify_round(round, &data_dir);
     }

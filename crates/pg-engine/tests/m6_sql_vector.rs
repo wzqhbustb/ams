@@ -28,6 +28,7 @@ fn vector_column_create_insert_readback() {
         ]
     );
     engine.shutdown();
+    drop(engine);
 }
 
 #[test]
@@ -58,6 +59,7 @@ fn vector_sql_negative_matrix() {
     // an empty vector is legal syntactically but dim-mismatched
     assert!(engine.exec(None, "INSERT INTO t VALUES (1, [])").is_err());
     engine.shutdown();
+    drop(engine);
 }
 
 /// `VECTOR` without a parenthesized dim stays a plain identifier (a column
@@ -71,6 +73,7 @@ fn vector_bare_ident_stays_legal() {
     let rows = engine.scan("t", None).unwrap();
     assert_eq!(rows[0].1, vec![Some(Datum::Int4(7))]);
     engine.shutdown();
+    drop(engine);
 }
 
 /// The type maps to ColumnType::Vector at the catalog boundary — proven by

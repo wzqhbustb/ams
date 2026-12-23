@@ -446,7 +446,6 @@ fn m6_crash_rounds() {
             data_dir.join("lock").exists(),
             "round {round}: lock file missing after SIGKILL — the child's engine was already dropped (not a live-engine kill)"
         );
-        let _ = std::fs::remove_file(data_dir.join("lock"));
 
         let reopen_started = Instant::now();
         let (engine, oid) = reopen(&data_dir);

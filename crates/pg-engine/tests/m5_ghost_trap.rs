@@ -152,8 +152,8 @@ fn replay_window(crash_after: usize) -> (Vec<usize>, pg_am_hnsw::AuditReport, u6
     );
 
     std::mem::forget(index);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
-    let _ = std::fs::remove_file(dir.join("lock"));
 
     let engine = Engine::open(&dir, EngineConfig::new(&dir)).unwrap();
     let meta = engine

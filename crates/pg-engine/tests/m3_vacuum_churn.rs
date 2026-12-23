@@ -226,6 +226,7 @@ fn crash_in_window_1(engine: Engine) {
         }
     }
     engine.storage().wal_writer().flush().unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // kill -9: no HeapCleanup, no PageFree
 }
 
@@ -248,6 +249,7 @@ fn crash_with_inflight_inserts(engine: Engine, next_key: &mut i32, batch: i32) {
     }
     engine.storage().wal_writer().flush().unwrap();
     std::mem::forget(txn);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // kill -9 with the batch in flight
 }
 

@@ -235,6 +235,7 @@ fn hnsw_insert_survives_a_checkpointless_crash() {
         }
         assert_eq!(index.hwm(), 5);
         assert_eq!(index.entry_point(), reference_entry_point(5));
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash: no checkpoint
         (oid, meta_page)
     };
@@ -311,6 +312,7 @@ fn hnsw_search_is_bitwise_stable_across_a_crash() {
             assert_eq!(hits[0].1, 0.0, "L2 self-distance");
             before.push(bits(&hits));
         }
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash: no checkpoint
         (meta_page, before)
     };

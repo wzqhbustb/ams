@@ -613,7 +613,7 @@ pub fn decode_tuple(
         }
     }
     let t_hoff = header.t_hoff as usize;
-    if t_hoff < TUPLE_HEADER_SIZE || t_hoff > bytes.len() || t_hoff % 8 != 0 {
+    if t_hoff < TUPLE_HEADER_SIZE || t_hoff > bytes.len() || !t_hoff.is_multiple_of(8) {
         return Err(HeapError::Corrupted(format!(
             "t_hoff {t_hoff} out of range or not 8-byte aligned (tuple is {} bytes)",
             bytes.len()

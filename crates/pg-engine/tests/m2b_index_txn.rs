@@ -245,6 +245,7 @@ fn crash_mid_delete_compensates_index_entry() {
         // kill -9 with the transaction in flight: forget the handle
         // WITHOUT aborting, then abandon the engine mid-transaction.
         std::mem::forget(txn);
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -263,6 +264,7 @@ fn crash_mid_delete_compensates_index_entry() {
     // Idempotency: crash again right after recovery (compensation records
     // may be unsynced) and re-verify — a second run must not duplicate the
     // entry or lose it.
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let engine = open(tmp.path());
     assert_eq!(scan_count(&engine), 1);
@@ -293,6 +295,7 @@ fn crash_mid_update_compensates_index_entry() {
             .unwrap();
         engine.checkpoint().unwrap();
         std::mem::forget(txn);
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -374,6 +377,7 @@ fn crash_loser_delete_before_redo_start_compensated() {
 
         // kill -9 with the transaction in flight.
         std::mem::forget(txn);
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 

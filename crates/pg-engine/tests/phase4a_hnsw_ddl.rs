@@ -80,6 +80,7 @@ fn sql_hnsw_ddl_rejects_duplicate_names_across_tables_and_reopen() {
         .unwrap_err();
     assert!(matches!(err, EngineError::IndexExists(name) if name == "shared_name"));
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     let err = engine
@@ -238,6 +239,7 @@ fn dropped_table_names_can_be_reused_after_reopen() {
     let engine = open(tmp.path());
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
+    drop(engine);
 
     // The open-time catalog still contains the pre-DROP version. Name
     // validation must trust the fresh MVCC read for user relations.
@@ -245,10 +247,12 @@ fn dropped_table_names_can_be_reused_after_reopen() {
     engine.drop_table(None, "d").unwrap();
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     engine.drop_table(None, "d").unwrap();
     engine.shutdown();
+    drop(engine);
     let engine = open(tmp.path());
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
@@ -267,6 +271,7 @@ fn dropped_table_frees_hnsw_index_name_for_reuse_and_reopen() {
         .unwrap();
     engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     create_vector_table(&engine, "t");
@@ -278,6 +283,7 @@ fn dropped_table_frees_hnsw_index_name_for_reuse_and_reopen() {
         .unwrap();
     engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     create_vector_table(&engine, "t");
