@@ -543,6 +543,13 @@ pub struct IndexEntry {
     /// relpages row; M6 Stage C). `None` for B+Tree indexes and for M5-shape
     /// HNSW registrations (`last == first`).
     pub map_page: Option<PageId>,
+    /// Transaction that created the index's catalog row. Read-path planning
+    /// uses it to keep pre-creation snapshots off the index.
+    pub created_xid: TxnId,
+    /// Command id of the statement that created the index; 0 once loaded
+    /// from the catalog. Together with `created_xid` it keeps the creating
+    /// transaction's own earlier snapshots off the index as well.
+    pub created_cid: u32,
 }
 
 /// The outcome of one [`Engine::vacuum`] pass (M3 Stage D).
@@ -959,6 +966,12 @@ impl TxnHandle<'_> {
     /// A copy of the transaction's SI snapshot (M6 Stage D review P2 — the
     /// visibility-filtered ANN path takes the caller's snapshot; this
     /// accessor lets a transaction supply its own).
+    ///
+    /// The copy carries the command counter of the moment it is taken, so it
+    /// does not see the writes of the statement that ran at that same command
+    /// id (or of any later one). Call [`Self::advance_curcid`] first when the
+    /// direct read APIs must see the transaction's latest statement; SQL
+    /// execution advances the counter on its own.
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.borrow().clone()
     }
@@ -2069,6 +2082,8 @@ impl Engine {
                 key_type,
                 meta_page: relpages.first_page,
                 map_page: (relpages.last_page != relpages.first_page).then_some(relpages.last_page),
+                created_xid: relation.xmin,
+                created_cid: 0,
             });
         }
         Ok(indexes)
@@ -4597,6 +4612,8 @@ impl Engine {
                     key_type,
                     meta_page,
                     map_page: None,
+                    created_xid: snap.current_xid(),
+                    created_cid: snap.curcid(),
                 };
                 *created_index.borrow_mut() = Some(index_entry.clone());
                 if let Some(txn) = txn {
@@ -4688,6 +4705,8 @@ impl Engine {
         }
         let index_oid = self.catalog.oid_allocator().alloc();
         let pending_store = Mutex::new(None);
+        let created_xid = RefCell::new(TxnId::INVALID);
+        let created_cid = RefCell::new(0u32);
         let result = self.run_ddl_statement(
             txn,
             |snap| {
@@ -4696,6 +4715,8 @@ impl Engine {
                 let curcid = snap.curcid();
                 let (mut snap, _re_guard) = self.txn.snapshot(snap.current_xid());
                 snap.set_curcid(curcid);
+                *created_xid.borrow_mut() = snap.current_xid();
+                *created_cid.borrow_mut() = snap.curcid();
                 let col_types = column_types(&entry);
                 let rows = self.heap.scan(ScanContext {
                     rel: relation_desc(&entry, &col_types),
@@ -4768,6 +4789,8 @@ impl Engine {
                     key_type: ColumnType::Text,
                     meta_page: PageId::INVALID,
                     map_page: None,
+                    created_xid: *created_xid.borrow(),
+                    created_cid: *created_cid.borrow(),
                 };
                 if let Some(txn) = txn {
                     let mut states = self.ddl_states.lock();
@@ -4911,135 +4934,147 @@ impl Engine {
         // Multi-page catalogs remove the free-space precheck, but a row that
         // can never fit one heap page must still fail before graph allocation.
         self.ensure_hnsw_index_catalog_tuples_fit(&entry, column, &index_name, Oid(0), dim)?;
-        // M6 Stage C review P2-1 (+ round-3 P2-1): index creation does NOT
-        // backfill existing rows — non-empty tables are refused loudly. The
-        // WHOLE creation (emptiness check + graph + map + catalog rows) runs
-        // in ONE auto-commit holding the table's Exclusive lock (btree
-        // create_index's exact precedent): without this, a concurrent insert
-        // in the window between the check and the registry push would
-        // encode rows with no NodeId, permanently invisible to ANN search.
-        // The registry is published inside that lock-holding transaction.
+        // Phase E Stage 4: graph creation, populated-row backfill, map and
+        // catalog rows all run in ONE DDL transaction holding AccessExclusive.
+        // The build snapshot is re-taken after the lock wait, and the registry
+        // stays private until commit. This closes both concurrent-insert holes
+        // and the pre-creation-snapshot hole (enforced by created_xid, plus
+        // created_cid inside the creating transaction).
         let index_oid = self.catalog.oid_allocator().alloc();
         let created_index = RefCell::new(None);
         let created_hnsw_handle = RefCell::new(None);
         let result = self.run_ddl_statement(
             txn,
             |snap| {
-            let _locked = self.lock_table_entry(snap.current_xid(), table, LockMode::Exclusive)?;
-            // Re-take the snapshot AFTER the lock wait (the auto-commit
-            // snapshot predates it — btree create_index's precedent).
-            let curcid = snap.curcid();
-            let (mut snap, _re_guard) = self.txn.snapshot(snap.current_xid());
-            snap.set_curcid(curcid);
-            if !self.scan_inner(&snap, table, None)?.is_empty() {
-                return Err(EngineError::InvalidArgument(format!(
-                    "create_hnsw_index_on: table {table:?} is not empty (M6 creates indexes on empty tables only — no backfill)"
-                )));
-            }
-            let index = pg_am_hnsw::index::create_with_observer(
-                self.storage.buffer_pool(),
-                self.storage.wal_writer(),
-                params,
-                dim,
-                metric,
-                selection,
-                rng_seed,
-                |event| self.observe_hnsw_create(event),
-            )?;
-            let meta_page = index.meta_page_id();
-            let map = pg_am_btree::BTreeIndex::create(
-                std::sync::Arc::clone(self.storage.buffer_pool()),
-                std::sync::Arc::clone(self.storage.wal_writer()),
-                self.catalog.oid_allocator().alloc(),
-                ColumnType::Int8,
-            )?;
-            let map_page = map.meta_page();
-            if self.ddl_probe_hit(phase_e::DdlProbeMark::HnswMapAllocated) {
-                return Err(EngineError::Unsupported("DDL crash probe".to_string()));
-            }
-            self.record_ddl_create(
-                snap.current_xid(),
-                index_oid,
-                index_oid,
-                ddl_manifest::DdlObjectKind::Hnsw,
-                meta_page,
-            )?;
-            let map_pages = map.relation_pages()?;
-            self.record_ddl_pages(snap.current_xid(), index_oid, &map_pages)?;
-            self.create_hnsw_index_catalog_rows(
-                &snap,
-                &entry,
-                column,
-                &index_name,
-                index_oid,
-                meta_page,
-                map_page,
-                dim,
-            )?;
-            // Registry push + handle cache INSIDE the lock-holding
-            // transaction (round-4 P3-C): pushing outside left a residual
-            // window where a concurrent INSERT wrote rows with no NodeId,
-            // permanently invisible to ANN search. `meta_page` is captured
-            // before the handle moves into the cache.
-            let meta_page = index.meta_page_id();
-            let index_entry = IndexEntry {
-                name: index_name.clone(),
-                kind: AmKind::Hnsw,
-                inverted: None,
-                index_oid,
-                table_oid: entry.oid,
-                column: column.to_string(),
-                key_type: ColumnType::Vector(u32::from(dim)),
-                meta_page,
-                map_page: Some(map_page),
-            };
-            *created_index.borrow_mut() = Some(index_entry.clone());
-            if let Some(txn) = txn {
-                let mut states = self.ddl_states.lock();
-                let state = states
-                    .get_mut(&txn.xid())
-                    .expect("DDL transaction state exists");
-                state.created_hnsw_handles.insert(index_oid, Arc::new(index));
-                state.created_indexes.insert(
-                    index_oid,
-                    ddl_txn::DdlObject {
-                        name: index_name.clone(),
-                        value: index_entry,
-                    },
-                );
-            } else {
-                *created_hnsw_handle.borrow_mut() = Some(Arc::new(index));
-            }
-            Ok(meta_page)
-        }, || {
-            if txn.is_none() {
-                let handle = created_hnsw_handle
-                    .borrow()
-                    .clone()
-                    .expect("successful CREATE HNSW INDEX installs a handle");
-                self.hnsw_handles.lock().insert(index_oid, handle);
-                let index_entry = created_index
-                    .borrow()
-                    .clone()
-                    .expect("successful CREATE HNSW INDEX installs metadata");
-                self.indexes.write().push(index_entry);
-            }
-            Ok(())
-        }, |_| {
-            self.hnsw_handles.lock().remove(&index_oid);
-            self.indexes
-                .write()
-                .retain(|index| index.index_oid != index_oid);
-            if let Some(txn) = txn {
-                self.mark_ddl_dropped_oid(txn.xid(), index_oid);
-                self.drop_cleanup.release_relation(&self.storage, index_oid, "DDL rollback");
-                let mut states = self.ddl_states.lock();
-                if let Some(state) = states.get_mut(&txn.xid()) {
-                    state.created_indexes.remove(&index_oid);
-                    state.created_hnsw_handles.remove(&index_oid);
+                let _locked =
+                    self.lock_table_entry(snap.current_xid(), table, LockMode::AccessExclusive)?;
+                // Re-take the snapshot AFTER the lock wait (the auto-commit
+                // snapshot predates it — btree create_index's precedent).
+                let curcid = snap.curcid();
+                let (mut snap, _re_guard) = self.txn.snapshot(snap.current_xid());
+                snap.set_curcid(curcid);
+                // TIDs only: the backfill re-reads each row by TID, so decoding
+                // every attribute here would hold the whole table's detoasted
+                // values for nothing.
+                let backfill_rows = self.heap.scan_tids(ScanContext {
+                    rel: relation_desc(&entry, &column_types(&entry)),
+                    snapshot: &snap,
+                    clog: self.clog.as_ref(),
+                })?;
+                let index = pg_am_hnsw::index::create_with_observer(
+                    self.storage.buffer_pool(),
+                    self.storage.wal_writer(),
+                    params,
+                    dim,
+                    metric,
+                    selection,
+                    rng_seed,
+                    |event| self.observe_hnsw_create(event),
+                )?;
+                let meta_page = index.meta_page_id();
+                let map = pg_am_btree::BTreeIndex::create(
+                    std::sync::Arc::clone(self.storage.buffer_pool()),
+                    std::sync::Arc::clone(self.storage.wal_writer()),
+                    self.catalog.oid_allocator().alloc(),
+                    ColumnType::Int8,
+                )?;
+                let map_page = map.meta_page();
+                if self.ddl_probe_hit(phase_e::DdlProbeMark::HnswMapAllocated) {
+                    return Err(EngineError::Unsupported("DDL crash probe".to_string()));
                 }
-            }
-        });
+                self.record_ddl_create(
+                    snap.current_xid(),
+                    index_oid,
+                    index_oid,
+                    ddl_manifest::DdlObjectKind::Hnsw,
+                    meta_page,
+                )?;
+                let map_pages = map.relation_pages()?;
+                self.record_ddl_pages(snap.current_xid(), index_oid, &map_pages)?;
+                self.create_hnsw_index_catalog_rows(
+                    &snap,
+                    &entry,
+                    column,
+                    &index_name,
+                    index_oid,
+                    meta_page,
+                    map_page,
+                    dim,
+                )?;
+                // Registry push + handle cache INSIDE the lock-holding
+                // transaction (round-4 P3-C): pushing outside left a residual
+                // window where a concurrent INSERT wrote rows with no NodeId,
+                // permanently invisible to ANN search. `meta_page` is captured
+                // before the handle moves into the cache.
+                let meta_page = index.meta_page_id();
+                let index = Arc::new(index);
+                let index_entry = IndexEntry {
+                    name: index_name.clone(),
+                    kind: AmKind::Hnsw,
+                    inverted: None,
+                    index_oid,
+                    table_oid: entry.oid,
+                    column: column.to_string(),
+                    key_type: ColumnType::Vector(u32::from(dim)),
+                    meta_page,
+                    map_page: Some(map_page),
+                    created_xid: snap.current_xid(),
+                    created_cid: snap.curcid(),
+                };
+                *created_index.borrow_mut() = Some(index_entry.clone());
+                if let Some(txn) = txn {
+                    let mut states = self.ddl_states.lock();
+                    let state = states
+                        .get_mut(&txn.xid())
+                        .expect("DDL transaction state exists");
+                    state
+                        .created_hnsw_handles
+                        .insert(index_oid, Arc::clone(&index));
+                    state.created_indexes.insert(
+                        index_oid,
+                        ddl_txn::DdlObject {
+                            name: index_name.clone(),
+                            value: index_entry.clone(),
+                        },
+                    );
+                } else {
+                    *created_hnsw_handle.borrow_mut() = Some(Arc::clone(&index));
+                }
+                self.backfill_hnsw_rows(&snap, &entry, &index_entry, &index, backfill_rows)?;
+                Ok(meta_page)
+            },
+            || {
+                if txn.is_none() {
+                    let handle = created_hnsw_handle
+                        .borrow()
+                        .clone()
+                        .expect("successful CREATE HNSW INDEX installs a handle");
+                    self.hnsw_handles.lock().insert(index_oid, handle);
+                    let index_entry = created_index
+                        .borrow()
+                        .clone()
+                        .expect("successful CREATE HNSW INDEX installs metadata");
+                    self.indexes.write().push(index_entry);
+                }
+                Ok(())
+            },
+            |_| {
+                self.hnsw_handles.lock().remove(&index_oid);
+                self.indexes
+                    .write()
+                    .retain(|index| index.index_oid != index_oid);
+                if let Some(txn) = txn {
+                    self.mark_ddl_dropped_oid(txn.xid(), index_oid);
+                    self.drop_cleanup
+                        .release_relation(&self.storage, index_oid, "DDL rollback");
+                    let mut states = self.ddl_states.lock();
+                    if let Some(state) = states.get_mut(&txn.xid()) {
+                        state.created_indexes.remove(&index_oid);
+                        state.created_hnsw_handles.remove(&index_oid);
+                    }
+                }
+            },
+        );
         let meta_page = result?;
         self.reserve_ddl_name(txn, &index_name);
         Ok((index_oid, meta_page))
@@ -5745,6 +5780,8 @@ impl Engine {
             key_type: ColumnType::Int8,
             meta_page: map_page,
             map_page: None,
+            created_xid: idx.created_xid,
+            created_cid: idx.created_cid,
         };
         self.record_index_undo(xid, &map_entry, key, tid, IndexUndoOp::Inserted);
         Ok(())
@@ -5955,11 +5992,23 @@ impl Engine {
     ) -> Result<Vec<(Tid, f64)>> {
         let entry = self.table_entry_for_xid(snap.current_xid(), table)?;
         let col_types = column_types(&entry);
-        let (idx, _col_index) = self
+        let (idx, col_index) = self
             .indexes_of_for_xid(snap.current_xid(), &entry)
             .into_iter()
             .find(|(i, _)| matches!(i.key_type, ColumnType::Vector(_)))
             .ok_or_else(|| EngineError::IndexNotFound(format!("{table}: no HNSW index")))?;
+        if !self.index_creation_visible(&idx, snap) {
+            let expected =
+                pg_am_hnsw::index::expected_params_of(self.storage.buffer_pool(), idx.meta_page)?;
+            return self.exact_hnsw_search_visible(
+                snap,
+                table,
+                col_index,
+                expected.metric,
+                query,
+                k,
+            );
+        }
         let handle = self.hnsw_handle_for_xid(snap.current_xid(), &idx)?;
         // Loud Err (not panic) on a corrupted registration: an M5-shape or
         // hand-forged relpages row (last == first) means no sidecar map.
@@ -6038,6 +6087,45 @@ impl Engine {
             }
         }
         unreachable!("the loop returns on the last round")
+    }
+
+    /// Exact fallback for snapshots that predate the HNSW index. Their visible
+    /// row versions cannot carry this index's NodeIds, so the graph is not a
+    /// complete candidate source.
+    fn exact_hnsw_search_visible(
+        &self,
+        snap: &Snapshot,
+        table: &str,
+        column: usize,
+        metric: pg_am_hnsw::Metric,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<(Tid, f64)>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        for (tid, values) in self.scan_inner(snap, table, None)? {
+            let Some(Some(Datum::Vector(vector))) = values.get(column) else {
+                continue;
+            };
+            let distance = match metric {
+                pg_am_hnsw::Metric::L2 => pg_am_hnsw::distance::l2_squared(vector, query)?.sqrt(),
+                pg_am_hnsw::Metric::Cosine => pg_am_hnsw::distance::cosine(vector, query)?,
+                pg_am_hnsw::Metric::InnerProduct => {
+                    pg_am_hnsw::distance::negative_inner_product(vector, query)?
+                }
+            };
+            results.push((tid, distance));
+        }
+        results.sort_by(|(left_tid, left), (right_tid, right)| {
+            left.total_cmp(right).then_with(|| {
+                (left_tid.page_id.0, left_tid.slot_id)
+                    .cmp(&(right_tid.page_id.0, right_tid.slot_id))
+            })
+        });
+        results.truncate(k);
+        Ok(results)
     }
 
     /// Visibility-filtered ANN search with the M6 default policy (2k initial
@@ -7534,6 +7622,154 @@ impl Engine {
         Ok(out_tid)
     }
 
+    /// Backfill every visible non-NULL vector row in physical scan order.
+    /// Each is re-read by TID, rewritten non-HOT with its freshly allocated
+    /// NodeId, then the sidecar map and every other B+Tree index are
+    /// maintained in the same DDL transaction. NULL rows keep their original
+    /// TID. `rows` holds TIDs only, so nothing scales with the table's values
+    /// but the per-row work itself.
+    fn backfill_hnsw_rows(
+        &self,
+        snap: &Snapshot,
+        entry: &TableEntry,
+        hnsw: &IndexEntry,
+        handle: &pg_am_hnsw::HnswIndex,
+        rows: Vec<Tid>,
+    ) -> Result<()> {
+        let col_types = column_types(entry);
+        let vector_col = entry
+            .columns
+            .iter()
+            .position(|column| column.name == hnsw.column)
+            .ok_or_else(|| {
+                EngineError::Corrupted(format!(
+                    "HNSW column {:?} disappeared during backfill",
+                    hnsw.column
+                ))
+            })?;
+        let indexes = self
+            .indexes_of_for_xid(snap.current_xid(), entry)
+            .into_iter()
+            .filter(|(idx, _)| idx.index_oid != hnsw.index_oid)
+            .collect::<Vec<_>>();
+        // Opened at the first vector row: a table without vectors never gets one.
+        let mut fresh_tail: Option<PageId> = None;
+
+        let result = (|| {
+            for tid in rows {
+                let (old_raw_values, _) =
+                    self.read_row_by_tid_with_node_id(entry, &col_types, tid)?;
+                let old_values = self.heap.detoast_values(
+                    &relation_desc(entry, &col_types),
+                    snap,
+                    self.clog.as_ref(),
+                    &old_raw_values,
+                )?;
+                let Some(Some(Datum::Vector(vector))) = old_values.get(vector_col) else {
+                    continue;
+                };
+                if fresh_tail.is_none() {
+                    fresh_tail = Some(
+                        self.heap
+                            .prepare_nonlocal_backfill(&relation_desc(entry, &col_types))?,
+                    );
+                }
+                let node_id = handle
+                    .insert_unflushed(
+                        self.storage.buffer_pool(),
+                        self.storage.wal_writer(),
+                        vector,
+                    )?
+                    .0;
+                self.index_undo
+                    .lock()
+                    .entry(snap.current_xid())
+                    .or_default()
+                    .push(IndexUndo {
+                        index: hnsw.clone(),
+                        key: node_id.to_le_bytes().to_vec(),
+                        tid: Tid {
+                            page_id: PageId::INVALID,
+                            slot_id: 0,
+                        },
+                        op: IndexUndoOp::HnswInserted,
+                    });
+                if self.ddl_probe_hit(phase_e::DdlProbeMark::HnswBackfillNodeInserted) {
+                    return Err(EngineError::Unsupported("DDL crash probe".to_string()));
+                }
+
+                let tuple = self.encode_row_with_toast(
+                    snap,
+                    entry,
+                    &col_types,
+                    &old_values,
+                    Some(node_id),
+                    Some(&old_raw_values),
+                )?;
+                let mut out_tid = Tid {
+                    page_id: PageId::INVALID,
+                    slot_id: 0,
+                };
+                self.heap.update_nonlocal(UpdateContext {
+                    rel: relation_desc(entry, &col_types),
+                    snapshot: snap,
+                    old_tid: tid,
+                    new_tuple: &tuple,
+                    out_tid: Some(&mut out_tid),
+                    clog: self.clog.as_ref(),
+                    hot_eligible: false,
+                })?;
+                self.hnsw_map_put_txn(snap.current_xid(), hnsw, node_id, out_tid)?;
+
+                let index_tid = if indexes.is_empty() {
+                    tid
+                } else {
+                    self.hot_chain_root(tid)?
+                };
+                for (idx, col_index) in &indexes {
+                    if matches!(idx.kind, AmKind::Inverted) {
+                        continue;
+                    }
+                    let mut index = self.open_btree(idx)?;
+                    if let Some(old_datum) = &old_values[*col_index] {
+                        let key = encode_key(old_datum)?;
+                        index.delete(&key, index_tid)?;
+                        self.record_index_undo(
+                            snap.current_xid(),
+                            idx,
+                            key,
+                            index_tid,
+                            IndexUndoOp::Deleted,
+                        );
+                    }
+                    if let Some(new_datum) = &old_values[*col_index] {
+                        let key = encode_key(new_datum)?;
+                        index.insert(&key, out_tid)?;
+                        self.record_index_undo(
+                            snap.current_xid(),
+                            idx,
+                            key,
+                            out_tid,
+                            IndexUndoOp::Inserted,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            if let Some(page_id) = fresh_tail {
+                if let Err(cleanup_error) = self
+                    .heap
+                    .discard_empty_backfill_tail(&relation_desc(entry, &col_types), page_id)
+                {
+                    return Err(EngineError::Heap(cleanup_error));
+                }
+            }
+        }
+        result
+    }
+
     /// Delete the row at `tid` (logical delete: stamps `t_xmax`; single
     /// auto-commit transaction).
     ///
@@ -7861,6 +8097,21 @@ impl Engine {
             stats.toast_chunks_reclaimed = self.heap.vacuum_toast(&rel)?;
             Ok(stats)
         })
+    }
+
+    /// Whether read snapshot `snap` may treat `idx` as a complete candidate
+    /// source for the rows it can see. Other transactions' snapshots test the
+    /// creating transaction's commit status through the catalog row's xmin.
+    /// The creating transaction's own snapshots carry its XID from the start,
+    /// so they are judged by command id instead: the backfill that fills a
+    /// new HNSW index rewrites rows under the creating statement's command id,
+    /// and a snapshot copied at or before that command still sees only the
+    /// pre-rewrite versions, which carry none of this index's NodeIds.
+    pub(crate) fn index_creation_visible(&self, idx: &IndexEntry, snap: &Snapshot) -> bool {
+        if idx.created_xid == snap.current_xid() {
+            return snap.curcid() > idx.created_cid;
+        }
+        pg_txn::visibility::is_visible(idx.created_xid, TxnId::INVALID, 0, snap, self.clog.as_ref())
     }
 
     /// Every index registered on `entry`'s table, joined with the position
@@ -14484,6 +14735,8 @@ mod tests {
             // This is not a B+Tree page: any accidental B+Tree open fails.
             meta_page: PageId(0),
             map_page: None,
+            created_xid: TxnId::INVALID,
+            created_cid: 0,
         });
         let stats = engine.vacuum("t").unwrap();
         assert_eq!(stats.index_entries_removed, 0);

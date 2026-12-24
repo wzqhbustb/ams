@@ -247,6 +247,8 @@ impl Engine {
                         key_type: ColumnType::Bytea,
                         meta_page,
                         map_page: None,
+                        created_xid: snap.current_xid(),
+                        created_cid: snap.curcid(),
                     });
                 }
 

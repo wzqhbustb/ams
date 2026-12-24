@@ -343,6 +343,8 @@ pub enum DdlProbeMark {
     SerialSequenceDropped,
     /// A SERIAL sequence's pg_class marker was written during DROP TABLE.
     SerialSequenceClassDropped,
+    /// One backfill node was inserted, before its row and map were published.
+    HnswBackfillNodeInserted,
 }
 
 #[cfg(any(test, feature = "test-harness"))]

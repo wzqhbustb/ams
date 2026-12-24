@@ -1249,11 +1249,61 @@ impl HeapAM {
         needed: usize,
         exclude: PageId,
     ) -> Result<PageGuardMut<'_>> {
+        self.extend_chain_with_options(rel, needed, exclude, false)
+    }
+
+    /// Start a non-local backfill with a fresh tail, so no old page receives
+    /// any new row version. Subsequent updates append at that tail normally.
+    /// The returned ID lets the caller discard the fresh page if the backfill
+    /// fails before any row version reaches it.
+    pub fn prepare_nonlocal_backfill(&self, rel: &RelationDesc<'_>) -> Result<PageId> {
+        self.extend_chain_with_options(rel, 0, PageId::INVALID, true)
+            .map(|guard| guard.page_id())
+    }
+
+    /// Discard a fresh backfill tail only while it is still empty and is the
+    /// chain tail. The caller holds the relation's AccessExclusive lock.
+    pub fn discard_empty_backfill_tail(
+        &self,
+        rel: &RelationDesc<'_>,
+        page_id: PageId,
+    ) -> Result<()> {
+        let pages = self.relation_pages(rel)?;
+        let Some(position) = pages.iter().position(|candidate| *candidate == page_id) else {
+            return Ok(());
+        };
+        if position == 0 || position + 1 != pages.len() {
+            return Ok(());
+        }
+        {
+            let guard = self.buffer_pool.pin(page_id)?;
+            let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+            if SlottedPage::slot_count(page) != 0 || SlottedPage::next_page(page)?.is_some() {
+                return Ok(());
+            }
+        }
+        self.unlink_and_release_page(
+            rel.rel_oid,
+            page_id,
+            &[],
+            pages[position - 1],
+            PageId::INVALID,
+        )
+        .map(|_| ())
+    }
+
+    fn extend_chain_with_options(
+        &self,
+        rel: &RelationDesc<'_>,
+        needed: usize,
+        exclude: PageId,
+        force_fresh: bool,
+    ) -> Result<PageGuardMut<'_>> {
         let _serialize = self.extend_lock.lock().expect("heap extend lock poisoned");
 
         let pages = self.relation_pages(rel)?;
         let tail = *pages.last().expect("seeded chain is non-empty");
-        if tail != exclude {
+        if !force_fresh && tail != exclude {
             let mut guard = self.buffer_pool.pin_mut(tail)?;
             {
                 let page = as_page_mut(&mut guard);
@@ -2230,8 +2280,63 @@ impl AccessMethod for HeapAM {
     }
 }
 
-impl UpdatableAM for HeapAM {
-    fn update(&self, ctx: UpdateContext<'_>) -> Result<()> {
+impl HeapAM {
+    /// The TIDs [`AccessMethod::scan`] returns for the same context, without
+    /// decoding or detoasting any attribute. A bulk path that re-reads each
+    /// row by TID (HNSW backfill) uses it so it never holds the whole table's
+    /// detoasted values. Visibility and HOT-chain walking are those of
+    /// `scan`; keep the two in step.
+    pub fn scan_tids(&self, ctx: ScanContext<'_>) -> Result<Vec<Tid>> {
+        let clog = ctx.clog;
+        let mut out = Vec::new();
+        for page_id in self.relation_pages(&ctx.rel)? {
+            let guard = self.buffer_pool.pin(page_id)?;
+            let page: &[u8; PAGE_SIZE] = guard.page().try_into().expect("frame is PAGE_SIZE");
+            if SlottedPage::header(page).pd_upper == 0 {
+                continue;
+            }
+            let slot_count = SlottedPage::slot_count(page) as u16;
+            for slot in 0..slot_count {
+                let Some(bytes) = SlottedPage::tuple(page, slot)? else {
+                    continue;
+                };
+                let header = TupleHeader::read_from(bytes)?;
+                if header.t_infomask2 & HEAP_ONLY_TUPLE != 0 {
+                    continue;
+                }
+                let self_tid = Tid {
+                    page_id,
+                    slot_id: slot,
+                };
+                if is_visible(
+                    header.t_xmin,
+                    visibility_xmax(&header),
+                    header.t_cid,
+                    ctx.snapshot,
+                    clog,
+                ) {
+                    out.push(self_tid);
+                } else if header.t_infomask2 & HEAP_HOT_UPDATED != 0 && header.t_ctid != self_tid {
+                    if let Some(visible_tid) =
+                        follow_hot_chain(page, page_id, header.t_ctid, ctx.snapshot, clog)?
+                    {
+                        out.push(visible_tid);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Update a row while forcing the new version onto a different page.
+    /// HNSW backfill uses this so every old page becomes reclaimable after
+    /// the create-index transaction commits; ordinary updates keep the
+    /// same-page-when-room behavior of [`UpdatableAM::update`].
+    pub fn update_nonlocal(&self, ctx: UpdateContext<'_>) -> Result<()> {
+        self.update_with_options(ctx, true)
+    }
+
+    fn update_with_options(&self, ctx: UpdateContext<'_>, force_nonlocal: bool) -> Result<()> {
         let UpdateContext {
             rel,
             snapshot,
@@ -2285,7 +2390,7 @@ impl UpdatableAM for HeapAM {
                 SlottedPage::free_space(old_page) >= needed
             };
 
-            if old_has_room {
+            if old_has_room && !force_nonlocal {
                 let page_id = old_guard.page_id();
                 let old_page = as_page_mut(&mut old_guard);
                 // §4.6: pick the slot BEFORE writing WAL — first-fit recycles
@@ -2334,7 +2439,14 @@ impl UpdatableAM for HeapAM {
             // left empty (still tracked in the page cache, reused by the next
             // insert) — never a poison WAL record.
             drop(old_guard);
-            let new_guard = self.acquire_page_with_room(&rel, needed, old_tid.page_id)?;
+            let new_guard = if force_nonlocal {
+                // Backfill must append at the tail (or extend the chain), not
+                // fill free space in older pages: every old page has to become
+                // empty and reclaimable after the bulk update commits.
+                self.extend_chain(&rel, needed, old_tid.page_id)?
+            } else {
+                self.acquire_page_with_room(&rel, needed, old_tid.page_id)?
+            };
             let new_page_id = new_guard.page_id();
 
             // Two-latch acquisition follows a GLOBAL order — smaller PageId
@@ -2425,6 +2537,12 @@ impl UpdatableAM for HeapAM {
             }
             return Ok(());
         }
+    }
+}
+
+impl UpdatableAM for HeapAM {
+    fn update(&self, ctx: UpdateContext<'_>) -> Result<()> {
+        self.update_with_options(ctx, false)
     }
 }
 

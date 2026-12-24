@@ -1,7 +1,7 @@
 # Phase E Coding Plan：EAM enablement — 多页目录、事务性 DDL、库接口、类型与完整性
 
-版本：v1.19（2026-12-23）
-依据：`docs/phase-e-tech-selection.md` v1.21（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
+版本：v1.22（2026-12-23）
+依据：`docs/phase-e-tech-selection.md` v1.24（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
 前置：Phase 1–4a 与 Phase 5b-1（PR #10）已合入。本文只写「按什么顺序做、动哪些代码、每个 Stage 怎么验收」；设计与取舍的理由都在技术选型文档里，本文引用它的节号（下文不带文件名的 § 节号都指它），不复述。开工基线是 `77bf129`，文中的行号都对着它。路径约定与技术选型相同：`engine.rs`、`executor.rs`、`planner.rs`、`sql.rs` 在 `crates/pg-engine/src/` 下，其余写 crate 相对路径。
 
 ---
@@ -110,7 +110,7 @@
 | 事项 | 结论 | 影响 |
 |---|---|---|
 | GC 会不会碰目录关系（技术选型 §5.1 第 4 条） | 碰不到。GC 只处理注册表里的用户表——`build_registry` 跳过 OID 小于 16384 的行（`engine.rs:1639-1644`）——与显式队列（`queue_gc`，`engine/gc.rs:708`） | Stage 1 只做写路径的同步压实；把目录长期交给 GC 需要一条按 OID 入队的内部入口并禁止系统页出链，登记，不阻塞 |
-| 普通表上即时删除 B+Tree 项的调用方（§6.5 第 6 条） | 只有两处：`update_inner`（`engine.rs:5967`）与 `delete_inner`（`engine.rs:6080`）。`apply_index_undo` 里撤销自己插入的那一处（`engine.rs:1102`）要保留；HNSW 的节点与 sidecar map（`1091`、`1198`、`1244`、`4193`）与 GC（`engine/gc.rs:1092、1139、1183`）不在其列 | Stage 7a 开工时重跑这条审计 |
+| 普通表上即时删除 B+Tree 项的调用方（§6.5 第 6 条） | 开工基线上只有两处：`update_inner`（`engine.rs:5967`）与 `delete_inner`（`engine.rs:6080`）。Stage 4 之后多出第三处 `backfill_hnsw_rows`（回填循环对其余 B+Tree 的即时删除）。`apply_index_undo` 里撤销自己插入的那一处（`engine.rs:1102`）要保留；HNSW 的节点与 sidecar map（`1091`、`1198`、`1244`、`4193`）与 GC（`engine/gc.rs:1092、1139、1183`）不在其列 | Stage 7a 开工时重跑这条审计 |
 | 目录列能不能用 `BYTEA`（§6.2 的默认值布局） | `BYTEA_OID` 已定义（`crates/pg-catalog/src/builtin_types.rs:22`），但目录列今天没有用到它，`system_tables.rs:473` 有一条断言钉着这件事 | Stage 6 引入 `BYTEA` 目录列时一并改那条断言，并确认目录行的编解码路径支持它 |
 
 **验收**
@@ -256,19 +256,19 @@ cargo check --workspace --all-features   # 用 1.89.0 的工具链
 
 ## Stage 4：HNSW backfill（5–6 天）
 
-依赖 Stage 2 与 Stage 7a。改动面：`engine.rs` 的 `create_hnsw_index_on_named` 与一条新的行重写路径。这一项对应架构风险登记 R2 要求的单独立项（技术选型 §2.4），独占一个 Stage。
+依赖 Stage 2。原计划还要等 Stage 7a 提供「回填之前的快照不用新索引」的门槛（技术选型 §6.5 第 7 条）；实际交付时 Stage 4 先于 7a 完成，自带只作用于 HNSW 的创建 XID 门槛（`IndexEntry.created_xid` / `created_cid`），不再依赖 7a。7a 做 B+Tree 的延迟删除时把这条门槛推广到 B+Tree，并把回填循环里的即时删除一并处理。改动面：`engine.rs` 的 `create_hnsw_index_on_named`、`HeapAM::scan_tids` 与一条新的行重写路径。这一项对应架构风险登记 R2 要求的单独立项（技术选型 §2.4），独占一个 Stage。
 
 | 任务 | 交付物 |
 |---|---|
 | 放开限制 | `create_hnsw_index_on_named` 的空表检查（`engine.rs:3756-3759`）去掉；锁从 `Exclusive` 升到 `AccessExclusive`，因为回填要重写行，读写都得挡住 |
-| 回填主循环 | 在建索引的 DDL 事务里，按表的扫描顺序，对每个「构建快照可见且向量非空」的行做四步：`insert_unflushed` 得到 NodeId（`crates/pg-am-hnsw/src/index.rs:441-448`）；以该 NodeId 重写这一行；写 sidecar map（`hnsw_map_put_txn`，`engine.rs:4199-4222`）；为该表其余索引插入新版本的项 |
-| 行重写 | 新的内部路径，不调用 `update_inner`：`update_inner` 只在向量列改变时才分配节点（`engine.rs:5885-5911`），没有「向量不变、补上 NodeId」的入口。新路径复用它的编码（`encode_tuple_with_node_id`）与 `IndexUndo` 登记；不走 HOT，旧版本按 MVCC 规则失效，旧版本的索引项留给 GC |
+| 回填主循环 | 在建索引的 DDL 事务里，按表的扫描顺序，对每个「构建快照可见且向量非空」的行做四步：`insert_unflushed` 得到 NodeId（`crates/pg-am-hnsw/src/index.rs:441-448`）；以该 NodeId 重写这一行；写 sidecar map（`hnsw_map_put_txn`，`engine.rs:4199-4222`）；为该表其余 B+Tree 索引即时删除旧版本的项（键取自旧值，TID 取 HOT 链根）并插入新版本的项。倒排索引跳过，与 `update_inner` 相同 |
+| 行重写 | 新的内部路径，不调用 `update_inner`：`update_inner` 只在向量列改变时才分配节点（`engine.rs:5885-5911`），没有「向量不变、补上 NodeId」的入口。新路径复用它的编码（`encode_tuple_with_node_id`）与 `IndexUndo` 登记；不走 HOT；新版本统一从全新链尾页追加（尾页在遇到第一行向量时才开），使旧页在 GC 时可整体释放。旧版本的 B+Tree 项即时删除，不是留给 GC：7a 之前写路径一律即时删除，旧快照靠 `snapshot_allows_btree` 退回顺序扫描。待回填的行只物化 TID（`HeapAM::scan_tids`，可见性与 HOT 链逻辑同 `scan`），每行在循环里按 TID 重读，内存不随整表的列值增长 |
 | NodeId 的顺序 | 等于扫描顺序，`hwm` 逐个递增，随机流的契约自动满足（`crates/pg-am-hnsw/src/index.rs:484-489`） |
 | WAL 与恢复 | 不新增 WAL 记录类。崩溃即整个事务未提交：节点、行版本、sidecar map 的撤销全部复用 Stage 2 的机制。回填途中的单页窗口在技术选型 §5.2.3 的表里 |
-| 回填之前的快照 | 不使用新索引（Stage 7a 的创建 XID 门槛）：它们的旧版本里没有 NodeId，走精确的全表扫描才对 |
-| 读数 | 10 万行，其中 1 万行带 256 维向量：构建时长、构建后的表体积、GC 之后的体积、回填期间的 WAL 量（前后 Lsn 之差）。写进 `docs/phase-e-benchmarks.md` |
+| 回填之前的快照 | 不使用新索引（`created_xid` 门槛，Stage 4 自带，只作用于 HNSW；B+Tree 的通用门槛归 Stage 7a）：它们的旧版本里没有 NodeId，SQL 与直接 `hnsw_search_visible` 都走精确的全表扫描才对。创建索引的那个事务自己的快照另按命令 ID 判断（`created_cid`）：`CREATE INDEX` 语句之后、下一条语句之前拷贝的快照同样只看得到旧版本，也走精确扫描 |
+| 读数 | 10 万行，其中 1 万行带 256 维向量：构建时长、构建后的表体积、GC 之后的体积、回填期间的 WAL 量（前后 Lsn 之差）。写进 `docs/phase-e-benchmarks.md`。夹具里 NULL 行全部排在向量行前面；两种行混排时旧页上仍留着活的 NULL 行，GC 后释放不了，体积门槛不适用于这种布局（混排读数一并登记在那里） |
 
-**门槛**（技术选型 §11 把 backfill 的时长与体积门槛留给本计划定，以下是初值）：回填时长不超过「先建索引后插入同样的行」的 2 倍，两者的节点插入次数相同，回填多出一次行重写与其余索引的维护；GC 之后的表体积不超过回填前的 1.1 倍；构建后的体积只登记。
+**门槛**（技术选型 §11 把 backfill 的时长与体积门槛留给本计划定，以下是初值）：回填时长不超过「先建索引后插入同样的行」的 2 倍，两者的节点插入次数相同，回填多出一次行重写与其余索引的维护；GC 之后的表体积不超过回填前的 1.1 倍（按 NULL 行不与向量行混排的夹具计）；构建后的体积只登记。
 
 **验收**
 
@@ -283,8 +283,12 @@ cargo test -p pg-am-hnsw
 - 回填途中崩溃（节点页已分配、映射尚未发布处），重开后图里的节点数等于回填之前，表仍可读写。
 - 没有向量的行不被重写（比较回填前后的 TID）。
 - 回填之前的快照不用新索引：线程 A 开读事务并保持，回填并提交，A 的近邻查询 EXPLAIN 不是 `HnswScan`，结果与精确扫描一致。
+- 创建索引的同一个事务里，用 `TxnHandle::snapshot()` 的拷贝调 `hnsw_search_visible`：`CREATE INDEX` 之前与之后立刻拷贝的快照返回全部向量行（走精确扫描）；再执行一条语句之后拷贝的快照走索引，答案相同。
+- 回填之后与其后的每次 GC 之后，其余 B+Tree 索引都查得到被重写的行（断言查询结果，不只是计划）。
+- 被外置存放的向量（512 维以上）：回填之后与 GC 之后读回不变，重写复用旧的外部指针，GC 不回收这些块。
+- 回填选取的行集合与全表扫描一致（活行、HOT 链尾，不含已删除与已中止的行）。
 - 换嵌入模型的三步「`DROP INDEX`、`UPDATE` 向量列、`CREATE INDEX`」在一个事务里完成，各一步。
-- 判别性：把空表检查加回去，第一条必须失败。
+- 判别性：把空表检查加回去，第一条必须失败；回填不再维护其余 B+Tree，`backfill_maintains_other_btree_indexes_before_and_after_gc` 必须失败；去掉创建事务的命令 ID 判断，`snapshot_copied_inside_the_creating_transaction_takes_the_exact_scan` 必须失败。
 
 ---
 
@@ -353,12 +357,12 @@ cargo test -p pg-wire
 
 | 任务 | 交付物 |
 |---|---|
-| 调用方审计 | 重跑 Stage 0 的那条审计（普通表上即时删除的只有 `engine.rs:5967` 与 `6080`）。之后的提交不得新增 DML 路径上的 B+Tree 删除调用；在 Stage 14 的审查清单里列为固定项 |
-| 写路径 | 去掉上面两处删除。`IndexUndoOp::Deleted` 与回滚时的重插（`engine.rs:1067-1109`）整个删掉——注释把那一步描述为可能永久丢掉活行的索引项，这是顺带消掉的一个风险 |
+| 调用方审计 | 重跑 Stage 0 的那条审计（开工基线上普通表即时删除的只有 `engine.rs:5967` 与 `6080`；Stage 4 之后 `backfill_hnsw_rows` 的回填循环是第三处）。之后的提交不得新增 DML 路径上的 B+Tree 删除调用；在 Stage 14 的审查清单里列为固定项 |
+| 写路径 | 去掉上面三处删除。`IndexUndoOp::Deleted` 与回滚时的重插（`engine.rs:1067-1109`）整个删掉——注释把那一步描述为可能永久丢掉活行的索引项，这是顺带消掉的一个风险 |
 | GC 接手 | `collect_index_keys` 取到的键现在对应仍在树里的项，索引清理从几乎总是空转变成真正的工作。`Datum::External` 不再跳过，改用物理 detoast（`detoast_values_physical`，`engine.rs:6428-6438`）。删除的时机是元组在 `oldest_snapshot_xmin`（`engine.rs:6174`）之下已死。树的页合并本来就只在 GC coordinator 里，不变 |
 | 读路径 | 删除 `snapshot_allows_btree`（`executor.rs:639-646、87-90`；`planner.rs:211`）。`SeqScanReason::SnapshotFallback` 不再出现在 B+Tree 路径上 |
 | 恢复期 | 删除 `compensate_loser_index_entries`（`engine.rs:6594`）与它在打开序列里的调用（`engine.rs:1494-1510`）：失败事务不再删任何项，它插入的项指向不可见的元组，由可见性过滤挡住，再由 GC 回收 |
-| 创建 XID 门槛 | `IndexEntry` 记下创建它的 XID（目录行的 `xmin`）。规划器只在它对读快照已提交可见时才考虑这个索引。门槛只在读路径的选索引上生效，写路径的索引维护不看它 |
+| 创建 XID 门槛 | Stage 4 已为 HNSW 实现（`IndexEntry.created_xid` / `created_cid` 与 `index_creation_visible`），本项把它推广到 B+Tree：规划器只在创建 XID 对读快照已提交可见时才考虑这个索引。门槛只在读路径的选索引上生效，写路径的索引维护不看它 |
 | 监控与既有测试 | `index_entries_already_gone` 趋近 0，`index_entries_removed` 上升，相关断言随之改。既有测试里断言「删除后索引里立刻没有这一项」的，改为断言「GC 之后没有」；`m2b_index_txn`、`m3_*`、`phase5b1_gc` 里相关条目逐个过 |
 
 **验收**
@@ -703,7 +707,7 @@ cargo test -p pg-wire
 
 ```text
 主线   0 → 1 → 2 → 7a → 7b → 6 → 8 → 9 → 10 → 12 → 13 → 14
-Stage 4   2 与 7a 之后随时，建议排在 8 之前
+Stage 4   已完成（原计划排在 7a 之后；实际只依赖 2，自带 HNSW 专用的创建 XID 门槛）
 Stage 11  6 之后，可与 8–10 并行
 Stage 3   已完成；MSRV 1.89 已拍板，不阻塞任何后续 Stage
 Stage 5   2 之后建骨架；第 1 层要等 12 才可能真跑，第 2、3 层在 13
@@ -811,3 +815,6 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 | v1.17 | 2026-12-22 | Stage 3 实现与自审：数据目录锁改为 Rust 1.89 的 `File::try_lock()`，锁文件永不删除且 pid 仅作诊断；同进程重复打开活着的引擎返回明确错误。`pg-storage` 在 test/test-harness 下提供只释放锁的崩溃模拟入口，`StorageEngine` 与 `Engine` 转发，六个 crate 的 `mem::forget` 崩溃测试全部迁移。新增 `phase_e_dir_lock` 的同进程、正常关闭与 SIGTERM/SIGKILL 矩阵；既有锁测试改为验证真实互斥。根 MSRV、CI 与 README 升至 1.89；定向崩溃回归、fmt、Clippy、rustdoc 和 MSRV check 通过。正常 shutdown 后重开的用例显式 drop 旧引擎，不放宽锁语义；`mem::forget` 的别名写法也全部覆盖。最终 pg-engine `--all-features` 与 workspace 全量回归通过。 |
 | v1.18 | 2026-12-22 | Stage 3 对抗审查返工：新增非忽略的 SIGTERM/SIGKILL 真实子进程冒烟，父进程不删除任何文件直接重开，CI 不再只覆盖手工矩阵。既有崩溃测试中的手工删锁与旧语义注释全部移除。测试入口明确为“释放内核锁但保留句柄”，非测试构建为空实现并在 rustdoc 隐藏；`StorageEngine::open` 的 `create_new` 旧文档同步更正。 |
 | v1.19 | 2026-12-23 | Stage 3 P3 复核返工：`Engine::open` 与 `StorageEngine::open` 明确同进程和跨进程重复打开都被拒绝、shutdown 不等于释放锁；锁模块补齐平台语义、NFS 不支持与 pid 可能过期。崩溃冒烟在 kill 前先断言第二进程打不开，场景 2 的事务句柄保持到信号送达。清理残余旧注释，并将技术选型 §5.3 的旧实现改为明确过去时。 |
+| v1.20 | 2026-12-23 | Stage 4 实现与自审：非空表 HNSW backfill 在 `AccessExclusive` 下按构建快照扫描，逐行插入节点、从全新链尾页重写、写 sidecar map 并维护其他索引；NULL 行不重写。`IndexEntry.created_xid` 直接取自目录行，SQL 与直接 ANN API 在创建前快照下均走精确扫描。新增 `update_nonlocal` 与 fresh-tail 准备，保证旧页可回收。规模实测：37.552s（0.899× create-first）、WAL 83,942,400 B、GC 前后堆页 2320→2321、旧向量页释放 1428/1429，全部满足门槛。 |
+| v1.21 | 2026-12-23 | Stage 4 对抗审查返工：失败 backfill 增加空尾页清理，连续三次失败后页数不再增长且 vacuum 后精确复原。直接 ANN API 在打开索引前判断创建 XID，旧快照只用只读参数查询就走精确扫描。规模验收改为完整 `Engine::vacuum`，补 50 次更新、50 次删除、100 次插入后的 8 组 recall@10（全部 >=0.95 且与 create-first 相同）。最新实测：39.359s（0.861×）、WAL 83,942,400 B、完整 vacuum 回收 10,100 个死元组、堆页 2320→2329。 |
+| v1.22 | 2026-12-23 | Stage 4 对抗审查返工：创建索引的事务自己的快照拷贝原先被 `created_xid == current_xid` 直接放进新索引，而 `CREATE INDEX` 之后、下一条语句之前拷贝的快照只看得到旧版本，`hnsw_search_visible` 返回空。`IndexEntry` 新增内存字段 `created_cid`，同事务快照只在命令计数超过它时用索引，否则走精确扫描；SQL 路径不受影响。回填改为只物化 TID（新增 `HeapAM::scan_tids`，可见性与 HOT 链的走法同 `scan`），全新尾页推迟到第一行向量再开，内存不再随整表的列值增长。`backfill_maintains_other_btree_indexes_before_and_after_gc` 与 `snapshot_before_backfill_cannot_use_the_new_index` 补结果断言——此前「回填不维护其余 B+Tree」的变异能让全部测试通过；新增同事务快照、外置向量（1024 维）、行选取与全表扫描一致三条测试，回填测试文件共 12 条，15 个变异全部被抓住。文档同步：Stage 4 不再写依赖 7a；旧版本的索引项如实写成即时删除，回填循环是第三处调用点，归 7a 处理；体积门槛注明只适用于 NULL 行不与向量行混排的布局，混排读数（堆页 ×1.572）登记进 benchmarks。 |

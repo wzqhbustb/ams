@@ -220,9 +220,8 @@ fn ddl_probe_fires_in_integration_tests() {
     assert!(!engine.ddl_probe_hit_for_test(DdlProbeMark::BeforeCommit));
 }
 
-// Baseline failure: HNSW indexes are currently accepted only on empty tables.
+// Stage 4 acceptance: HNSW indexes backfill populated tables.
 #[test]
-#[ignore = "Phase E Stage 4: HNSW backfill accepts a populated table"]
 fn hnsw_backfill_accepts_a_populated_table() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open(tmp.path());

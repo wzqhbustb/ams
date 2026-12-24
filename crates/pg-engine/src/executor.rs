@@ -593,6 +593,9 @@ pub(crate) fn build_request_with_extra(
     let indexes = engine
         .indexes_of_for_xid(snap.current_xid(), entry)
         .into_iter()
+        .filter(|(idx, _)| {
+            !matches!(idx.kind, AmKind::Hnsw) || engine.index_creation_visible(idx, snap)
+        })
         .map(|(idx, _)| {
             let is_hnsw = matches!(idx.kind, AmKind::Hnsw);
             let (opclass, ef_search_default) = if is_hnsw
