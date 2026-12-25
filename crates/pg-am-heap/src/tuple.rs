@@ -672,8 +672,8 @@ pub fn decode_tuple(
                             // width); dim was range-checked above, so this
                             // allocation is bounded by MAX_VECTOR_DIM.
                             let mut v = Vec::with_capacity(*dim as usize);
-                            for chunk in field.chunks_exact(4) {
-                                v.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+                            for chunk in field.as_chunks::<4>().0 {
+                                v.push(f32::from_le_bytes(*chunk));
                             }
                             Datum::Vector(v)
                         }

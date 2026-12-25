@@ -271,8 +271,10 @@ pub fn decode_parameter(ty: ColumnType, format: i16, bytes: Option<&[u8]>) -> Re
                 )));
             }
             let vector = bytes[4..]
-                .chunks_exact(4)
-                .map(|chunk| f32::from_be_bytes(chunk.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_be_bytes(*chunk))
                 .collect();
             Datum::Vector(validate_vector(vector, expected_dim, "22P03")?)
         }

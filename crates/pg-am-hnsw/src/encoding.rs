@@ -301,8 +301,8 @@ pub fn decode_node_record(bytes: &[u8], dim: u16) -> Result<(NodeRecord, usize)>
     }
     let vec_bytes = take(&mut cursor, 4 * usize::from(dim), "vector")?;
     let mut vector = Vec::with_capacity(usize::from(dim));
-    for (i, chunk) in vec_bytes.chunks_exact(4).enumerate() {
-        let x = f32::from_le_bytes(chunk.try_into().unwrap());
+    for (i, chunk) in vec_bytes.as_chunks::<4>().0.iter().enumerate() {
+        let x = f32::from_le_bytes(*chunk);
         if !x.is_finite() {
             return Err(HnswError::Corrupted(format!(
                 "non-finite vector component at index {i} (§5/§7: load-side NaN/±inf rejection)"
@@ -333,8 +333,8 @@ pub fn decode_node_record(bytes: &[u8], dim: u16) -> Result<(NodeRecord, usize)>
         let count = u16::from_le_bytes(take(&mut cursor, 2, "neighbor_count")?.try_into().unwrap());
         let id_bytes = take(&mut cursor, 4 * usize::from(count), "neighbors")?;
         let mut list = Vec::with_capacity(usize::from(count));
-        for chunk in id_bytes.chunks_exact(4) {
-            list.push(NodeId(u32::from_le_bytes(chunk.try_into().unwrap())));
+        for chunk in id_bytes.as_chunks::<4>().0 {
+            list.push(NodeId(u32::from_le_bytes(*chunk)));
         }
         neighbors.push(list);
     }

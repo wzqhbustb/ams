@@ -127,8 +127,10 @@ fn parameter_oids(body: &[u8]) -> Vec<u32> {
     let count = i16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
     assert_eq!(body.len(), 2 + count * 4);
     body[2..]
-        .chunks_exact(4)
-        .map(|oid| u32::from_be_bytes(oid.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|oid| u32::from_be_bytes(*oid))
         .collect()
 }
 

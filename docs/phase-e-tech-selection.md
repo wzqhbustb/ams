@@ -1,8 +1,8 @@
 # Phase E 技术选型：EAM enablement — 多页目录、事务性 DDL、库接口与完整性
 
-版本：v1.24（2026-12-23）
-状态：技术选型草案，供后续 coding plan 与 Stage 拆分直接引用。v1.1 到 v1.24 分别是二十四轮审查与实现回流的修复（§17）；仍未拍板的项集中在 §15 的第 2–4 条
-前置事实：Phase 1–4a 与 Phase 5b-1（PR #10，`686d1f6`）已完成。EAM（`coding_agent/eam`）的 L1 数据模型层已在 PostgreSQL 17 + pgvector 上跑通契约测试；它给 AMS 的探测清单（`ams-l1-probe-findings.md`，A1–A15、U1–U7）与设计文档 §7 是本阶段需求的来源。`main` 的 CI 已全绿，§10 的跨仓库作业可以在这个稳定基线上接入。
+版本：v1.28（2026-12-25）
+状态：技术选型草案，供后续 coding plan 与 Stage 拆分直接引用。v1.1 到 v1.28 分别是二十八轮审查与实现回流的修复（§17）；仍未拍板的项集中在 §15 的第 2–4 条
+前置事实：Phase 1–4a 与 Phase 5b-1（PR #10，`686d1f6`）已完成。EAM（`coding_agent/eam`）的 L1 数据模型层已在 PostgreSQL 17 + pgvector 上跑通契约测试；它给 AMS 的探测清单（`ams-l1-probe-findings.md`，A1–A15、U1–U7）与设计文档 §7 是本阶段需求的来源。`main` 最近一次 CI（2026-12-15，`686d1f6`）为 47 项中 5 项失败，§10 的跨仓库作业仍以恢复可信绿色基线为启用前提，不得写成已经满足。
 
 ---
 
@@ -716,15 +716,20 @@ item   := * | column | expr [ AS alias ]
 
 ### 10.1 作业形态
 
-- AMS 的 CI 增加一个 `eam-contract` 作业（Ubuntu，release 构建）。两个仓库并排 checkout：AMS 放在 `../pg_rust`，`coding_agent` 放在 `../coding_agent`。EAM 以 `../../../../pg_rust/crates/pg-engine` 的路径依赖引用 AMS（`eam/crates/eam-l1/Cargo.toml`），目录名必须叫 `pg_rust`。
-- `coding_agent` 钉在一个 commit 上，记录在 AMS 仓库的 `.github/eam-ref` 文件里，由 AMS 的 PR 显式推进。
-- 命令：在 `../coding_agent/eam` 下执行 `cargo test -p eam-l1 --features ams`。EAM 的 AMS 测试全部标 `ams`。
-- 先决条件有两个：`main` 的 CI 转绿；EAM 的 Stage 5 落地。任一未满足时，作业以「跳过并说明原因」退出，不算失败，也不冒充通过。
-- `coding_agent` 仓库若不是公开的，需要一个只读的 deploy key 或令牌（仓库 secret）。待确认。
+- AMS 的 CI 增加一个 `eam-contract` 作业（Ubuntu，release 构建，120 分钟超时，`permissions: contents: read`）。两个仓库 checkout 到工作区根下的 `pg_rust/` 与 `coding_agent/`。EAM 以 `../../../../pg_rust/crates/pg-engine` 的路径依赖引用 AMS（`eam/crates/eam-l1/Cargo.toml`），目录名必须叫 `pg_rust`。
+- `coding_agent` 钉在一个 commit 上，记录在 AMS 仓库的 `.github/eam-ref` 文件里，由 AMS 的 PR 显式推进。当前提交 `c3d9d09964854a128136e127e7a9125f9586e3c0` 增加了 backfill 判别测试，目前只在本地，尚未推送；GitHub 检出与真实验收前必须推送并可达于某个远端 ref。CI 用 `git for-each-ref --contains` 校验 branch/tag 可达性。
+- 命令：从工作区根执行 `pg_rust/scripts/eam_contract.sh coding_agent/eam`。脚本先以 `cargo metadata --locked --no-deps --format-version 1` 选取 `ams_*`、`equivalence`、`scale`、`ddl_snapshots`，再以 release、`--locked` 和显式 `--test` 列举并执行，正式执行另加 `--no-fail-fast`。没有 `ams_*` target 或测试数为零时打印 `::notice::`，不冒充执行了契约。
+- PG-only target（17 个 `pg_*` 与 `facade_interface`）、lib 单测和 doc-tests 不进入这个 AMS 合并门。PG 属性测试不需要在本作业设置 `EAM_PROPCASES`，PG 侧抖动由 EAM 自己的 CI 归属。
+- 作业级 `if: ${{ vars.EAM_CONTRACT_ENABLED == 'true' }}` 决定运行与否：未启用时作业显示 skipped，不是绿色通过，也不启动服务容器。启用后缺令牌明确失败。
+- pgvector 镜像按 digest 钉住并带 `pg_isready` 健康检查，DSN 与 EAM 一样使用 `postgres://postgres:postgres@localhost:5432/postgres`；处理私有令牌的外部 action 按 commit SHA 钉住，workflow 注释说明不能用可移动标签。令牌只出现在凭据检查与 checkout 步骤，不进入测试进程环境，checkout 不持久化凭据。
+- 本地运行默认比对 EAM HEAD 与 pin 并要求洁净工作区；`EAM_CONTRACT_ALLOW_DRIFT=1` 仅供开发态放行并打印警告，不能作为 pinned 验收证据。PG-only target 已排除，`EAM_TEST_SKIP_PG` 退役。
+- `--locked` 同样约束 AMS 路径依赖：AMS 依赖变更必须先重生成 EAM 的 `Cargo.lock` 并推进 `.github/eam-ref`，这是有意的跨仓库耦合。
+- 先决条件有两个：`main` 的 CI 转绿；EAM 的 Stage 5 落地。前者目前未满足：最近一次记录是 2026-12-15 的 47 项中 5 项失败。未启用时作业级 skipped，不冒充通过；真实启用由一个独立 PR 完成。
+- `coding_agent` 当前为私有仓库，需要仓库 secret `CODING_AGENT_READ_TOKEN` 中的只读令牌。启用后缺令牌用 `::error::` 明确失败。
 
 ### 10.2 分层负载
 
-EAM 的适配器今天还是空壳（`eam/crates/eam-l1/src/adapters/ams.rs` 只有 SQL 构造），没有任何 `ams_*` 测试文件。所以负载按 AMS 的能力位逐层加严，每一层都对应 EAM 已有或已计划的测试：
+EAM 已有完整的 AMS 适配器与 `ams_*` 测试，跨仓库作业运行真实套件而非空壳。负载按 AMS 的原生能力位逐层加严，每一层都对应 EAM 已有或已计划的测试：
 
 | 层 | AMS 的前提 | 负载 |
 |---|---|---|
@@ -733,11 +738,11 @@ EAM 的适配器今天还是空壳（`eam/crates/eam-l1/src/adapters/ams.rs` 只
 | 3 | E4 | 带过滤的近邻等价：目标 scope 的匹配项全部排在全局前 k 之外时，仍返回正确的 k 个 |
 | 4 | Phase 6 | 同一套件经 wire 再跑一遍。不在本阶段 |
 
-EAM 已经把全量 schema 的等价测试写好，以「忽略并注明 A1」的方式登记；A1 解除后它必须能跑通。第 1 层在 EAM 的 Stage 5 之前就可以由 AMS 侧自己的测试承担（§12 的 EAM 形状清单），跨仓库作业在 Stage 5 之后接入。
+EAM 的全量 schema 等价测试不再因 A1 忽略，并已在当前钉住提交上覆盖多页目录与 backfill。第 1 层在 EAM 的 Stage 5 之前就可以由 AMS 侧自己的测试承担（§12 的 EAM 形状清单），跨仓库作业在 Stage 5 之后接入。
 
 ### 10.3 失败的归属
 
-作业失败，AMS 的 PR 就不能合并。EAM 一侧的变化通过「推进 `.github/eam-ref`」的独立 PR 进入，不夹带在别的 PR 里。
+作业失败，AMS 的 PR 就不能合并，但失败必须来自 §10.1 的 AMS 相关 target；PG-only target 的抖动不归这个作业，也不应挡住 AMS 的 PR。EAM 一侧的变化通过「推进 `.github/eam-ref`」的独立 PR 进入，不夹带在别的 PR 里。
 
 ### 10.4 跨仓库协调点（EAM 侧需要同步修改的）
 
@@ -983,7 +988,7 @@ EAM 已经把全量 schema 的等价测试写好，以「忽略并注明 A1」�
 **待拍板与已拍板的事项**
 
 1. **MSRV 上调到 1.89（已拍板并落地）**（§5.3）。Stage 3 已采用 std 文件锁，不引入 `libc`；EAM 的 MSRV 跟随 AMS。
-2. **`coding_agent` 仓库的可见性与 CI 凭据**。它决定 §10 的跨仓库作业用公开 checkout 还是 deploy key。不拍板，Stage 5 只能停在「跳过并说明原因」。
+2. **私有 `coding_agent` 的只读令牌与启用开关**。仓库可见性已确定为私有，访问方式确定为仓库 secret `CODING_AGENT_READ_TOKEN`；未配置 `EAM_CONTRACT_ENABLED=true` 时 Stage 5 只能停在作业级 skipped，启用后缺令牌明确失败。`main` 绿色基线也是启用前提，目前尚未满足。
 3. **若干初值待实测定稿**：近似契约的召回门槛 0.95 与 ef 上限（§7.2）；B+Tree bulk build 向清单登记的分块大小 256 页（§5.2.3）；索引项延迟删除的 p99 容忍 1.2 倍与 DDL 事务耗时的 1.2 倍（§11）。它们都是验收门槛或取舍参数，定错了要么放过回归，要么卡住合并。
 4. **BM25 的分数不作为契约**（§6.6 第 6 条，v1.3 新定，待确认）。命中集合与全表精确扫描恒等；前 k 的边界与次序在「快照早于索引内容」时可能不同，登记偏差率而不设门槛。如果 EAM 要求分数也一致，就要做按快照的统计，Stage 7b 的范围随之变大（§14）。不拍板，Stage 7b 的验收口径定不下来。
 
@@ -1066,3 +1071,7 @@ EAM 已经把全量 schema 的等价测试写好，以「忽略并注明 A1」�
 | v1.22 | 2026-12-23 | Stage 4 实现回流：创建 XID 直接取 `pg_class.xmin`，不增加目录格式变更；SQL 和直接 `hnsw_search_visible` 对创建前快照均使用精确扫描。回填的新版本从全新链尾页追加，避免旧页因混入新版本而无法释放；该布局是 GC 体积门槛成立的必要条件。规模实测确认 0.899× 时长、1428 页释放与 2320→2321 的堆页变化。 |
 | v1.23 | 2026-12-23 | Stage 4 对抗审查回流：fresh-tail 只在仍为空且位于链尾时允许失败清理，避免连续失败累积不可回收空页；直接 ANN API 在打开索引前判断创建 XID，避免旧快照触发 open-repair。规模验收使用完整 vacuum 并加入持续写入后的 recall@10，确认 0.861× 时长、10,100 个死元组回收和 2320→2329 的堆页变化。 |
 | v1.24 | 2026-12-23 | Stage 4 对抗审查回流：§5.4 的快照门槛补上创建事务之内按命令 ID 判断（`created_cid`）的理由。旧版本的索引项改为如实写成即时删除；§6.5 的写路径与 `IndexUndoOp::Deleted` 登记点从两处改为三处（含回填循环），7a 的任务行与依赖段同步，并写明 Stage 4 先行交付、门槛目前只作用于 HNSW。§5.4 第 4 条补上「旧页只有待回填的行才能整体释放」的前提与混排读数，§11 的读数行注明体积门槛的适用布局。第 5 条「向量不过 TOAST」与代码不符（`toastable` 对 `VECTOR` 为真，1024 维实测外置存放、重写复用旧指针），改为按 Phase 4a 的规则参与 TOAST。§12.2 的 backfill 不变量补四条：同事务快照拷贝、其余 B+Tree 的查询结果、外置向量、行选取与全表扫描一致。 |
+| v1.25 | 2026-12-24 | Stage 5 实现回流：EAM 已有完整 AMS 测试而非空壳，跨仓库作业按真实套件接入。`coding_agent` 为私有仓库，采用只读令牌与独立 PR 显式启用，默认跳过并说明原因；作业配 pgvector 服务。EAM 测试同步内核锁与 backfill 语义，不再把 `eam unlock` 或空表限制当作前提。 |
+| v1.26 | 2026-12-24 | Stage 5 对抗审查回流：EAM ref 推进到 `f1d1041`，补齐锁测试持锁后就绪同步；运行器两处命令统一为 release，本地跳过规则改为五个完整测试名。CI 的 opt-in gate 后续六步全部受条件控制，避免「打印跳过却仍 checkout」。干净钉住提交的 release 验收为 29 个 suite、609 过、0 失败、5 个按名过滤、6 个既有 ignored。GitHub 真实绿/红与故障注入当时以推送 EAM、配置凭据和独立启用 PR 为前提；EAM 提交随后已推送，GitHub 验收仍未完成。 |
+| v1.27 | 2026-12-24 | Stage 5 对抗审查回流：§10.1 改为作业级 skipped 语义、启用后缺令牌失败与零测试注解，并明确服务容器也受作业门控。补密钥隔离、锁定依赖、健康检查、digest/SHA/超时/权限等加固及 bash 3.2 兼容。EAM backfill 验收必须证明已有行通过 HNSW 命中且未退回精确扫描；零行回填变异已被两条测试抓住，测试修复提交为 `c3d9d09`，按选择暂不推送。CI stable 1.100.1 的 8 处 `chunks_exact` 全部改为 `as_chunks`，全矩阵 Clippy 与 MSRV 1.89 通过，受影响 crate 的 485 条回归全过；`c3d9d09` 干净归档的 release 契约为 29 个 suite、609 过、0 失败、5 个按名过滤、6 个既有 ignored。`main` 绿色基线仍如实标为未满足。 |
+| v1.28 | 2026-12-25 | Stage 5 对抗审查回流：§10.1 与 §10.3 改为按 metadata 的 AMS 相关 target 选面，消除 PG-only 抖动对 AMS PR 的误伤；零测试闸门同时检查 `ams_*` target 数和实际测试数。默认校验 pin/洁净度，CI 校验远端 ref 可达；开发态 drift 放行必须显式开启。记录 `--locked` 的跨仓库依赖耦合、SHA 钉扎理由与 DSN 对齐。无跳过开关、强制外部 PG 的最终验收为 9 个 suite、130 条发现、127 过、0 失败、3 个既有 ignored、0 过滤。 |

@@ -301,11 +301,7 @@ fn read_vecs_stream<T, R: Read>(
                 buf.len()
             )));
         }
-        out.push(
-            buf.chunks_exact(4)
-                .map(|c| parse([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        );
+        out.push(buf.as_chunks::<4>().0.iter().map(|c| parse(*c)).collect());
     }
 
     // Growth probe (2026-09-07, Stage D review round 4 P1): the loop ended

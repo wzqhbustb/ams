@@ -256,3 +256,69 @@ jobs:
         run: cargo test -p pg-am-hnsw --release --test m5_recall_after_recovery
         env:
           M4_REQUIRE_DATASET: "1"
+
+  eam-contract:
+    name: EAM contract
+    # A disabled optional job is reported as skipped, not as a green check.
+    # Job-level evaluation also prevents the service container from starting.
+    if: ${{ vars.EAM_CONTRACT_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # pgvector/pgvector:pg17, pinned by digest as in EAM's own CI.
+        image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      EAM_TEST_PG_DSN: postgres://postgres:postgres@localhost:5432/postgres
+      EAM_TEST_REQUIRE_PG: "1"
+    steps:
+      # This job handles a private-repository token. Unlike the tag-based jobs
+      # above, every third-party action here is pinned by full commit SHA so a
+      # moved tag cannot turn into a credential-theft path.
+      - name: Check private-repository credentials
+        env:
+          CODING_AGENT_READ_TOKEN: ${{ secrets.CODING_AGENT_READ_TOKEN }}
+        run: |
+          if [[ -z "$CODING_AGENT_READ_TOKEN" ]]; then
+            echo "::error::CODING_AGENT_READ_TOKEN is required when EAM_CONTRACT_ENABLED=true."
+            exit 1
+          fi
+      - name: Checkout AMS
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: pg_rust
+      - name: Checkout coding_agent
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: wzqhbustb/coding_agent
+          token: ${{ secrets.CODING_AGENT_READ_TOKEN }}
+          path: coding_agent
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the pinned EAM revision
+        run: |
+          pin=$(cat pg_rust/.github/eam-ref)
+          if [[ -z "$(git -C coding_agent for-each-ref --contains "$pin" --format='%(refname)' refs/remotes/ refs/tags/)" ]]; then
+            echo "::error::Pinned EAM commit $pin is not reachable from any fetched remote ref."
+            exit 1
+          fi
+          git -C coding_agent checkout "$pin"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: coding_agent/eam -> target
+      # --locked also covers AMS's path dependencies: an AMS dependency change
+      # requires regenerating EAM's lockfile and advancing .github/eam-ref.
+      - name: Run the EAM contract suite
+        run: pg_rust/scripts/eam_contract.sh coding_agent/eam

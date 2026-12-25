@@ -218,8 +218,10 @@ fn decode_payload(column: ColumnType, payload: Vec<u8>) -> Result<Datum> {
             }
             Ok(Datum::Vector(
                 payload
-                    .chunks_exact(4)
-                    .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four-byte chunk")))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes))
                     .collect(),
             ))
         }

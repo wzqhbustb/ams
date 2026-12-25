@@ -104,7 +104,7 @@ fn parse(buf: &[u8]) -> std::result::Result<Vec<(TxnId, TxnState)>, String> {
         ));
     }
     let mut entries = Vec::with_capacity(count);
-    for chunk in entries_bytes.chunks_exact(9) {
+    for chunk in entries_bytes.as_chunks::<9>().0 {
         let xid = TxnId(u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes")));
         let state = match chunk[8] {
             1 => TxnState::Committed,
