@@ -1,6 +1,6 @@
 //! Built-in type definitions (tech-selection §5.2).
 //!
-//! The engine hardcodes eight built-in types here; there is no `CREATE TYPE` at
+//! The engine hardcodes ten built-in types here; there is no `CREATE TYPE` at
 //! runtime. OIDs use the PostgreSQL conventional values so dumps and mental
 //! models transfer directly. `timestamptz` is 1184 (1114 is `timestamp`
 //! without time zone in PostgreSQL, which M2 does not have).
@@ -14,8 +14,12 @@ use crate::TypeOid;
 pub const INT4_OID: TypeOid = TypeOid(Oid(23));
 /// PostgreSQL-conventional OID of `int8`.
 pub const INT8_OID: TypeOid = TypeOid(Oid(20));
+/// PostgreSQL-conventional OID of `float4`.
+pub const FLOAT4_OID: TypeOid = TypeOid(Oid(700));
 /// PostgreSQL-conventional OID of `float8`.
 pub const FLOAT8_OID: TypeOid = TypeOid(Oid(701));
+/// PostgreSQL-conventional OID of `bool`.
+pub const BOOL_OID: TypeOid = TypeOid(Oid(16));
 /// PostgreSQL-conventional OID of `text`.
 pub const TEXT_OID: TypeOid = TypeOid(Oid(25));
 /// PostgreSQL-conventional OID of `bytea`.
@@ -62,7 +66,7 @@ pub struct BuiltinType {
 }
 
 /// All built-in types, in bootstrap write order.
-pub const BUILTIN_TYPES: [BuiltinType; 8] = [
+pub const BUILTIN_TYPES: [BuiltinType; 10] = [
     BuiltinType {
         oid: INT4_OID,
         name: "int4",
@@ -76,10 +80,22 @@ pub const BUILTIN_TYPES: [BuiltinType; 8] = [
         column_type: ColumnType::Int8,
     },
     BuiltinType {
+        oid: FLOAT4_OID,
+        name: "float4",
+        len: 4,
+        column_type: ColumnType::Float4,
+    },
+    BuiltinType {
         oid: FLOAT8_OID,
         name: "float8",
         len: 8,
         column_type: ColumnType::Float8,
+    },
+    BuiltinType {
+        oid: BOOL_OID,
+        name: "bool",
+        len: 1,
+        column_type: ColumnType::Bool,
     },
     BuiltinType {
         oid: TEXT_OID,

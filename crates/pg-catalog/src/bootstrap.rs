@@ -266,6 +266,7 @@ fn bootstrap_rows(def: &SystemTableDef) -> Vec<Vec<Option<Datum>>> {
                         // M2 has no bool type: 0/1 in an Int4 column (§5.1).
                         Some(Datum::Int4(col.not_null as i32)),
                         Some(Datum::Int4(!col.not_null as i32)),
+                        None,
                     ]
                 })
             })
@@ -327,13 +328,13 @@ mod tests {
     #[test]
     fn bootstrap_row_counts() {
         assert_eq!(bootstrap_rows(&crate::system_tables::PG_CLASS).len(), 6);
-        // 6 + 7 + 3 + 2 + 5 + 4 columns across the six system tables.
+        // 6 + 8 + 3 + 2 + 6 + 4 columns across the six system tables.
         assert_eq!(
             bootstrap_rows(&crate::system_tables::PG_ATTRIBUTE).len(),
-            6 + 7 + 3 + 2 + 5 + 4
+            6 + 8 + 3 + 2 + 6 + 4
         );
-        // Eight built-in scalar types plus the dynamically-dimensioned VECTOR.
-        assert_eq!(bootstrap_rows(&crate::system_tables::PG_TYPE).len(), 9);
+        // Ten built-in scalar types plus the dynamically-dimensioned VECTOR.
+        assert_eq!(bootstrap_rows(&crate::system_tables::PG_TYPE).len(), 11);
         assert_eq!(bootstrap_rows(&crate::system_tables::PG_AM).len(), 5);
         assert!(bootstrap_rows(&crate::system_tables::PG_INDEX).is_empty());
         assert!(bootstrap_rows(&crate::system_tables::PG_RELPAGES).is_empty());

@@ -172,9 +172,11 @@ use crate::error::{EngineError, Result};
 use crate::planner::{AmKind, InvertedIndexMetadata};
 use crate::query_stats::{ExecutionPath, QueryStatEntry, QueryStats, DEFAULT_QUERY_STATS_CAPACITY};
 use crate::sequence::{
-    attrdefaults_table, sequence_class_row, sequences_table, SequenceManager,
-    PG_RUST_ATTRDEFAULTS_NAME, PG_RUST_ATTRDEFAULTS_OID, PG_RUST_SEQUENCES_NAME,
-    PG_RUST_SEQUENCES_OID, RELKIND_INTERNAL, RELKIND_SEQUENCE,
+    attrdefaults_table, decode_default_payload, decode_sequence_oid_payload,
+    encode_default_payload, sequence_class_row, sequence_oid_payload, sequences_table,
+    SequenceManager, DEFAULT_KIND_CONSTANT, DEFAULT_KIND_SEQUENCE, PG_RUST_ATTRDEFAULTS_NAME,
+    PG_RUST_ATTRDEFAULTS_OID, PG_RUST_SEQUENCES_NAME, PG_RUST_SEQUENCES_OID, RELKIND_INTERNAL,
+    RELKIND_SEQUENCE,
 };
 use crate::session::SqlSession;
 use crate::sql::{
@@ -497,7 +499,7 @@ pub struct TableEntry {
     pub oid: Oid,
     /// Head of the table's on-disk page chain (`pg_rust_relpages.first_page`).
     pub first_page: PageId,
-    /// Column schema in `attnum` order.
+    /// Column schema in `attnum` order, including constant defaults.
     pub columns: Vec<ColumnDef>,
     /// Optional sequence OID used as each column's default value.
     pub defaults: Vec<Option<Oid>>,
@@ -507,12 +509,17 @@ pub struct TableEntry {
     pub toast: Option<ToastRelation>,
 }
 
+#[derive(Debug, Clone)]
+struct StoredDefault {
+    sequence_oid: Option<Oid>,
+    value: phase_e::DefaultValue,
+}
+
 /// One entry of the engine's in-memory index registry (M2b Stage M wave 2).
 ///
 /// Mirrors one `pg_index` row plus the index's `pg_rust_relpages` entry
-/// (whose `first_page` is the B+Tree **meta page**) and its single
-/// `pg_attribute` row (whose `attname` mirrors the indexed column, as in
-/// PostgreSQL). Rebuilt at open by scanning the `pg_index` heap chain;
+/// (whose `first_page` is the B+Tree **meta page**) and its ordered
+/// `pg_attribute` key rows. Rebuilt at open by scanning the `pg_index` heap chain;
 /// committed entries
 /// may be removed by `DROP INDEX`, while transaction-local overlays carry
 /// uncommitted CREATE/DROP generations.
@@ -528,8 +535,15 @@ pub struct IndexEntry {
     pub index_oid: Oid,
     /// The indexed table's OID (`pg_index.indrelid`).
     pub table_oid: Oid,
-    /// The indexed column's name (from the index's `pg_attribute` row).
+    /// The first indexed column's name (from the index's `pg_attribute` row).
     pub column: String,
+    /// Every key column in index order. Non-B+Tree indexes have one entry.
+    pub columns: Vec<String>,
+    /// Every key column's codec type in index order.
+    pub key_types: Vec<ColumnType>,
+    /// Whether the catalog declares this index unique. Constraint enforcement
+    /// and the `indisunique` write are layered on this metadata by Stage 12b.
+    pub unique: bool,
     /// The indexed column's codec type (the B+Tree key type). An HNSW index
     /// is marked by `ColumnType::Vector(dim)` (M6 Stage C); an inverted index
     /// uses `ColumnType::Text` and never interprets it as a B+Tree key; Graph
@@ -1232,7 +1246,7 @@ fn apply_index_undo(
                 .open_index(
                     undo.index.index_oid,
                     undo.index.meta_page,
-                    undo.index.key_type,
+                    btree_storage_key_type(&undo.index),
                 )
                 .and_then(|mut index| index.delete(&undo.key, undo.tid))
                 .map_err(|e| e.to_string()),
@@ -1674,7 +1688,7 @@ impl Engine {
     /// Rebuild the table registry through a fresh MVCC heap scan. Raw
     /// last-version-wins cannot distinguish an aborted DROP marker from a
     /// committed one, so recovery must use visibility rather than slot order.
-    fn default_map(&self) -> Result<HashMap<(i64, i32), Oid>> {
+    fn default_map(&self) -> Result<HashMap<(i64, i32), StoredDefault>> {
         let Some(first_page) = self
             .sequences
             .relation_pages
@@ -1722,14 +1736,15 @@ impl Engine {
             let (
                 Some(Some(Datum::Int8(rel_oid))),
                 Some(Some(Datum::Int4(attnum))),
-                Some(Some(Datum::Int8(sequence_oid))),
-            ) = (values.first(), values.get(1), values.get(2))
+                Some(Some(Datum::Int4(kind))),
+                Some(Some(Datum::Bytea(payload))),
+            ) = (values.first(), values.get(1), values.get(2), values.get(3))
             else {
                 return Err(EngineError::Corrupted(
                     "malformed pg_rust_attrdefaults row".to_string(),
                 ));
             };
-            // A pre-fix DROP could leave SERIAL metadata behind. Orphaned
+            // A pre-fix DROP could leave default metadata behind. Orphaned
             // defaults are ignored just like orphaned index catalog rows.
             if !live_tables.contains(rel_oid) {
                 continue;
@@ -1739,23 +1754,50 @@ impl Engine {
                     "invalid default attnum {attnum} for relation {rel_oid}"
                 )));
             }
-            let sequence_oid = u64::try_from(*sequence_oid).map_err(|_| {
-                EngineError::Corrupted(format!("negative default sequence OID {sequence_oid}"))
-            })?;
-            if !self
-                .sequences
-                .states
-                .lock()
-                .contains_key(&Oid(sequence_oid))
-            {
-                return Err(EngineError::Corrupted(format!(
-                    "default for relation {rel_oid} references missing sequence {sequence_oid}"
-                )));
-            }
-            if defaults
-                .insert((*rel_oid, *attnum), Oid(sequence_oid))
-                .is_some()
-            {
+            let stored = match *kind {
+                DEFAULT_KIND_SEQUENCE => {
+                    let sequence_oid = decode_sequence_oid_payload(payload)?;
+                    if !self.sequences.states.lock().contains_key(&sequence_oid) {
+                        return Err(EngineError::Corrupted(format!(
+                            "default for relation {rel_oid} references missing sequence {}",
+                            sequence_oid.0
+                        )));
+                    }
+                    StoredDefault {
+                        sequence_oid: Some(sequence_oid),
+                        value: phase_e::DefaultValue::NextVal,
+                    }
+                }
+                DEFAULT_KIND_CONSTANT => {
+                    let attributes = self.catalog.attributes_of(TableOid(Oid(*rel_oid as u64)));
+                    let attribute = attributes
+                        .iter()
+                        .find(|attribute| attribute.num == *attnum)
+                        .ok_or_else(|| {
+                            EngineError::Corrupted(format!(
+                                "default for relation {rel_oid} references missing attnum {attnum}"
+                            ))
+                        })?;
+                    let col_type = column_type_of_attr(attribute.type_oid, attribute.len)
+                        .ok_or_else(|| {
+                            EngineError::Corrupted(format!(
+                                "default for relation {rel_oid} attnum {attnum} has unknown type"
+                            ))
+                        })?;
+                    StoredDefault {
+                        sequence_oid: None,
+                        value: phase_e::DefaultValue::Const(decode_default_payload(
+                            col_type, payload,
+                        )?),
+                    }
+                }
+                other => {
+                    return Err(EngineError::Corrupted(format!(
+                        "unknown default kind {other} for relation {rel_oid} attnum {attnum}"
+                    )))
+                }
+            };
+            if defaults.insert((*rel_oid, *attnum), stored).is_some() {
                 return Err(EngineError::Corrupted(format!(
                     "duplicate default for relation {rel_oid} attnum {attnum}"
                 )));
@@ -1769,7 +1811,7 @@ impl Engine {
         heap: &HeapAM,
         txn: &TxnManager,
         clog: &dyn ClogAccessor,
-        default_map: &HashMap<(i64, i32), Oid>,
+        default_map: &HashMap<(i64, i32), StoredDefault>,
     ) -> Result<HashMap<String, TableEntry>> {
         let (snapshot, _guard) = txn.snapshot(TxnId::INVALID);
         let columns = PG_CLASS.column_types();
@@ -1851,6 +1893,13 @@ impl Engine {
                     ..Default::default()
                 });
             }
+            let mut defaults = vec![None; columns.len()];
+            for (index, column) in columns.iter_mut().enumerate() {
+                if let Some(stored) = default_map.get(&(raw_oid, index as i32 + 1)) {
+                    defaults[index] = stored.sequence_oid;
+                    column.default = Some(stored.value.clone());
+                }
+            }
             let toast = match values.get(4) {
                 Some(Some(Datum::Int8(raw_toast_oid))) if *raw_toast_oid != 0 => {
                     let toast_oid = u64::try_from(*raw_toast_oid).map_err(|_| {
@@ -1883,9 +1932,7 @@ impl Engine {
                     TableEntry {
                         oid: Oid(oid),
                         first_page: relpages.first_page,
-                        defaults: (0..columns.len())
-                            .map(|index| default_map.get(&(raw_oid, index as i32 + 1)).copied())
-                            .collect(),
+                        defaults,
                         columns,
                         toast,
                     },
@@ -1906,9 +1953,10 @@ impl Engine {
     /// engine reads it through the heap AM; rows were committed through
     /// auto-commit, so ordinary visibility applies).
     ///
-    /// Each row is joined with the catalog snapshot for the index's single
-    /// `pg_attribute` row (attnum = 1, `attname` = indexed column) and its
-    /// `pg_rust_relpages` entry (`first_page` = B+Tree meta page). A
+    /// Each row is joined with the catalog snapshot for the index's ordered
+    /// `pg_attribute` key rows and its `pg_rust_relpages` entry
+    /// (`first_page` = B+Tree meta page). `indkey` stores table attnums, while
+    /// the index's own attributes are numbered by key position. A
     /// `pg_index` row missing either is a crash-half-written index build —
     /// leaked pages, skipped with a warning (same policy as half-created
     /// tables).
@@ -1942,31 +1990,78 @@ impl Engine {
             };
             let index_oid = Oid(*indexrelid as u64);
             let table_oid = Oid(*indrelid as u64);
-            if !tables.values().any(|entry| entry.oid == table_oid) {
+            let Some(parent) = tables.values().find(|entry| entry.oid == table_oid) else {
                 // DROP TABLE leaves index rows behind, but an index whose
                 // parent is dropped is unreachable and must not be rebuilt.
                 continue;
-            }
-            let attrs = catalog.attributes_of(pg_catalog::TableOid(index_oid));
-            let relpages = catalog.relpages_of(pg_catalog::TableOid(index_oid));
-            let (Some(attr), Some(relpages)) = (attrs.first(), relpages) else {
-                tracing::warn!(
-                    index_oid = index_oid.0,
-                    "pg_index row without pg_attribute/pg_rust_relpages; skipping half-built index"
-                );
-                continue;
             };
-            let key_type = column_type_of_attr(attr.type_oid, attr.len).ok_or_else(|| {
-                EngineError::Corrupted(format!(
-                    "index {index_oid}: unknown type OID {:?} or malformed vector len {}",
-                    attr.type_oid, attr.len
-                ))
-            })?;
+            let (
+                Some(Datum::Int4(indnatts)),
+                Some(Datum::Int4(indisunique)),
+                Some(Datum::Bytea(indkey)),
+            ) = (&values[2], &values[3], &values[5])
+            else {
+                return Err(EngineError::Corrupted(
+                    "pg_index row with malformed key metadata".to_string(),
+                ));
+            };
+            let attnums = decode_indkey(indkey, *indnatts)?;
             let relation = catalog
                 .relation(pg_catalog::TableOid(index_oid))
                 .ok_or_else(|| {
                     EngineError::Corrupted(format!("index {index_oid}: missing pg_class row"))
                 })?;
+            let attrs = catalog.attributes_of(pg_catalog::TableOid(index_oid));
+            let relpages = catalog.relpages_of(pg_catalog::TableOid(index_oid));
+            let Some(relpages) = relpages else {
+                tracing::warn!(
+                    index_oid = index_oid.0,
+                    "pg_index row without pg_rust_relpages; skipping half-built index"
+                );
+                continue;
+            };
+            let mut columns = Vec::with_capacity(attnums.len());
+            let mut key_types = Vec::with_capacity(attnums.len());
+            for (key_position, table_attnum) in attnums.iter().enumerate() {
+                let table_attnum = *table_attnum;
+                let index_attnum = key_position as i32 + 1;
+                let Some(attr) = attrs.iter().find(|attr| attr.num == index_attnum) else {
+                    tracing::warn!(
+                        index_oid = index_oid.0,
+                        index_attnum,
+                        "pg_index row without every pg_attribute key; skipping half-built index"
+                    );
+                    continue;
+                };
+                let key_type = column_type_of_attr(attr.type_oid, attr.len).ok_or_else(|| {
+                    EngineError::Corrupted(format!(
+                        "index {index_oid}: unknown type OID {:?} or malformed vector len {}",
+                        attr.type_oid, attr.len
+                    ))
+                })?;
+                let parent_attr = parent
+                    .columns
+                    .get(usize::try_from(table_attnum - 1).expect("positive attnum"))
+                    .ok_or_else(|| {
+                        EngineError::Corrupted(format!(
+                            "index {index_oid}: indkey references missing parent attnum {table_attnum}"
+                        ))
+                    })?;
+                if relation.am == BTREE_AM_OID
+                    && (parent_attr.name != attr.name || parent_attr.col_type != key_type)
+                {
+                    return Err(EngineError::Corrupted(format!(
+                        "index {index_oid}: indkey/key attribute mismatch at key position {key_position}"
+                    )));
+                }
+                columns.push(attr.name.clone());
+                key_types.push(key_type);
+            }
+            if columns.len() != *indnatts as usize {
+                continue;
+            }
+            let column = columns[0].clone();
+            let key_type = key_types[0];
             let (kind, expected_am_name) = match relation.am {
                 BTREE_AM_OID => (AmKind::BTree, "btree"),
                 HNSW_AM_OID => (AmKind::Hnsw, "hnsw"),
@@ -2019,7 +2114,7 @@ impl Engine {
             };
             if matches!(kind, AmKind::Graph)
                 && (key_type != ColumnType::Bytea
-                    || graph::graph_key_kind_from_column(&attr.name).is_none())
+                    || graph::graph_key_kind_from_column(&column).is_none())
             {
                 return Err(EngineError::Corrupted(format!(
                     "graph index {index_oid} has invalid key type or column"
@@ -2031,7 +2126,10 @@ impl Engine {
                 inverted,
                 index_oid,
                 table_oid: Oid(*indrelid as u64),
-                column: attr.name.clone(),
+                column,
+                columns,
+                key_types,
+                unique: *indisunique != 0,
                 key_type,
                 meta_page: relpages.first_page,
                 map_page: (relpages.last_page != relpages.first_page).then_some(relpages.last_page),
@@ -2251,6 +2349,7 @@ impl Engine {
                             Some(Datum::Int4(index as i32 + 1)),
                             Some(Datum::Int4(0)),
                             Some(Datum::Int4(1)),
+                            None,
                         ],
                     )?;
                 }
@@ -2299,6 +2398,27 @@ impl Engine {
         Ok(attrdefaults_table(first_page))
     }
 
+    #[cfg(any(test, feature = "test-harness"))]
+    #[doc(hidden)]
+    pub fn attrdefault_count_for_test(&self, rel_oid: Oid) -> Result<usize> {
+        let (snapshot, _guard) = self.txn.snapshot(TxnId::INVALID);
+        let def = self.attrdefaults_relation()?;
+        let columns = def.column_types();
+        let rows = self.heap.scan(ScanContext {
+            rel: RelationDesc {
+                rel_oid: def.oid.raw(),
+                first_page: def.first_page,
+                columns: &columns,
+            },
+            snapshot: &snapshot,
+            clog: self.clog.as_ref(),
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, values)| values.first() == Some(&Some(Datum::Int8(rel_oid.0 as i64))))
+            .count())
+    }
+
     fn recover_sequences(&self) -> Result<()> {
         let (snapshot, _guard) = self.txn.snapshot(TxnId::INVALID);
         let scan = |def: &SystemTableDef| -> Result<Vec<(Tid, Vec<Value>)>> {
@@ -2327,15 +2447,12 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        let sequence_parents: HashMap<i64, i64> = default_rows
-            .into_iter()
-            .filter_map(|(_, values)| match (values.first(), values.get(2)) {
-                (Some(Some(Datum::Int8(rel_oid))), Some(Some(Datum::Int8(sequence_oid)))) => {
-                    Some((*sequence_oid, *rel_oid))
-                }
-                _ => None,
-            })
-            .collect();
+        let mut sequence_parents = HashMap::new();
+        for (_, values) in default_rows {
+            if let Some((rel_oid, sequence_oid)) = sequence_default_parent(&values)? {
+                sequence_parents.insert(sequence_oid, rel_oid);
+            }
+        }
         let live_classes: HashMap<i64, Vec<Value>> = class_rows
             .into_iter()
             .filter_map(|(_, values)| match values.first() {
@@ -2969,27 +3086,39 @@ impl Engine {
         columns: Vec<crate::sql::ColumnSpec>,
         txn: Option<&TxnHandle<'_>>,
     ) -> Result<Oid> {
-        let mut defaults = Vec::with_capacity(columns.len());
-        let mut sequences = Vec::new();
-        for column in &columns {
-            if column.serial {
-                let sequence_oid = self.catalog.oid_allocator().alloc();
-                let sequence_name = format!("{name}_{}_seq", column.name);
-                defaults.push(Some(sequence_oid));
-                sequences.push((sequence_oid, sequence_name));
-            } else {
-                defaults.push(None);
+        let mut schema = Vec::with_capacity(columns.len());
+        for column in columns {
+            if column.serial && column.default.is_some() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "SERIAL column {:?} cannot also declare DEFAULT",
+                    column.name
+                )));
             }
-        }
-        let schema = columns
-            .into_iter()
-            .map(|column| ColumnDef {
+            let default = if column.serial {
+                Some(phase_e::DefaultValue::NextVal)
+            } else {
+                column
+                    .default
+                    .as_ref()
+                    .map(|literal| {
+                        literal_to_value(literal, column.col_type)?
+                            .map(phase_e::DefaultValue::Const)
+                            .ok_or_else(|| {
+                                EngineError::InvalidArgument(
+                                    "DEFAULT NULL is not supported".to_string(),
+                                )
+                            })
+                    })
+                    .transpose()?
+            };
+            schema.push(ColumnDef {
                 name: column.name,
                 col_type: column.col_type,
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        self.create_table_with_defaults(name, &schema, &defaults, &sequences, txn)
+                not_null: false,
+                default,
+            });
+        }
+        self.create_table(txn, name, &schema)
     }
 
     /// Create a table and persist its schema in the catalog.
@@ -3005,10 +3134,30 @@ impl Engine {
         if schema.iter().any(|column| column.not_null) {
             return Err(EngineError::Unsupported("Phase E Stage 12a".to_string()));
         }
-        if schema.iter().any(|column| column.default.is_some()) {
-            return Err(EngineError::Unsupported("Phase E Stage 6".to_string()));
+        let mut defaults = Vec::with_capacity(schema.len());
+        let mut sequences = Vec::new();
+        for column in schema {
+            match &column.default {
+                None => defaults.push(None),
+                Some(phase_e::DefaultValue::Const(datum)) => {
+                    encode_default_payload(column.col_type, datum)?;
+                    defaults.push(None);
+                }
+                Some(phase_e::DefaultValue::NextVal) => {
+                    if !matches!(column.col_type, ColumnType::Int4 | ColumnType::Int8) {
+                        return Err(EngineError::InvalidArgument(format!(
+                            "nextval DEFAULT requires INT4 or INT8, got {:?}",
+                            column.col_type
+                        )));
+                    }
+                    let sequence_oid = self.catalog.oid_allocator().alloc();
+                    let sequence_name = format!("{name}_{}_seq", column.name);
+                    defaults.push(Some(sequence_oid));
+                    sequences.push((sequence_oid, sequence_name));
+                }
+            }
         }
-        self.create_table_with_defaults(name, schema, &vec![None; schema.len()], &[], txn)
+        self.create_table_with_defaults(name, schema, &defaults, &sequences, txn)
     }
 
     fn create_table_with_defaults(
@@ -3112,7 +3261,26 @@ impl Engine {
                         &[
                             Some(Datum::Int8(oid.0 as i64)),
                             Some(Datum::Int4(default_index as i32 + 1)),
-                            Some(Datum::Int8(defaults[default_index].unwrap().0 as i64)),
+                            Some(Datum::Int4(DEFAULT_KIND_SEQUENCE)),
+                            Some(Datum::Bytea(sequence_oid_payload(*sequence_oid))),
+                        ],
+                    )?;
+                }
+                for (attnum, column) in schema.iter().enumerate() {
+                    let Some(phase_e::DefaultValue::Const(datum)) = &column.default else {
+                        continue;
+                    };
+                    self.insert_catalog_row(
+                        snap,
+                        &default_def,
+                        &[
+                            Some(Datum::Int8(oid.0 as i64)),
+                            Some(Datum::Int4(attnum as i32 + 1)),
+                            Some(Datum::Int4(DEFAULT_KIND_CONSTANT)),
+                            Some(Datum::Bytea(encode_default_payload(
+                                column.col_type,
+                                datum,
+                            )?)),
                         ],
                     )?;
                 }
@@ -3288,6 +3456,12 @@ impl Engine {
                 // M2a ColumnDef has no nullability: nullable, not-null = 0.
                 Some(Datum::Int4(0)),
                 Some(Datum::Int4(1)),
+                match &col.default {
+                    Some(phase_e::DefaultValue::Const(datum)) => {
+                        Some(Datum::Bytea(encode_default_payload(col.col_type, datum)?))
+                    }
+                    _ => None,
+                },
             ];
             self.insert_catalog_row(snap, &PG_ATTRIBUTE, &attr_row)?;
         }
@@ -3493,6 +3667,7 @@ impl Engine {
                 )?;
                 self.drop_table_marker(snap, name, &entry)?;
                 *table_marker_written.borrow_mut() = true;
+                self.drop_constant_defaults(snap, &entry)?;
                 if self.ddl_probe_hit(phase_e::DdlProbeMark::AfterDropStaged) {
                     return Err(EngineError::Unsupported("DDL crash probe".to_string()));
                 }
@@ -3609,7 +3784,10 @@ impl Engine {
         })?;
         let parent_rows = default_rows
             .iter()
-            .filter(|(_, values)| values.first() == Some(&Some(Datum::Int8(entry.oid.0 as i64))))
+            .filter(|(_, values)| {
+                values.first() == Some(&Some(Datum::Int8(entry.oid.0 as i64)))
+                    && values.get(2) == Some(&Some(Datum::Int4(DEFAULT_KIND_SEQUENCE)))
+            })
             .collect::<Vec<_>>();
         if parent_rows.len() != serial_sequences.len() {
             return Err(EngineError::Corrupted(format!(
@@ -3624,7 +3802,8 @@ impl Engine {
             }
             let mut matching = parent_rows.iter().filter(|(_, values)| {
                 values.get(1) == Some(&Some(Datum::Int4(*attnum)))
-                    && values.get(2) == Some(&Some(Datum::Int8(sequence_oid.0 as i64)))
+                    && values.get(3)
+                        == Some(&Some(Datum::Bytea(sequence_oid_payload(*sequence_oid))))
             });
             let (default_tid, _) = matching.next().ok_or_else(|| {
                 EngineError::Corrupted(format!(
@@ -3687,7 +3866,94 @@ impl Engine {
             entry,
             &serial_sequences[..serial_count],
             sequence_states,
-        )
+        )?;
+        self.restore_constant_defaults(snap, entry)
+    }
+
+    fn drop_constant_defaults(&self, snap: &Snapshot, entry: &TableEntry) -> Result<()> {
+        let expected = entry
+            .columns
+            .iter()
+            .filter(|column| matches!(column.default, Some(phase_e::DefaultValue::Const(_))))
+            .count();
+        if expected == 0 {
+            return Ok(());
+        }
+        let default_def = self.attrdefaults_relation()?;
+        let columns = default_def.column_types();
+        let rows = self.heap.scan(ScanContext {
+            rel: RelationDesc {
+                rel_oid: default_def.oid.raw(),
+                first_page: default_def.first_page,
+                columns: &columns,
+            },
+            snapshot: snap,
+            clog: self.clog.as_ref(),
+        })?;
+        let rows = rows
+            .into_iter()
+            .filter(|(_, values)| {
+                values.first() == Some(&Some(Datum::Int8(entry.oid.0 as i64)))
+                    && values.get(2) == Some(&Some(Datum::Int4(DEFAULT_KIND_CONSTANT)))
+            })
+            .collect::<Vec<_>>();
+        if rows.len() != expected {
+            return Err(EngineError::Corrupted(format!(
+                "constant default count mismatch for table OID {}: expected {expected}, found {}",
+                entry.oid.0,
+                rows.len()
+            )));
+        }
+        for (tid, _) in rows {
+            self.delete_catalog_row(snap, &default_def, tid)?;
+        }
+        Ok(())
+    }
+
+    fn restore_constant_defaults(&self, snap: &Snapshot, entry: &TableEntry) -> Result<()> {
+        let default_def = self.attrdefaults_relation()?;
+        let columns = default_def.column_types();
+        let rows = self.heap.scan(ScanContext {
+            rel: RelationDesc {
+                rel_oid: default_def.oid.raw(),
+                first_page: default_def.first_page,
+                columns: &columns,
+            },
+            snapshot: snap,
+            clog: self.clog.as_ref(),
+        })?;
+        for (attnum, column) in entry.columns.iter().enumerate() {
+            let Some(phase_e::DefaultValue::Const(datum)) = &column.default else {
+                continue;
+            };
+            let payload = encode_default_payload(column.col_type, datum)?;
+            let existing = rows.iter().find(|(_, values)| {
+                values.first() == Some(&Some(Datum::Int8(entry.oid.0 as i64)))
+                    && values.get(1) == Some(&Some(Datum::Int4(attnum as i32 + 1)))
+                    && values.get(2) == Some(&Some(Datum::Int4(DEFAULT_KIND_CONSTANT)))
+            });
+            if let Some((_, values)) = existing {
+                if values.get(3) != Some(&Some(Datum::Bytea(payload))) {
+                    return Err(EngineError::Corrupted(format!(
+                        "constant default payload mismatch for table OID {} attnum {}",
+                        entry.oid.0,
+                        attnum + 1
+                    )));
+                }
+                continue;
+            }
+            self.insert_catalog_row(
+                snap,
+                &default_def,
+                &[
+                    Some(Datum::Int8(entry.oid.0 as i64)),
+                    Some(Datum::Int4(attnum as i32 + 1)),
+                    Some(Datum::Int4(DEFAULT_KIND_CONSTANT)),
+                    Some(Datum::Bytea(payload)),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     fn restore_serial_sequences(
@@ -3742,7 +4008,9 @@ impl Engine {
             let default_exists = default_rows.iter().any(|(_, values)| {
                 values.first() == Some(&Some(Datum::Int8(entry.oid.0 as i64)))
                     && values.get(1) == Some(&Some(Datum::Int4(*attnum)))
-                    && values.get(2) == Some(&Some(Datum::Int8(sequence_oid.0 as i64)))
+                    && values.get(2) == Some(&Some(Datum::Int4(DEFAULT_KIND_SEQUENCE)))
+                    && values.get(3)
+                        == Some(&Some(Datum::Bytea(sequence_oid_payload(*sequence_oid))))
             });
             if !default_exists {
                 self.insert_catalog_row(
@@ -3751,7 +4019,8 @@ impl Engine {
                     &[
                         Some(Datum::Int8(entry.oid.0 as i64)),
                         Some(Datum::Int4(*attnum)),
-                        Some(Datum::Int8(sequence_oid.0 as i64)),
+                        Some(Datum::Int4(DEFAULT_KIND_SEQUENCE)),
+                        Some(Datum::Bytea(sequence_oid_payload(*sequence_oid))),
                     ],
                 )?;
             }
@@ -3766,12 +4035,42 @@ impl Engine {
             crate::planner::AmKind::Inverted => INVERTED_AM_OID,
             crate::planner::AmKind::Graph => pg_am_graph::GRAPH_AM_OID,
         };
+        let attribute_types = PG_ATTRIBUTE.column_types();
+        let attributes = self.heap.scan(ScanContext {
+            rel: RelationDesc {
+                rel_oid: PG_ATTRIBUTE.oid.raw(),
+                first_page: PG_ATTRIBUTE.first_page,
+                columns: &attribute_types,
+            },
+            snapshot: snap,
+            clog: self.clog.as_ref(),
+        })?;
+        let mut col_indices = Vec::with_capacity(index.columns.len());
+        for column in &index.columns {
+            let attnum = attributes
+                .iter()
+                .find(|(_, values)| {
+                    values.first() == Some(&Some(Datum::Int8(index.table_oid.0 as i64)))
+                        && values.get(1) == Some(&Some(Datum::Text(column.clone())))
+                })
+                .and_then(|(_, values)| match values.get(4) {
+                    Some(Some(Datum::Int4(attnum))) if *attnum > 0 => Some(*attnum as usize - 1),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    EngineError::Corrupted(format!(
+                        "cannot restore index {}: table column {column:?} is missing",
+                        index.index_oid
+                    ))
+                })?;
+            col_indices.push(attnum);
+        }
         let class_tid = self.find_live_class_row(snap, index.index_oid, RELKIND_DROPPED)?;
         let class_row = vec![
             Some(Datum::Int8(index.index_oid.0 as i64)),
             Some(Datum::Text(name.to_string())),
             Some(Datum::Text(RELKIND_INDEX.to_string())),
-            Some(Datum::Int4(1)),
+            Some(Datum::Int4(index.columns.len() as i32)),
             Some(Datum::Int8(0)),
             Some(Datum::Int8(access_method_oid.0 as i64)),
         ];
@@ -3782,9 +4081,10 @@ impl Engine {
             &[
                 Some(Datum::Int8(index.index_oid.0 as i64)),
                 Some(Datum::Int8(index.table_oid.0 as i64)),
-                Some(Datum::Int4(1)),
+                Some(Datum::Int4(index.columns.len() as i32)),
+                Some(Datum::Int4(i32::from(index.unique))),
                 Some(Datum::Int4(0)),
-                Some(Datum::Int4(0)),
+                Some(Datum::Bytea(encode_indkey(&col_indices))),
             ],
         )
     }
@@ -4308,7 +4608,7 @@ impl Engine {
             Some(Datum::Int8(index.index_oid.0 as i64)),
             Some(Datum::Text(name.to_string())),
             Some(Datum::Text(RELKIND_DROPPED.to_string())),
-            Some(Datum::Int4(1)),
+            Some(Datum::Int4(index.columns.len() as i32)),
             Some(Datum::Int8(0)),
             Some(Datum::Int8(access_method_oid.0 as i64)),
         ];
@@ -4335,25 +4635,24 @@ impl Engine {
         )))
     }
 
-    /// Create a B+Tree index on `table(column)` (M2b Stage M wave 2,
-    /// blocking build) and return the index relation's OID.
+    /// Create a single-column B+Tree index on `table(column)` and return the
+    /// index relation's OID. SQL additionally accepts ordered composite keys.
     ///
     /// `txn = None` builds and publishes in one auto-commit transaction;
     /// `Some` keeps the new index private to the caller until commit.
     ///
     /// Steps: scan the table through the heap AM (visible rows only),
-    /// extract and encode the key column (SQL NULLs are **not indexed** —
-    /// an M2b simplification, matching "single-column non-null keys" scope),
+    /// extract and encode key columns (single-column SQL NULLs are not
+    /// indexed; composite keys retain NULL segments),
     /// bottom-up bulk-load the tree (one post-image FPI per page, see
     /// `pg_am_btree::BTreeAM::build_index`), and only then write the catalog
     /// rows in one auto-commit transaction:
     ///
-    /// - `pg_class`: `(oid, "{table}_{column}_idx", relkind='i', natts=1,
-    ///   toast=0, relam=BTREE_AM_OID)`;
-    /// - `pg_attribute`: one row for the index (attnum=1, attname = the
-    ///   indexed column's name, atttypid = its type — PostgreSQL's shape);
-    /// - `pg_index`: `(indexrelid=oid, indrelid=table, indnatts=1,
-    ///   indisunique=0, indisprimary=0)`;
+    /// - `pg_class`: `(oid, "{table}_{column}_idx", relkind='i', natts=key
+    ///   count, toast=0, relam=BTREE_AM_OID)`;
+    /// - `pg_attribute`: one row per key column, in key order;
+    /// - `pg_index`: identity, `indnatts`, uniqueness flags and `indkey`
+    ///   (table attnums encoded as little-endian `i16`s);
     /// - `pg_rust_relpages`: `(oid, meta_page, meta_page, 1)` — the index's
     ///   B+Tree meta page location.
     ///
@@ -4363,23 +4662,24 @@ impl Engine {
     /// after it leaves a fully built index (every page is FPI-covered and
     /// the meta record is written last by the loader).
     ///
-    /// Fails with [`EngineError::IndexExists`] if (table, column) already
-    /// has an index (currently one index per column).
+    /// Fails with [`EngineError::IndexExists`] if the table already has a
+    /// B+Tree with the same ordered key-column list.
     pub fn create_index(
         &self,
         txn: Option<&TxnHandle<'_>>,
         table: &str,
         column: &str,
     ) -> Result<Oid> {
-        self.create_index_on_named(table, column, None, txn)
+        self.create_index_on_named(table, &[column.to_string()], None, false, txn)
     }
 
     /// SQL named form of [`Self::create_index`].
     fn create_index_on_named(
         &self,
         table: &str,
-        column: &str,
+        columns: &[String],
         index_name: Option<&str>,
+        unique: bool,
         txn: Option<&TxnHandle<'_>>,
     ) -> Result<Oid> {
         let _ddl = self.ddl_lock.lock();
@@ -4389,25 +4689,46 @@ impl Engine {
                 "graph relations use only identity/out/in graph indexes".to_string(),
             ));
         }
-        let col_index = entry
-            .columns
-            .iter()
-            .position(|c| c.name == column)
-            .ok_or_else(|| {
-                EngineError::InvalidArgument(format!("table {table:?} has no column {column:?}"))
-            })?;
-        let key_type = entry.columns[col_index].col_type;
-        if !is_supported_key_type(key_type) {
-            return Err(EngineError::InvalidArgument(format!(
-                "column {column:?} of type {key_type:?} is not an indexable M2b key type"
-            )));
+        if columns.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "an index needs at least one key column".to_string(),
+            ));
         }
-        if self.index_exists_for(txn, &entry, column) {
-            return Err(EngineError::IndexExists(format!("{table}({column})")));
+        let mut col_indices = Vec::with_capacity(columns.len());
+        let mut key_types = Vec::with_capacity(columns.len());
+        for column in columns {
+            let col_index = entry
+                .columns
+                .iter()
+                .position(|candidate| candidate.name == *column)
+                .ok_or_else(|| {
+                    EngineError::InvalidArgument(format!(
+                        "table {table:?} has no column {column:?}"
+                    ))
+                })?;
+            if col_indices.contains(&col_index) {
+                return Err(EngineError::InvalidArgument(format!(
+                    "duplicate index key column {column:?}"
+                )));
+            }
+            let key_type = entry.columns[col_index].col_type;
+            if !is_supported_key_type(key_type) {
+                return Err(EngineError::InvalidArgument(format!(
+                    "column {column:?} of type {key_type:?} is not an indexable M2b key type"
+                )));
+            }
+            col_indices.push(col_index);
+            key_types.push(key_type);
+        }
+        if self.btree_index_exists_for(txn, &entry, columns) {
+            return Err(EngineError::IndexExists(format!(
+                "{table}({})",
+                columns.join(",")
+            )));
         }
         let index_name = index_name
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}_{column}_idx", entry.oid.0));
+            .unwrap_or_else(|| format!("{table}_{}_idx", columns.join("_")));
         if self.relation_name_exists_for(txn, &index_name)? {
             return Err(EngineError::IndexExists(index_name));
         }
@@ -4457,28 +4778,42 @@ impl Engine {
                 })?;
                 let mut entries = Vec::with_capacity(rows.len());
                 for (tid, values) in rows {
-                    // NULL keys are not indexed (see the fn docs).
-                    if let Some(datum) = &values[col_index] {
-                        // Post-Stage-S review H2: the scan yields the VISIBLE
-                        // version, which for a HOT chain is a `HEAP_ONLY_TUPLE`
-                        // tail that never gets index entries of its own. Build
-                        // the entry against the chain ROOT instead, so a later
-                        // key-changing update or delete — which retires entries
-                        // via `hot_chain_root` — finds it (`EntryNotFound`
-                        // otherwise, and the index would leak the deleted row
-                        // forever). Safe under the build's Exclusive table lock:
-                        // no writer can be mutating the chains mid-scan.
-                        let index_tid = self.hot_chain_root(tid)?;
-                        entries.push((encode_key(datum)?, index_tid));
-                    }
+                    let key = if col_indices.len() == 1 {
+                        // Single-column indexes retain their historical rule:
+                        // SQL NULL keys are not indexed.
+                        let Some(datum) = &values[col_indices[0]] else {
+                            continue;
+                        };
+                        encode_key(datum)?
+                    } else {
+                        // Composite indexes include NULL segments so a prefix
+                        // lookup can still find rows whose later key is NULL.
+                        let key_values = col_indices
+                            .iter()
+                            .map(|index| values[*index].clone())
+                            .collect::<Vec<_>>();
+                        pg_am_btree::encode_composite_key(&key_values)?
+                    };
+                    // Build against the HOT chain root; descendants never own
+                    // index entries of their own.
+                    let index_tid = self.hot_chain_root(tid)?;
+                    entries.push((key, index_tid));
                 }
 
                 let btree = BTreeAM::new(
                     Arc::clone(self.storage.buffer_pool()),
                     Arc::clone(self.storage.wal_writer()),
                 );
-                let index =
-                    btree.build_index_with_observer(index_oid, key_type, entries, |event| {
+                let storage_key_type = if key_types.len() == 1 {
+                    key_types[0]
+                } else {
+                    ColumnType::Bytea
+                };
+                let index = btree.build_index_with_observer(
+                    index_oid,
+                    storage_key_type,
+                    entries,
+                    |event| {
                         let result = (|| -> Result<()> {
                             match event {
                                 pg_am_btree::bulkload::BulkLoadEvent::MetaAllocated(page) => {
@@ -4538,17 +4873,19 @@ impl Engine {
                         result.map_err(|error| {
                             BTreeError::InvalidArgument(format!("DDL manifest: {error}"))
                         })
-                    })?;
+                    },
+                )?;
                 let meta_page = index.meta_page();
 
                 self.create_index_catalog_rows(
                     &snap,
                     &entry,
-                    column,
+                    columns,
                     &index_name,
                     index_oid,
                     meta_page,
                     BTREE_AM_OID,
+                    unique,
                 )?;
                 // Registry push INSIDE the lock-holding transaction (round-4
                 // P3-C): pushing after the lock released left a residual window
@@ -4561,8 +4898,11 @@ impl Engine {
                     inverted: None,
                     index_oid,
                     table_oid: entry.oid,
-                    column: column.to_string(),
-                    key_type,
+                    column: columns[0].clone(),
+                    columns: columns.to_vec(),
+                    key_types: key_types.clone(),
+                    unique: false,
+                    key_type: key_types[0],
                     meta_page,
                     map_page: None,
                     created_xid: snap.current_xid(),
@@ -4711,11 +5051,12 @@ impl Engine {
                 self.create_index_catalog_rows(
                     &snap,
                     &entry,
-                    column,
+                    &[column.to_string()],
                     &index_name,
                     index_oid,
                     PageId::INVALID,
                     INVERTED_AM_OID,
+                    false,
                 )?;
                 *pending_store.lock() = Some(store);
                 Ok(())
@@ -4739,6 +5080,9 @@ impl Engine {
                     index_oid,
                     table_oid: entry.oid,
                     column: column.to_string(),
+                    columns: vec![column.to_string()],
+                    key_types: vec![ColumnType::Text],
+                    unique: false,
                     key_type: ColumnType::Text,
                     meta_page: PageId::INVALID,
                     map_page: None,
@@ -4968,6 +5312,9 @@ impl Engine {
                     index_oid,
                     table_oid: entry.oid,
                     column: column.to_string(),
+                    columns: vec![column.to_string()],
+                    key_types: vec![ColumnType::Vector(u32::from(dim))],
+                    unique: false,
                     key_type: ColumnType::Vector(u32::from(dim)),
                     meta_page,
                     map_page: Some(map_page),
@@ -5270,6 +5617,17 @@ impl Engine {
         })
     }
 
+    fn btree_index_exists_for(
+        &self,
+        txn: Option<&TxnHandle<'_>>,
+        entry: &TableEntry,
+        columns: &[String],
+    ) -> bool {
+        self.indexes_of_for_xid(txn.map_or(TxnId::INVALID, |txn| txn.xid()), entry)
+            .iter()
+            .any(|(index, _)| index.kind == AmKind::BTree && index.columns == columns)
+    }
+
     /// Name lookup through the caller's XID and its DDL overlay. A snapshot
     /// created with TxnId::INVALID would not see the caller's own DROP.
     fn relation_name_exists_for(&self, txn: Option<&TxnHandle<'_>>, name: &str) -> Result<bool> {
@@ -5329,15 +5687,12 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        let sequence_parents: HashMap<i64, i64> = default_rows
-            .into_iter()
-            .filter_map(|(_, values)| match (values.first(), values.get(2)) {
-                (Some(Some(Datum::Int8(rel_oid))), Some(Some(Datum::Int8(sequence_oid)))) => {
-                    Some((*sequence_oid, *rel_oid))
-                }
-                _ => None,
-            })
-            .collect();
+        let mut sequence_parents = HashMap::new();
+        for (_, values) in default_rows {
+            if let Some((rel_oid, sequence_oid)) = sequence_default_parent(&values)? {
+                sequence_parents.insert(sequence_oid, rel_oid);
+            }
+        }
         let live_tables: HashSet<i64> = class_rows
             .iter()
             .filter_map(|(_, values)| match (values.first(), values.get(2)) {
@@ -5468,6 +5823,7 @@ impl Engine {
                     Some(Datum::Int4(1)),
                     Some(Datum::Int4(0)),
                     Some(Datum::Int4(1)),
+                    None,
                 ],
             ),
             (
@@ -5478,6 +5834,7 @@ impl Engine {
                     Some(Datum::Int4(1)),
                     Some(Datum::Int4(0)),
                     Some(Datum::Int4(0)),
+                    Some(Datum::Bytea(vec![1, 0])),
                 ],
             ),
             (
@@ -5730,6 +6087,9 @@ impl Engine {
             index_oid: idx.index_oid,
             table_oid: idx.table_oid,
             column: idx.column.clone(),
+            columns: vec![idx.column.clone()],
+            key_types: vec![ColumnType::Int8],
+            unique: false,
             key_type: ColumnType::Int8,
             meta_page: map_page,
             map_page: None,
@@ -6239,47 +6599,59 @@ impl Engine {
         &self,
         snap: &Snapshot,
         entry: &TableEntry,
-        column: &str,
+        columns: &[String],
         index_name: &str,
         index_oid: Oid,
         meta_page: PageId,
         access_method_oid: Oid,
+        _unique: bool,
     ) -> Result<()> {
-        let col_index = entry
-            .columns
+        let col_indices = columns
             .iter()
-            .position(|c| c.name == column)
-            .expect("create_index validated the column");
-        let (type_oid, len) = type_oid_of(entry.columns[col_index].col_type)?;
+            .map(|column| {
+                entry
+                    .columns
+                    .iter()
+                    .position(|candidate| candidate.name == *column)
+                    .expect("create_index validated every key column")
+            })
+            .collect::<Vec<_>>();
 
         let class_row = vec![
             Some(Datum::Int8(index_oid.0 as i64)),
             Some(Datum::Text(index_name.to_string())),
             Some(Datum::Text(RELKIND_INDEX.to_string())),
-            Some(Datum::Int4(1)),
+            Some(Datum::Int4(columns.len() as i32)),
             Some(Datum::Int8(0)),
             Some(Datum::Int8(access_method_oid.0 as i64)),
         ];
         self.insert_catalog_row(snap, &PG_CLASS, &class_row)?;
 
-        let attr_row = vec![
-            Some(Datum::Int8(index_oid.0 as i64)),
-            Some(Datum::Text(column.to_string())),
-            Some(Datum::Int8(type_oid.raw().0 as i64)),
-            Some(Datum::Int4(len)),
-            Some(Datum::Int4(1)),
-            Some(Datum::Int4(0)),
-            Some(Datum::Int4(1)),
-        ];
-        self.insert_catalog_row(snap, &PG_ATTRIBUTE, &attr_row)?;
+        for (key_attnum, col_index) in col_indices.iter().enumerate() {
+            let column = &entry.columns[*col_index];
+            let (type_oid, len) = type_oid_of(column.col_type)?;
+            let attr_row = vec![
+                Some(Datum::Int8(index_oid.0 as i64)),
+                Some(Datum::Text(column.name.clone())),
+                Some(Datum::Int8(type_oid.raw().0 as i64)),
+                Some(Datum::Int4(len)),
+                Some(Datum::Int4(key_attnum as i32 + 1)),
+                Some(Datum::Int4(0)),
+                Some(Datum::Int4(1)),
+                None,
+            ];
+            self.insert_catalog_row(snap, &PG_ATTRIBUTE, &attr_row)?;
+        }
 
         let index_row = vec![
             Some(Datum::Int8(index_oid.0 as i64)),
             Some(Datum::Int8(entry.oid.0 as i64)),
-            Some(Datum::Int4(1)),
-            // indisunique / indisprimary: M2b builds non-unique indexes only.
+            Some(Datum::Int4(columns.len() as i32)),
+            // Stage 12b will enable uniqueness checking and set indisunique.
+            // Until then the catalog must not claim an invariant we do not enforce.
             Some(Datum::Int4(0)),
             Some(Datum::Int4(0)),
+            Some(Datum::Bytea(encode_indkey(&col_indices))),
         ];
         self.insert_catalog_row(snap, &PG_INDEX, &index_row)?;
 
@@ -6323,9 +6695,20 @@ impl Engine {
         // `_guard`: registered for this call frame (M3 Stage A, §3.3).
         let (mut snap, _guard) = self.txn.snapshot(TxnId::INVALID);
         snap.advance_curcid();
-        let index = self.btree_index(table, column)?;
-        let key_bytes = encode_key(key)?;
-        for tid in index.lookup_all(&key_bytes)? {
+        let (index, index_entry) =
+            self.btree_index_with_metadata_for_xid(TxnId::INVALID, table, column)?;
+        let candidates = if index_entry.columns.len() > 1 {
+            let prefix = pg_am_btree::encode_composite_key(&[Some(key.clone())])?;
+            index
+                .range_scan(Some(prefix.as_slice()), None)?
+                .into_iter()
+                .take_while(|(candidate, _)| candidate.starts_with(&prefix))
+                .map(|(_, tid)| tid)
+                .collect::<Vec<_>>()
+        } else {
+            index.lookup_all(&encode_key(key)?)?
+        };
+        for tid in candidates {
             if let Some(visible_tid) = self.heap_tuple_visible(&snap, tid)? {
                 return Ok(Some(visible_tid));
             }
@@ -6432,6 +6815,16 @@ impl Engine {
         table: &str,
         column: &str,
     ) -> Result<pg_am_btree::BTreeIndex> {
+        self.btree_index_with_metadata_for_xid(xid, table, column)
+            .map(|(index, _)| index)
+    }
+
+    pub(crate) fn btree_index_with_metadata_for_xid(
+        &self,
+        xid: TxnId,
+        table: &str,
+        column: &str,
+    ) -> Result<(pg_am_btree::BTreeIndex, IndexEntry)> {
         let entry = self.table_entry_for_xid(xid, table)?;
         let idx = self
             .indexes_of_for_xid(xid, &entry)
@@ -6439,11 +6832,25 @@ impl Engine {
             .find(|(e, _)| matches!(e.kind, AmKind::BTree) && e.column.eq_ignore_ascii_case(column))
             .map(|(e, _)| e)
             .ok_or_else(|| EngineError::IndexNotFound(format!("{table}({column})")))?;
-        let btree = BTreeAM::new(
-            Arc::clone(self.storage.buffer_pool()),
-            Arc::clone(self.storage.wal_writer()),
-        );
-        Ok(btree.open_index(idx.index_oid, idx.meta_page, idx.key_type)?)
+        let btree = self.open_btree(&idx)?;
+        Ok((btree, idx))
+    }
+
+    pub(crate) fn btree_index_by_oid_for_xid(
+        &self,
+        xid: TxnId,
+        table: &str,
+        index_oid: Oid,
+    ) -> Result<(pg_am_btree::BTreeIndex, IndexEntry)> {
+        let entry = self.table_entry_for_xid(xid, table)?;
+        let index = self
+            .indexes_of_for_xid(xid, &entry)
+            .into_iter()
+            .map(|(index, _)| index)
+            .find(|index| index.index_oid == index_oid && index.kind == AmKind::BTree)
+            .ok_or_else(|| EngineError::IndexNotFound(format!("index OID {index_oid}")))?;
+        let btree = self.open_btree(&index)?;
+        Ok((btree, index))
     }
 
     /// The live index registry entries (testing / diagnostics).
@@ -7317,15 +7724,14 @@ impl Engine {
 
         // B+Tree index maintenance (skip HNSW and inverted: their graph /
         // Tier 2 WAL consumer owns maintenance, never this B+Tree loop).
-        for (idx, col_index) in &indexes {
+        for (idx, _) in &indexes {
             if matches!(idx.kind, AmKind::Inverted) {
                 continue;
             }
             if matches!(idx.key_type, ColumnType::Vector(_)) {
                 continue;
             }
-            if let Some(datum) = &values[*col_index] {
-                let key = encode_key(datum)?;
+            if let Some(key) = encode_index_key_for_values(idx, entry, values)? {
                 self.open_btree(idx)?.insert(&key, out_tid)?;
                 self.record_index_undo(
                     snap.current_xid(),
@@ -7481,9 +7887,15 @@ impl Engine {
             Some(&old_raw_values),
         )?;
         let hot_eligible = !indexes.is_empty()
-            && indexes
-                .iter()
-                .all(|(_, col_idx)| old_values.get(*col_idx) == values.get(*col_idx));
+            && indexes.iter().all(|(index, _)| {
+                index.columns.iter().all(|column| {
+                    entry
+                        .columns
+                        .iter()
+                        .position(|candidate| candidate.name == *column)
+                        .is_some_and(|position| old_values.get(position) == values.get(position))
+                })
+            });
         let mut out_tid = Tid {
             page_id: PageId::INVALID,
             slot_id: 0,
@@ -7512,7 +7924,7 @@ impl Engine {
             } else {
                 self.hot_chain_root(tid)?
             };
-            for (idx, col_index) in &indexes {
+            for (idx, _) in &indexes {
                 if matches!(idx.kind, AmKind::Inverted) {
                     continue;
                 }
@@ -7520,8 +7932,7 @@ impl Engine {
                     continue;
                 }
                 let mut index = self.open_btree(idx)?;
-                if let Some(new_datum) = &values[*col_index] {
-                    let key = encode_key(new_datum)?;
+                if let Some(key) = encode_index_key_for_values(idx, &entry, values)? {
                     index.insert(&key, out_tid)?;
                     self.record_index_undo(
                         snap.current_xid(),
@@ -7663,13 +8074,12 @@ impl Engine {
                 })?;
                 self.hnsw_map_put_txn(snap.current_xid(), hnsw, node_id, out_tid)?;
 
-                for (idx, col_index) in &indexes {
+                for (idx, _) in &indexes {
                     if matches!(idx.kind, AmKind::Inverted) {
                         continue;
                     }
                     let mut index = self.open_btree(idx)?;
-                    if let Some(new_datum) = &old_values[*col_index] {
-                        let key = encode_key(new_datum)?;
+                    if let Some(key) = encode_index_key_for_values(idx, entry, &old_values)? {
                         index.insert(&key, out_tid)?;
                         self.record_index_undo(
                             snap.current_xid(),
@@ -7858,7 +8268,7 @@ impl Engine {
 
             // Phase 4: push-mode index cleanup, one descent per (key, tid)
             // per index (batch interfaces are Phase 5b, §4.3).
-            for (idx, col_index) in &self.indexes_of(&entry) {
+            for (idx, _) in &self.indexes_of(&entry) {
                 if matches!(idx.kind, AmKind::Graph) {
                     let kind = graph::graph_key_kind_from_column(&idx.column).ok_or_else(|| {
                         EngineError::Corrupted(format!(
@@ -7966,11 +8376,9 @@ impl Engine {
                 }
                 let mut index = self.open_btree(idx)?;
                 for (tid, values) in &keys {
-                    // NULL keys carry no entry (the online convention).
-                    let Some(datum) = &values[*col_index] else {
+                    let Some(key) = encode_index_key_for_values(idx, &entry, values)? else {
                         continue;
                     };
-                    let key = encode_key(datum)?;
                     match index.delete(&key, *tid) {
                         Ok(()) => stats.index_entries_removed += 1,
                         // §4.3: eager maintenance removed it long ago.
@@ -8067,7 +8475,7 @@ impl Engine {
             Arc::clone(self.storage.buffer_pool()),
             Arc::clone(self.storage.wal_writer()),
         );
-        Ok(btree.open_index(idx.index_oid, idx.meta_page, idx.key_type)?)
+        Ok(btree.open_index(idx.index_oid, idx.meta_page, btree_storage_key_type(idx))?)
     }
 
     /// Append one index maintenance op to the per-transaction undo log
@@ -8398,10 +8806,11 @@ impl Engine {
     /// Execute a SQL statement with typed `$1..$n` bind parameters.
     ///
     /// Parameters replace [`Literal::Param`] nodes in the parsed AST; they are
-    /// never interpolated into SQL text. Int4, Int8, Float8, Text, Vector, and
-    /// NULL values are supported. Types must match the inferred column type
-    /// exactly, including a vector's dimension; in particular, Text is not
-    /// implicitly decoded as Vector. The parameter slice length must equal the
+    /// never interpolated into SQL text. Scalar, Vector, and NULL values are
+    /// supported. Types must match the inferred column type exactly, including
+    /// a vector's dimension; Text is not implicitly decoded as Vector. The one
+    /// Phase E exception is ISO 8601 Text bound to TIMESTAMPTZ. The parameter
+    /// slice length must equal the
     /// greatest referenced index (unused gaps remain valid, as in PostgreSQL).
     /// Query statistics retain the original SQL text, including placeholders.
     pub fn exec_with_params(
@@ -8679,13 +9088,15 @@ impl Engine {
             }
             Statement::CreateIndex {
                 table,
-                column,
+                columns,
+                unique,
                 name,
                 method,
                 opclass,
                 fulltext_index,
                 if_not_exists,
             } => {
+                let column = columns[0].clone();
                 if method == Some(sql::IndexMethod::Inverted) {
                     if fulltext_index.as_deref().unwrap_or("bm25") != "bm25" {
                         return Err(EngineError::Unsupported(
@@ -8752,7 +9163,7 @@ impl Engine {
                     ));
                 }
                 finish_create_index(
-                    self.create_index_on_named(&table, &column, name.as_deref(), None)
+                    self.create_index_on_named(&table, &columns, name.as_deref(), unique, None)
                         .map(|_| QueryResult::Ok),
                     if_not_exists,
                 )
@@ -9015,13 +9426,15 @@ impl Engine {
             }
             Statement::CreateIndex {
                 table,
-                column,
+                columns,
+                unique,
                 name,
                 method,
                 opclass,
                 fulltext_index,
                 if_not_exists,
             } => {
+                let column = columns[0].clone();
                 if method == Some(sql::IndexMethod::Inverted) {
                     if fulltext_index.as_deref().unwrap_or("bm25") != "bm25" {
                         return Err(EngineError::Unsupported(
@@ -9092,8 +9505,14 @@ impl Engine {
                 }
                 drop(snap);
                 finish_create_index(
-                    self.create_index_on_named(&table, &column, name.as_deref(), Some(handle))
-                        .map(|_| QueryResult::Ok),
+                    self.create_index_on_named(
+                        &table,
+                        &columns,
+                        name.as_deref(),
+                        unique,
+                        Some(handle),
+                    )
+                    .map(|_| QueryResult::Ok),
                     if_not_exists,
                 )
             }
@@ -10588,6 +11007,122 @@ fn ensure_finite_vector_components(vector: &[f32], description: &str) -> Result<
     Ok(())
 }
 
+/// `pg_index.indkey`: one-based attribute numbers as little-endian `i16`s.
+fn encode_indkey(columns: &[usize]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(columns.len() * 2);
+    for column in columns {
+        let attnum = i16::try_from(*column + 1).expect("heap natts fits in i16");
+        bytes.extend_from_slice(&attnum.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_indkey(payload: &[u8], indnatts: i32) -> Result<Vec<i32>> {
+    let count = usize::try_from(indnatts)
+        .map_err(|_| EngineError::Corrupted(format!("negative pg_index.indnatts {indnatts}")))?;
+    if count == 0 || payload.len() != count * 2 {
+        return Err(EngineError::Corrupted(format!(
+            "pg_index.indkey has {} bytes for indnatts {indnatts}",
+            payload.len()
+        )));
+    }
+    payload
+        .chunks_exact(2)
+        .map(|bytes| {
+            let attnum = i16::from_le_bytes(bytes.try_into().expect("two-byte chunk"));
+            if attnum <= 0 {
+                Err(EngineError::Corrupted(format!(
+                    "invalid pg_index.indkey attnum {attnum}"
+                )))
+            } else {
+                Ok(attnum as i32)
+            }
+        })
+        .collect()
+}
+
+fn btree_storage_key_type(index: &IndexEntry) -> ColumnType {
+    if index.kind == AmKind::BTree && index.columns.len() > 1 {
+        ColumnType::Bytea
+    } else {
+        index.key_type
+    }
+}
+
+/// Rebuild one index key from a heap row. Composite indexes retain NULL
+/// segments; single-column indexes keep their historical NULL exclusion.
+fn encode_index_key_for_values(
+    index: &IndexEntry,
+    entry: &TableEntry,
+    values: &[Value],
+) -> Result<Option<Vec<u8>>> {
+    if index.kind == AmKind::BTree && index.columns.len() > 1 {
+        let key_values = index
+            .columns
+            .iter()
+            .map(|column| {
+                let position = entry
+                    .columns
+                    .iter()
+                    .position(|candidate| candidate.name == *column)
+                    .ok_or_else(|| {
+                        EngineError::Corrupted(format!(
+                            "index {} references missing column {column:?}",
+                            index.index_oid
+                        ))
+                    })?;
+                Ok(values[position].clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Some(pg_am_btree::encode_composite_key(&key_values)?));
+    }
+    let position = entry
+        .columns
+        .iter()
+        .position(|candidate| candidate.name == index.column)
+        .ok_or_else(|| {
+            EngineError::Corrupted(format!(
+                "index {} references missing column {:?}",
+                index.index_oid, index.column
+            ))
+        })?;
+    values[position]
+        .as_ref()
+        .map(encode_key)
+        .transpose()
+        .map_err(EngineError::from)
+}
+
+/// Extract `(parent relation OID, sequence OID)` from a sequence-backed default.
+fn sequence_default_parent(values: &[Value]) -> Result<Option<(i64, i64)>> {
+    if values.get(2) != Some(&Some(Datum::Int4(DEFAULT_KIND_SEQUENCE))) {
+        return Ok(None);
+    }
+    let (Some(Some(Datum::Int8(rel_oid))), Some(Some(Datum::Bytea(payload)))) =
+        (values.first(), values.get(3))
+    else {
+        return Err(EngineError::Corrupted(
+            "malformed sequence pg_rust_attrdefaults row".to_string(),
+        ));
+    };
+    Ok(Some((
+        *rel_oid,
+        decode_sequence_oid_payload(payload)?.0 as i64,
+    )))
+}
+
+/// Narrow a floating-point literal to FLOAT4 without silently overflowing or
+/// underflowing a finite value. NaN and infinities are valid type values.
+fn float4_from_f64(value: f64) -> Result<f32> {
+    let narrowed = value as f32;
+    if value.is_finite() && (narrowed.is_infinite() || (narrowed == 0.0 && value != 0.0)) {
+        return Err(EngineError::InvalidArgument(format!(
+            "FLOAT4 value {value} is out of range"
+        )));
+    }
+    Ok(narrowed)
+}
+
 /// Convert a SQL `Literal` to a heap `Value` (`Option<Datum>`) given the
 /// target column type.
 fn literal_to_value(lit: &Literal, col_type: ColumnType) -> Result<Value> {
@@ -10599,7 +11134,16 @@ fn literal_to_value(lit: &Literal, col_type: ColumnType) -> Result<Value> {
         }
         (Literal::Int(n), ColumnType::Int8) => Ok(Some(Datum::Int8(*n))),
         (Literal::Int(n), ColumnType::Timestamptz) => Ok(Some(Datum::Timestamptz(*n))),
+        (Literal::Int(n), ColumnType::Float4) => {
+            Ok(Some(Datum::Float4(float4_from_f64(*n as f64)?)))
+        }
+        (Literal::Int(n), ColumnType::Float8) => Ok(Some(Datum::Float8(*n as f64))),
+        (Literal::Float(f), ColumnType::Float4) => Ok(Some(Datum::Float4(float4_from_f64(*f)?))),
         (Literal::Float(f), ColumnType::Float8) => Ok(Some(Datum::Float8(*f))),
+        (Literal::Bool(value), ColumnType::Bool) => Ok(Some(Datum::Bool(*value))),
+        (Literal::Str(s), ColumnType::Timestamptz) => Ok(Some(Datum::Timestamptz(
+            crate::time_literal::parse_timestamptz(s)?,
+        ))),
         (Literal::Str(s), ColumnType::Text) => Ok(Some(Datum::Text(s.clone()))),
         (Literal::Str(s), ColumnType::Bytea) => Ok(Some(Datum::Bytea(s.clone().into_bytes()))),
         (Literal::Str(s), ColumnType::Jsonb) => {
@@ -10698,21 +11242,44 @@ impl Engine {
             if !is_default {
                 continue;
             }
-            let sequence_oid = default.ok_or_else(|| {
-                EngineError::InvalidArgument(format!(
-                    "column {:?} has no DEFAULT",
-                    entry.columns[index].name
-                ))
-            })?;
-            let sequence = self
-                .sequence_name_for_xid(txn.map_or(TxnId::INVALID, |txn| txn.xid()), sequence_oid)?;
-            let next = self.nextval_for_xid(session, &sequence, txn)?;
-            let value = i32::try_from(next).map_err(|_| {
-                EngineError::InvalidArgument(format!(
-                    "sequence {sequence:?} value {next} is out of range for INT4"
-                ))
-            })?;
-            values[index] = Some(Datum::Int4(value));
+            if let Some(sequence_oid) = default {
+                let sequence = self.sequence_name_for_xid(
+                    txn.map_or(TxnId::INVALID, |txn| txn.xid()),
+                    *sequence_oid,
+                )?;
+                let next = self.nextval_for_xid(session, &sequence, txn)?;
+                values[index] = Some(match entry.columns[index].col_type {
+                    ColumnType::Int4 => Datum::Int4(i32::try_from(next).map_err(|_| {
+                        EngineError::InvalidArgument(format!(
+                            "sequence {sequence:?} value {next} is out of range for INT4"
+                        ))
+                    })?),
+                    ColumnType::Int8 => Datum::Int8(next),
+                    other => {
+                        return Err(EngineError::Corrupted(format!(
+                            "sequence default on non-integer column type {other:?}"
+                        )))
+                    }
+                });
+                continue;
+            }
+            match &entry.columns[index].default {
+                Some(phase_e::DefaultValue::Const(datum)) => {
+                    values[index] = Some(datum.clone());
+                }
+                Some(phase_e::DefaultValue::NextVal) => {
+                    return Err(EngineError::Corrupted(format!(
+                        "column {:?} has no sequence mapping",
+                        entry.columns[index].name
+                    )));
+                }
+                None => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "column {:?} has no DEFAULT",
+                        entry.columns[index].name
+                    )));
+                }
+            }
         }
         Ok(values)
     }
@@ -10782,6 +11349,8 @@ pub(crate) fn filter_to_predicate_with_analyzer(
             })?),
             ColumnType::Int8 => Datum::Int8(*n),
             ColumnType::Timestamptz => Datum::Timestamptz(*n),
+            ColumnType::Float4 => Datum::Float4(float4_from_f64(*n as f64)?),
+            ColumnType::Float8 => Datum::Float8(*n as f64),
             _ => {
                 return Err(EngineError::InvalidPredicate(format!(
                     "column {:?} is not numeric",
@@ -10790,16 +11359,29 @@ pub(crate) fn filter_to_predicate_with_analyzer(
             }
         },
         Literal::Float(f) => match col_type {
+            ColumnType::Float4 => Datum::Float4(float4_from_f64(*f)?),
             ColumnType::Float8 => Datum::Float8(*f),
             _ => {
                 return Err(EngineError::InvalidPredicate(format!(
-                    "column {:?} is not FLOAT8",
+                    "column {:?} is not floating-point",
+                    filter.column
+                )))
+            }
+        },
+        Literal::Bool(value) => match col_type {
+            ColumnType::Bool => Datum::Bool(*value),
+            _ => {
+                return Err(EngineError::InvalidPredicate(format!(
+                    "column {:?} is not BOOLEAN",
                     filter.column
                 )))
             }
         },
         Literal::Str(s) => match col_type {
             ColumnType::Text => Datum::Text(s.clone()),
+            ColumnType::Timestamptz => {
+                Datum::Timestamptz(crate::time_literal::parse_timestamptz(s)?)
+            }
             ColumnType::Jsonb => {
                 return Err(EngineError::InvalidPredicate(format!(
                     "JSONB column {:?} does not support comparison predicates",
@@ -11112,11 +11694,18 @@ fn parameter_to_literal(
     let Some(datum) = value else {
         return Ok(Literal::Null);
     };
+    if expected == Some(ColumnType::Timestamptz) {
+        if let Datum::Text(text) = datum {
+            return Ok(Literal::Int(crate::time_literal::parse_timestamptz(text)?));
+        }
+    }
     let (actual, literal) = match datum {
         Datum::Int4(value) => (ColumnType::Int4, Literal::Int(i64::from(*value))),
         Datum::Int8(value) => (ColumnType::Int8, Literal::Int(*value)),
         Datum::Timestamptz(value) => (ColumnType::Timestamptz, Literal::Int(*value)),
+        Datum::Float4(value) => (ColumnType::Float4, Literal::Float(f64::from(*value))),
         Datum::Float8(value) => (ColumnType::Float8, Literal::Float(*value)),
+        Datum::Bool(value) => (ColumnType::Bool, Literal::Bool(*value)),
         Datum::Text(value) => (ColumnType::Text, Literal::Str(value.clone())),
         Datum::Jsonb(value) => {
             serde_json::from_str::<serde_json::Value>(value).map_err(|error| {
@@ -12536,6 +13125,26 @@ mod tests {
         assert_eq!(
             engine.scan("t", None).unwrap()[0].1[0],
             Some(Datum::Int4(1))
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn bigserial_default_does_not_narrow_to_int4() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine.exec(None, "CREATE TABLE t (id BIGSERIAL)").unwrap();
+        let sequence_oid = engine.describe_table("t").unwrap().defaults[0].unwrap();
+        {
+            let mut states = engine.sequences.states.lock();
+            let state = states.get_mut(&sequence_oid).unwrap();
+            state.high_water = i64::from(i32::MAX);
+            state.reserved_high_water = i64::from(i32::MAX);
+        }
+        engine.exec(None, "INSERT INTO t VALUES (DEFAULT)").unwrap();
+        assert_eq!(
+            engine.scan("t", None).unwrap()[0].1[0],
+            Some(Datum::Int8(i64::from(i32::MAX) + 1))
         );
         engine.shutdown();
     }
@@ -14378,6 +14987,9 @@ mod tests {
             index_oid: Oid(9879),
             table_oid,
             column: "content".to_string(),
+            columns: vec!["content".to_string()],
+            key_types: vec![ColumnType::Text],
+            unique: false,
             key_type: ColumnType::Text,
             // This is not a B+Tree page: any accidental B+Tree open fails.
             meta_page: PageId(0),

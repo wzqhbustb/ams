@@ -1,17 +1,18 @@
 //! Order-preserving index-key encoding (tech-selection §13.1).
 //!
-//! M2b indexes are single-column; the supported key types are
-//! [`ColumnType::Int4`], [`ColumnType::Int8`], [`ColumnType::Text`] and
-//! [`ColumnType::Bytea`]. The encoding maps each type onto byte strings whose
+//! Single-column keys support integers, floats, timestamps, booleans, text
+//! and binary values. The encoding maps each type onto byte strings whose
 //! **lexicographic order equals the type's native order**, so B+Tree pages
 //! can compare encoded keys with plain `&[u8]` comparisons:
 //!
-//! - `Int4` / `Int8`: big-endian with the sign bit flipped (the standard
-//!   order-preserving trick: `i32::MIN` maps to `0x00000000`, `i32::MAX` to
-//!   `0xFFFFFFFF`).
+//! - `Int4` / `Int8` / `Timestamptz`: big-endian with the sign bit flipped.
+//! - `Float4` / `Float8`: sign-bit-flipped, with negative values inverted;
+//!   negative zero is normalized and NaN sorts after positive infinity.
 //! - `Text` / `Bytea`: raw bytes. Rust's `str`/`[u8]` ordering is already
 //!   byte-wise lexicographic, and UTF-8 byte order equals code-point order.
 //!
+//! Composite keys add a NULL marker to every segment and escape variable-width
+//! segments so their concatenation has the same column-by-column order.
 //! Decoding back to a [`Datum`] is provided for the `AccessMethod::scan`
 //! adaptation, which yields the key as a single decoded column.
 
@@ -27,11 +28,18 @@ use crate::error::{BTreeError, Result};
 /// guarantees that, so the split machinery never wedges.
 pub const MAX_INDEX_KEY_BYTES: usize = (pg_storage::types::PAGE_SIZE - 32 - 16) / 3 - 16;
 
-/// True if `key_type` is supported as an M2b index key.
+/// True if `key_type` is supported as an index key.
 pub fn is_supported_key_type(key_type: ColumnType) -> bool {
     matches!(
         key_type,
-        ColumnType::Int4 | ColumnType::Int8 | ColumnType::Text | ColumnType::Bytea
+        ColumnType::Int4
+            | ColumnType::Int8
+            | ColumnType::Float4
+            | ColumnType::Float8
+            | ColumnType::Timestamptz
+            | ColumnType::Bool
+            | ColumnType::Text
+            | ColumnType::Bytea
     )
 }
 
@@ -45,6 +53,10 @@ pub fn encode_key(datum: &Datum) -> Result<Vec<u8>> {
     let bytes = match datum {
         Datum::Int4(v) => encode_i32(*v).to_vec(),
         Datum::Int8(v) => encode_i64(*v).to_vec(),
+        Datum::Float4(v) => encode_f32(*v).to_vec(),
+        Datum::Float8(v) => encode_f64(*v).to_vec(),
+        Datum::Timestamptz(v) => encode_i64(*v).to_vec(),
+        Datum::Bool(v) => vec![u8::from(*v)],
         Datum::Text(s) => s.as_bytes().to_vec(),
         Datum::Bytea(b) => b.clone(),
         other => {
@@ -77,6 +89,36 @@ pub fn decode_key(key_type: ColumnType, bytes: &[u8]) -> Result<Datum> {
                 .map_err(|_| BTreeError::Corrupted(format!("Int8 key of {} bytes", bytes.len())))?;
             Ok(Datum::Int8(decode_i64(arr)))
         }
+        ColumnType::Float4 => {
+            let arr: [u8; 4] = bytes.try_into().map_err(|_| {
+                BTreeError::Corrupted(format!("Float4 key of {} bytes", bytes.len()))
+            })?;
+            Ok(Datum::Float4(decode_f32(arr)))
+        }
+        ColumnType::Float8 => {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+                BTreeError::Corrupted(format!("Float8 key of {} bytes", bytes.len()))
+            })?;
+            Ok(Datum::Float8(decode_f64(arr)))
+        }
+        ColumnType::Timestamptz => {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+                BTreeError::Corrupted(format!("Timestamptz key of {} bytes", bytes.len()))
+            })?;
+            Ok(Datum::Timestamptz(decode_i64(arr)))
+        }
+        ColumnType::Bool => {
+            let [value] = bytes
+                .try_into()
+                .map_err(|_| BTreeError::Corrupted(format!("Bool key of {} bytes", bytes.len())))?;
+            match value {
+                0 => Ok(Datum::Bool(false)),
+                1 => Ok(Datum::Bool(true)),
+                other => Err(BTreeError::Corrupted(format!(
+                    "Bool key has invalid byte {other}"
+                ))),
+            }
+        }
         ColumnType::Text => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|e| BTreeError::Corrupted(format!("Text key is not valid UTF-8: {e}")))?;
@@ -107,6 +149,116 @@ pub fn encode_i64(v: i64) -> [u8; 8] {
 /// Inverse of [`encode_i64`].
 pub fn decode_i64(bytes: [u8; 8]) -> i64 {
     (u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000) as i64
+}
+
+/// Order-preserving encoding of an `f32`: sign-bit-flipped, negatives inverted.
+/// Negative zero is normalized to positive zero; NaN sorts after positive infinity.
+pub fn encode_f32(v: f32) -> [u8; 4] {
+    if v.is_nan() {
+        return [0xFF; 4];
+    }
+    let v = if v == 0.0 { 0.0 } else { v };
+    let bits = v.to_bits();
+    let encoded = if bits & 0x8000_0000 == 0 {
+        bits | 0x8000_0000
+    } else {
+        !bits
+    };
+    encoded.to_be_bytes()
+}
+
+/// Inverse of [`encode_f32`].
+pub fn decode_f32(bytes: [u8; 4]) -> f32 {
+    if bytes == [0xFF; 4] {
+        return f32::NAN;
+    }
+    let bits = u32::from_be_bytes(bytes);
+    let bits = if bits & 0x8000_0000 == 0 {
+        !bits
+    } else {
+        bits & !0x8000_0000
+    };
+    f32::from_bits(bits)
+}
+
+/// Order-preserving encoding of an `f64`, with the same rules as [`encode_f32`].
+pub fn encode_f64(v: f64) -> [u8; 8] {
+    if v.is_nan() {
+        return [0xFF; 8];
+    }
+    let v = if v == 0.0 { 0.0 } else { v };
+    let bits = v.to_bits();
+    let encoded = if bits & 0x8000_0000_0000_0000 == 0 {
+        bits | 0x8000_0000_0000_0000
+    } else {
+        !bits
+    };
+    encoded.to_be_bytes()
+}
+
+/// Inverse of [`encode_f64`].
+pub fn decode_f64(bytes: [u8; 8]) -> f64 {
+    if bytes == [0xFF; 8] {
+        return f64::NAN;
+    }
+    let bits = u64::from_be_bytes(bytes);
+    let bits = if bits & 0x8000_0000_0000_0000 == 0 {
+        !bits
+    } else {
+        bits & !0x8000_0000_0000_0000
+    };
+    f64::from_bits(bits)
+}
+
+/// Encode a composite B+Tree key in column order. NULL sorts after every value.
+/// Text and binary segments escape embedded zeroes and end with `00 00`.
+pub fn encode_composite_key(values: &[Option<Datum>]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for value in values {
+        match value {
+            None => out.push(0x01),
+            Some(datum) => {
+                out.push(0x00);
+                match datum {
+                    Datum::Int4(v) => out.extend_from_slice(&encode_i32(*v)),
+                    Datum::Int8(v) => out.extend_from_slice(&encode_i64(*v)),
+                    Datum::Float4(v) => out.extend_from_slice(&encode_f32(*v)),
+                    Datum::Float8(v) => out.extend_from_slice(&encode_f64(*v)),
+                    Datum::Timestamptz(v) => out.extend_from_slice(&encode_i64(*v)),
+                    Datum::Bool(v) => out.push(u8::from(*v)),
+                    Datum::Text(s) => {
+                        for byte in s.as_bytes() {
+                            if *byte == 0 {
+                                out.extend_from_slice(&[0x00, 0xFF]);
+                            } else {
+                                out.push(*byte);
+                            }
+                        }
+                        out.extend_from_slice(&[0x00, 0x00]);
+                    }
+                    Datum::Bytea(bytes) => {
+                        for byte in bytes {
+                            if *byte == 0 {
+                                out.extend_from_slice(&[0x00, 0xFF]);
+                            } else {
+                                out.push(*byte);
+                            }
+                        }
+                        out.extend_from_slice(&[0x00, 0x00]);
+                    }
+                    other => {
+                        return Err(BTreeError::InvalidArgument(format!(
+                            "unsupported composite index key datum: {other:?}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+    if out.len() > MAX_INDEX_KEY_BYTES {
+        return Err(BTreeError::KeyTooLarge(out.len()));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -155,10 +307,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_types() {
-        assert!(matches!(
-            encode_key(&Datum::Timestamptz(0)),
-            Err(BTreeError::InvalidArgument(_))
-        ));
+        let err = encode_key(&Datum::Vector(vec![0.0])).unwrap_err();
+        assert!(matches!(err, BTreeError::InvalidArgument(_)));
         assert!(!is_supported_key_type(ColumnType::Uuid));
         assert!(is_supported_key_type(ColumnType::Int4));
     }

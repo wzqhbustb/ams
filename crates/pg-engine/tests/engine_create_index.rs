@@ -243,8 +243,7 @@ fn create_index_rejects_duplicates_and_unknown_columns() {
         Err(EngineError::TableNotFound(_))
     ));
     // Index relations must NOT appear as tables in the DML registry.
-    let table_oid = engine.describe_table("t").unwrap().oid;
-    let index_name = format!("{}_k_idx", table_oid.0);
+    let index_name = "t_k_idx".to_string();
     assert!(matches!(
         engine.scan(&index_name, None),
         Err(EngineError::TableNotFound(_))

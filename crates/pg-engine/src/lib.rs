@@ -36,6 +36,7 @@ pub mod query_stats;
 pub mod sequence;
 pub mod session;
 pub mod sql;
+mod time_literal;
 
 pub use engine::phase_e::{
     ApproxOptions, Bounds, Cmp, Cursor, DefaultValue, Filter, FilterPredicate, FilteredKnnContract,

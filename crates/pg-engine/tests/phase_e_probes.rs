@@ -7,7 +7,7 @@ use common::{
     try_exec_script,
 };
 use pg_engine::engine::phase_e::DdlProbeMark;
-use pg_engine::{ColumnDef, ColumnType, Datum, DefaultValue, EngineError};
+use pg_engine::{ColumnDef, ColumnType, Datum, EngineError};
 
 // Stage 2a: rollback hides the table and reclaims its pages.
 #[test]
@@ -59,26 +59,6 @@ fn ams_complete_schema_runs_as_one_transaction() {
     drop(engine);
     let engine = open(tmp.path());
     assert_schema(&engine, include_str!("fixtures/eam/ams_complete.sql"), 58);
-}
-
-// Baseline failure: TIMESTAMPTZ is not an indexable M2b key type.
-#[test]
-#[ignore = "Phase E Stage 6: TIMESTAMPTZ is an indexable key type"]
-fn timestamptz_is_indexable() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = open(tmp.path());
-    engine
-        .create_table(
-            None,
-            "events",
-            &[ColumnDef {
-                name: "at".to_string(),
-                col_type: ColumnType::Timestamptz,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
-    engine.create_index(None, "events", "at").unwrap();
 }
 
 fn prepare_fulltext_table(dir: &std::path::Path) -> pg_engine::Engine {
@@ -248,39 +228,6 @@ fn hnsw_backfill_accepts_a_populated_table() {
         .unwrap();
 }
 
-// Baseline failure: BOOLEAN and BIGSERIAL are rejected by the type parser.
-#[test]
-#[ignore = "Phase E Stage 6: BOOLEAN and BIGSERIAL column types"]
-fn boolean_and_bigserial_column_types_parse() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = open(tmp.path());
-    engine
-        .exec(None, "CREATE TABLE typed (flag BOOLEAN, id BIGSERIAL)")
-        .unwrap();
-}
-
-// Baseline failure: column DEFAULT is rejected by the parser.
-#[test]
-#[ignore = "Phase E Stage 6: a constant column DEFAULT is stored and applied"]
-fn constant_column_default_is_applied() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = open(tmp.path());
-    engine
-        .exec(
-            None,
-            "CREATE TABLE defaults (id INT8, state TEXT DEFAULT 'pending')",
-        )
-        .unwrap();
-    engine
-        .exec(None, "INSERT INTO defaults (id) VALUES (1)")
-        .unwrap();
-    let result = engine.exec(None, "SELECT state FROM defaults").unwrap();
-    let pg_engine::QueryResult::Rows { rows, .. } = result else {
-        panic!("expected rows")
-    };
-    assert_eq!(rows[0][0], Some(Datum::Text("pending".to_string())));
-}
-
 // Baseline failure: a SELECT list containing only a literal is rejected.
 #[test]
 #[ignore = "Phase E Stage 8: SELECT with only a literal"]
@@ -300,32 +247,6 @@ fn in_and_bm25_score_order_by_parse() {
         .exec(
             None,
             "SELECT id FROM docs WHERE id IN (1, 2) ORDER BY bm25_score(content, 'rust') DESC, id",
-        )
-        .unwrap();
-}
-
-// Baseline failure: TIMESTAMPTZ does not accept ISO-8601 text binding.
-#[test]
-#[ignore = "Phase E Stage 6: TIMESTAMPTZ accepts an ISO-8601 string bind"]
-fn timestamptz_accepts_iso_string_binding() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = open(tmp.path());
-    engine
-        .create_table(
-            None,
-            "events",
-            &[ColumnDef {
-                name: "at".to_string(),
-                col_type: ColumnType::Timestamptz,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
-    engine
-        .exec_with_params(
-            None,
-            "SELECT at FROM events WHERE at = $1",
-            &[Some(Datum::Text("2026-12-16T01:02:03.123456Z".to_string()))],
         )
         .unwrap();
 }
@@ -417,25 +338,6 @@ fn create_table_rejects_not_null() {
         )
         .unwrap_err();
     assert_stage(&error, "12a");
-}
-
-#[test]
-fn create_table_rejects_a_constant_default() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = open(tmp.path());
-    let error = engine
-        .create_table(
-            None,
-            "t",
-            &[ColumnDef {
-                name: "id".to_string(),
-                col_type: ColumnType::Int8,
-                default: Some(DefaultValue::Const(Datum::Int8(0))),
-                ..Default::default()
-            }],
-        )
-        .unwrap_err();
-    assert_stage(&error, "6");
 }
 
 #[test]

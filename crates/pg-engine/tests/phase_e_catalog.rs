@@ -25,6 +25,7 @@ fn user_attribute_tuple(page_id: PageId, committed: bool) -> Vec<u8> {
         Some(Datum::Int4(1)),
         Some(Datum::Int4(0)),
         Some(Datum::Int4(1)),
+        None,
     ];
     encode_tuple(header, &PG_ATTRIBUTE.column_types(), &values).unwrap()
 }

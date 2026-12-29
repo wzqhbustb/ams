@@ -145,7 +145,7 @@ fn drop_index_commits_and_rolls_back_without_touching_the_parent_table() {
     engine.create_index(None, "t", "id").unwrap();
     engine.exec(None, "INSERT INTO t VALUES (7)").unwrap();
 
-    let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+    let index_name = "t_id_idx".to_string();
     let txn = engine.begin_txn().unwrap();
     engine.drop_index(Some(&txn), &index_name).unwrap();
     assert_eq!(
@@ -166,7 +166,7 @@ fn drop_index_commits_and_rolls_back_without_touching_the_parent_table() {
         1
     );
 
-    let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+    let index_name = "t_id_idx".to_string();
     let txn = engine.begin_txn().unwrap();
     engine.drop_index(Some(&txn), &index_name).unwrap();
     txn.commit().unwrap();
@@ -265,10 +265,9 @@ fn drop_and_recreate_index_rolls_back_to_the_old_index() {
     engine.create_table(None, "t", &id_column()).unwrap();
     engine.create_index(None, "t", "id").unwrap();
     engine.exec(None, "INSERT INTO t VALUES (7)").unwrap();
-    let old_oid = engine.describe_table("t").unwrap().oid;
 
     let txn = engine.begin_txn().unwrap();
-    let index_name = format!("{}_id_idx", old_oid.0);
+    let index_name = "t_id_idx".to_string();
     engine.drop_index(Some(&txn), &index_name).unwrap();
     engine.create_index(Some(&txn), "t", "id").unwrap();
     txn.abort().unwrap();
@@ -318,7 +317,7 @@ fn repeated_drop_and_recreate_index_publishes_only_the_live_generation() {
     engine.create_table(None, "t", &id_column()).unwrap();
     let old_oid = engine.create_index(None, "t", "id").unwrap();
     engine.exec(None, "INSERT INTO t VALUES (7)").unwrap();
-    let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+    let index_name = "t_id_idx".to_string();
 
     let txn = engine.begin_txn().unwrap();
     engine.drop_index(Some(&txn), &index_name).unwrap();
@@ -479,7 +478,7 @@ fn uncommitted_drop_index_preserves_the_live_index_on_reopen() {
     engine.create_index(None, "t", "id").unwrap();
     engine.exec(None, "INSERT INTO t VALUES (7)").unwrap();
     let before = allocated_pages(&engine);
-    let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+    let index_name = "t_id_idx".to_string();
     let txn = engine.begin_txn().unwrap();
     engine.drop_index(Some(&txn), &index_name).unwrap();
     std::mem::forget(txn);
@@ -528,7 +527,7 @@ fn committed_same_name_recreate_survives_crash_before_manifest_cleanup() {
     engine.create_table(None, "t", &id_column()).unwrap();
     engine.create_index(None, "t", "id").unwrap();
     engine.exec(None, "INSERT INTO t VALUES (7)").unwrap();
-    let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+    let index_name = "t_id_idx".to_string();
     let txn = engine.begin_txn().unwrap();
     engine.drop_index(Some(&txn), &index_name).unwrap();
     let live_oid = engine.create_index(Some(&txn), "t", "id").unwrap();
@@ -619,7 +618,7 @@ fn sql_drop_and_conditional_ddl_work_in_both_transaction_modes() {
         .unwrap();
     assert_eq!(engine.indexes().len(), 1);
 
-    let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+    let index_name = "t_id_idx".to_string();
     engine
         .exec(None, &format!("DROP INDEX IF EXISTS {index_name}"))
         .unwrap();
@@ -1063,7 +1062,7 @@ fn after_drop_staged_stop_preserves_the_live_index() {
     engine.create_index(None, "t", "id").unwrap();
     engine.exec(None, "INSERT INTO t VALUES (7)").unwrap();
     let before = allocated_pages(&engine);
-    let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+    let index_name = "t_id_idx".to_string();
     engine.arm_ddl_probe(DdlProbeMark::AfterDropStaged, 0);
     let txn = engine.begin_txn().unwrap();
     assert!(engine.drop_index(Some(&txn), &index_name).is_err());
@@ -1172,7 +1171,7 @@ fn failed_drop_index_cannot_release_live_pages_on_commit() {
         engine.create_table(None, "t", &id_column()).unwrap();
         engine.create_index(None, "t", "id").unwrap();
         engine.exec(None, "INSERT INTO t VALUES (7)").unwrap();
-        let index_name = format!("{}_id_idx", engine.describe_table("t").unwrap().oid.0);
+        let index_name = "t_id_idx".to_string();
         let before = allocated_pages(&engine);
         engine.arm_ddl_probe(DdlProbeMark::AfterDropStaged, 0);
         let mut txn = explicit.then(|| engine.begin_txn().unwrap());
@@ -1573,7 +1572,7 @@ fn failed_drop_of_transaction_created_btree_preserves_manifest_and_keys() {
     let tmp = tempfile::TempDir::new().unwrap();
     let engine = open(tmp.path());
     let txn = engine.begin_txn().unwrap();
-    let table_oid = engine.create_table(Some(&txn), "t", &id_column()).unwrap();
+    engine.create_table(Some(&txn), "t", &id_column()).unwrap();
     engine.create_index(Some(&txn), "t", "id").unwrap();
     let values = (0..600)
         .map(|id| format!("({id})"))
@@ -1583,7 +1582,7 @@ fn failed_drop_of_transaction_created_btree_preserves_manifest_and_keys() {
         .exec(Some(&txn), &format!("INSERT INTO t VALUES {values}"))
         .unwrap();
     let before = allocated_pages(&engine);
-    let index_name = format!("{}_id_idx", table_oid.0);
+    let index_name = "t_id_idx".to_string();
     engine.arm_ddl_probe(DdlProbeMark::AfterDropStaged, 0);
     assert!(engine.drop_index(Some(&txn), &index_name).is_err());
     txn.commit().unwrap();

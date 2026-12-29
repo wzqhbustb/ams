@@ -340,6 +340,7 @@ cargo test -p pg-am-hnsw
 
 ```bash
 cargo test -p pg-engine --test phase_e_types_indexes
+cargo test -p pg-engine --all-features --test phase_e_types_indexes
 cargo test -p pg-am-btree
 cargo test -p pg-am-btree --features loom --test btree_loom
 cargo test -p pg-catalog
@@ -350,7 +351,6 @@ cargo test -p pg-wire
 - 含 `NULL` 次列的行能经多列索引被「首列等值」的查询找到。
 - `TIMESTAMPTZ` 的字符串字面量：带时区、不带时区、微秒小数、非法输入各一例。
 - 浮点键的对拍含 `NaN`、`-0.0`、`+0.0`、正负无穷：`-0.0` 与 `0.0` 落到同一个键，等值查找两者都找得到；`NaN` 排在 `+∞` 之后。
-- `COLLATE "C"` 出现在 `WHERE` 的操作数、行值比较两侧、`ORDER BY` 的键、DDL 的列类型之后，各一例都能解析，结果与不带的语句相同。
 - `DEFAULT '{}'` 写在 JSONB 列上：省略该列的 `INSERT` 读回 JSONB 值；INT 列上写 `'x'` 在建表时报错。
 - EAM 的 5 个多列索引（2 到 3 列，文本与时间或整数混合）建成，并可经它们查询。
 - 判别性：键编码改成长度前缀，多列键顺序的对拍必须失败；浮点键不做负零归一化，等值查找必须失败。
@@ -474,6 +474,7 @@ cargo test -p pg-wire
 cargo test -p pg-engine --test phase_e_sql_surface --release -- --ignored   # 对拍，需本机 PostgreSQL
 ```
 
+- `COLLATE "C"` 出现在 `WHERE` 的操作数、行值比较两侧、`ORDER BY` 的键、DDL 的列类型之后，各一例都能解析，结果与不带的语句相同。此项由 Stage 8 验收，不属于 Stage 6。
 - 技术选型 §6.4 的形状清单逐条断言 EXPLAIN，共 9 条，其中 7 条必须是 `BTreeScan`、`InvertedScan` 或 `HnswScan`。
 - 对拍：形状清单里的每条语句，在索引路径与强制全表扫描下的结果集逐行相同；数据包含空值与重复键。
 - 行值比较的展开、三值逻辑、含 `OR` 的谓词：与 PostgreSQL 的 golden 逐行相同。
@@ -835,3 +836,6 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 | v1.30 | 2026-12-29 | Stage 7a 复核返工：p99 仅作参考，主门槛改为更稳定的 p50，并新增 `PHASE_E7A_BASELINE_P50_MS`；p99 噪声预算不再被误当作真实回归判据。100k/1M 的 p50 分别为 0.863×、0.821×，均通过 1.2× 主门槛；p99 参考分别为 0.881×、1.000×，密度均约 1.000。密度失败消息改打印真正的 baseline_density，告警数字改为当前表。脚本固定基线工作区、复用 release 构建并正确读取历史日志，干净 clone 也可运行。最终生命周期回归、all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |
 | v1.31 | 2026-12-29 | Stage 7a 复核返工：统一剩余 p99 表述为 p50 主门槛：待拍板初值、Stage 14 定稿清单、风险登记、benchmarks 命令与门槛定义句全部对齐；p99 明确只作诊断参考。告警数字更新为当前表的 106,600/580 与 0.881×/1.000×。同时清理修订记录中误重复的 v1.27/v1.29 行，恢复版本顺序。最终生命周期回归、all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |
 | v1.32 | 2026-12-29 | Stage 7a 复核返工：技术选型 §11 读数表与 §15 第 3 条也改为 p50 主门槛，消除设计文档与 coding plan 的权威口径冲突；ROADMAP 的 Initial acceptance thresholds 同步改为 p50，p99 仅作参考。最终生命周期回归、all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |
+| v1.33 | 2026-12-29 | Stage 6 实现与自审：新增 `time_literal.rs`，支持带/不带时区、微秒小数与非法输入拒绝；`BOOLEAN`、`FLOAT4`、`BIGSERIAL`、浮点整数比较和 wire/DataFusion 类型映射全部接通。默认值目录改为 `(rel_oid, attnum, default_kind, payload)`，常量按列类型编码并在重开后物化，`pg_attribute` 增加 `attmissingval`，superblock 升到 4。多列命名 B+Tree 支持 `CREATE [UNIQUE] INDEX`、`pg_index.indkey`、完整注册表恢复、统一 DML/GC 键重建及首列前缀扫描；单列 NULL 规则不变，多列保留 NULL 段。新增 `phase_e_types_indexes` 10 条（all-features 11 条）与 `multi_key` 随机对拍，EAM 的 5 个多列索引均建成并查询；唯一性检查仍由 Stage 12a 实现。默认/all-features 全量 627/650 通过，B+Tree 全量 147、loom 两个模型按 `LOOM_MAX_PREEMPTIONS=3` 通过，fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 通过。 |
+| v1.34 | 2026-12-29 | Stage 6 对抗审查返工：未命名多列索引用完整键列序列生成名称，修复同首列组合的 `IndexExists`；FLOAT4 字面量统一做上溢/下溢检查并覆盖 INSERT、WHERE、DEFAULT。TIMESTAMPTZ 严格要求两位时、分、秒及时区字段，堆 BOOLEAN 只接受 0/1。`DEFAULT nextval(...)` 明确不在本阶段范围，序列默认值仅指 SERIAL/BIGSERIAL。新增同前缀索引、FLOAT4 范围、时间宽度与 BOOLEAN 非法字节回归，phase_e_types_indexes 默认/all-features 12/13 通过。最终默认/all-features 全量 629/652 通过，B+Tree 147、loom 2、fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过。 |
+| v1.35 | 2026-12-29 | Stage 6 复核返工：`COLLATE` 验收移回 Stage 8，验收命令补 `cargo test -p pg-engine --all-features --test phase_e_types_indexes`。UNIQUE 在 12b 之前落盘 `indisunique=0`，目录不再声称未执行的唯一性；`IndexEntry.unique` 同步为 false，恢复路径仍保留未来读回能力。四条探针以原名恢复为正式非 ignore 测试，专项默认/all-features 16/17。倒排未命名索引的 OID 派生名登记为既有约定，不在 Stage 6 改动。最终默认/all-features 全量 633/656 通过，fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过。 |

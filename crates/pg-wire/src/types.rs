@@ -1,8 +1,9 @@
 //! PostgreSQL text/binary value encoding and type-OID mapping.
 //!
-//! The extended protocol supports Int4, Int8, Float8, Text, JSONB and pg_rust
-//! VECTOR parameters and results. Integer and f64 binary payloads use network
-//! byte order. JSONB uses OID 114 and text format only; its binary form is not
+//! The extended protocol supports Int4, Int8, Float4, Float8, Bool, Text,
+//! JSONB and pg_rust VECTOR parameters and results. Integer and f64 binary
+//! payloads use network byte order. Float4 and Bool currently use text format
+//! only. JSONB uses OID 114 and text format only; its binary form is not
 //! implemented.
 //! VECTOR text is `[v0,v1,…]`; its binary payload is `dim:u16`,
 //! `unused:u16 = 0`, then `dim` big-endian f32 values. The catalog-owned
@@ -12,7 +13,7 @@
 //! text payloads are reported as INT8 and TEXT respectively so stock clients
 //! can round-trip them. They are not Extended Query parameter types.
 
-use pg_catalog::builtin_types::VECTOR_OID;
+use pg_catalog::builtin_types::{BOOL_OID, FLOAT4_OID, VECTOR_OID};
 use pg_engine::{ColumnType, Datum, Value};
 
 use crate::error::{Result, WireError};
@@ -33,7 +34,15 @@ pub fn wire_type(ty: ColumnType) -> WireType {
     match ty {
         ColumnType::Int4 => WireType { oid: 23, len: 4 },
         ColumnType::Int8 => WireType { oid: 20, len: 8 },
+        ColumnType::Float4 => WireType {
+            oid: FLOAT4_OID.raw().0 as u32,
+            len: 4,
+        },
         ColumnType::Float8 => WireType { oid: 701, len: 8 },
+        ColumnType::Bool => WireType {
+            oid: BOOL_OID.raw().0 as u32,
+            len: 1,
+        },
         ColumnType::Text => WireType { oid: 25, len: -1 },
         ColumnType::Bytea => WireType { oid: 17, len: -1 },
         ColumnType::Jsonb => WireType { oid: 114, len: -1 },
@@ -55,7 +64,9 @@ pub fn column_type_of(d: &Datum) -> ColumnType {
     match d {
         Datum::Int4(_) => ColumnType::Int4,
         Datum::Int8(_) => ColumnType::Int8,
+        Datum::Float4(_) => ColumnType::Float4,
         Datum::Float8(_) => ColumnType::Float8,
+        Datum::Bool(_) => ColumnType::Bool,
         Datum::Text(_) => ColumnType::Text,
         Datum::Bytea(_) => ColumnType::Bytea,
         Datum::Jsonb(_) => ColumnType::Jsonb,
@@ -122,7 +133,15 @@ pub fn encode_text(d: &Datum) -> Result<Vec<u8>> {
     let bytes = match d {
         Datum::Int4(v) => v.to_string().into_bytes(),
         Datum::Int8(v) => v.to_string().into_bytes(),
+        Datum::Float4(v) => encode_float4_text(*v).into_bytes(),
         Datum::Float8(v) => encode_float8_text(*v).into_bytes(),
+        Datum::Bool(v) => {
+            if *v {
+                b"t".to_vec()
+            } else {
+                b"f".to_vec()
+            }
+        }
         Datum::Timestamptz(us) => us.to_string().into_bytes(),
         Datum::Uuid(u) => u.to_string().into_bytes(),
         Datum::Text(s) | Datum::Jsonb(s) => s.as_bytes().to_vec(),
@@ -201,7 +220,9 @@ pub fn decode_parameter(ty: ColumnType, format: i16, bytes: Option<&[u8]>) -> Re
     let datum = match (ty, format) {
         (ColumnType::Int4, FORMAT_TEXT) => Datum::Int4(parse_text(bytes, "INT4")?),
         (ColumnType::Int8, FORMAT_TEXT) => Datum::Int8(parse_text(bytes, "INT8")?),
+        (ColumnType::Float4, FORMAT_TEXT) => Datum::Float4(parse_float4_text(bytes)?),
         (ColumnType::Float8, FORMAT_TEXT) => Datum::Float8(parse_float8_text(bytes)?),
+        (ColumnType::Bool, FORMAT_TEXT) => Datum::Bool(parse_bool_text(bytes)?),
         (ColumnType::Text, FORMAT_TEXT) => Datum::Text(
             std::str::from_utf8(bytes)
                 .map_err(|_| invalid_text("TEXT parameter is not UTF-8"))?
@@ -293,7 +314,9 @@ pub fn column_type_for_oid(oid: u32, vector_dim: u32) -> Result<ColumnType> {
     match oid {
         23 => Ok(ColumnType::Int4),
         20 => Ok(ColumnType::Int8),
+        700 => Ok(ColumnType::Float4),
         701 => Ok(ColumnType::Float8),
+        16 => Ok(ColumnType::Bool),
         25 => Ok(ColumnType::Text),
         114 => Ok(ColumnType::Jsonb),
         oid if u64::from(oid) == VECTOR_OID.raw().0 => {
@@ -313,6 +336,42 @@ where
         .map_err(|_| invalid_text(format!("{what} parameter is not UTF-8")))?;
     text.parse::<T>()
         .map_err(|_| invalid_text(format!("invalid {what} parameter {text:?}")))
+}
+
+fn parse_bool_text(bytes: &[u8]) -> Result<bool> {
+    match bytes {
+        b"t" | b"true" | b"1" => Ok(true),
+        b"f" | b"false" | b"0" => Ok(false),
+        _ => Err(invalid_text(format!(
+            "invalid BOOLEAN parameter {:?}",
+            String::from_utf8_lossy(bytes)
+        ))),
+    }
+}
+
+fn parse_float4_text(bytes: &[u8]) -> Result<f32> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| invalid_text("FLOAT4 parameter is not UTF-8"))?;
+    let value = match text {
+        "NaN" => return Ok(f32::NAN),
+        "Infinity" => return Ok(f32::INFINITY),
+        "-Infinity" => return Ok(f32::NEG_INFINITY),
+        _ => text
+            .parse::<f32>()
+            .map_err(|_| invalid_text(format!("invalid FLOAT4 parameter {text:?}")))?,
+    };
+    let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+    let overflowed_to_infinity =
+        value.is_infinite() && text.bytes().any(|byte| byte.is_ascii_digit());
+    let underflowed_to_zero =
+        value == 0.0 && mantissa.bytes().any(|byte| matches!(byte, b'1'..=b'9'));
+    if overflowed_to_infinity || underflowed_to_zero {
+        return Err(value_error(
+            "22003",
+            format!("FLOAT4 parameter {text:?} is out of range"),
+        ));
+    }
+    Ok(value)
 }
 
 fn parse_float8_text(bytes: &[u8]) -> Result<f64> {
@@ -395,6 +454,19 @@ fn validate_vector(
     Ok(vector)
 }
 
+fn encode_float4_text(value: f32) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value == f32::INFINITY {
+        return "Infinity".to_string();
+    }
+    if value == f32::NEG_INFINITY {
+        return "-Infinity".to_string();
+    }
+    value.to_string()
+}
+
 /// PostgreSQL 16 default float8 text notation: shortest-roundtrip digits,
 /// fixed notation for exponents -4..14, scientific notation elsewhere.
 fn encode_float8_text(value: f64) -> String {
@@ -425,6 +497,30 @@ fn encode_float8_text(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bool_and_float4_use_pg_oids_and_text_forms() {
+        assert_eq!(wire_type(ColumnType::Bool), WireType { oid: 16, len: 1 });
+        assert_eq!(wire_type(ColumnType::Float4), WireType { oid: 700, len: 4 });
+        assert_eq!(column_type_for_oid(16, 0).unwrap(), ColumnType::Bool);
+        assert_eq!(column_type_for_oid(700, 0).unwrap(), ColumnType::Float4);
+        assert_eq!(encode_text(&Datum::Bool(true)).unwrap(), b"t");
+        assert_eq!(encode_text(&Datum::Bool(false)).unwrap(), b"f");
+        assert_eq!(encode_text(&Datum::Float4(1.25)).unwrap(), b"1.25");
+        assert_eq!(encode_text(&Datum::Float4(f32::NAN)).unwrap(), b"NaN");
+        for (text, expected) in [(b"t".as_slice(), true), (b"false".as_slice(), false)] {
+            assert_eq!(
+                decode_parameter(ColumnType::Bool, FORMAT_TEXT, Some(text)).unwrap(),
+                Some(Datum::Bool(expected))
+            );
+        }
+        assert_eq!(
+            decode_parameter(ColumnType::Float4, FORMAT_TEXT, Some(b"1.25")).unwrap(),
+            Some(Datum::Float4(1.25))
+        );
+        assert!(encode_binary(&Datum::Bool(true)).is_err());
+        assert!(encode_binary(&Datum::Float4(1.25)).is_err());
+    }
 
     #[test]
     fn jsonb_uses_oid_114_and_text_roundtrip() {

@@ -72,7 +72,7 @@ pub(crate) fn execute(
                 .predicate
                 .as_ref()
                 .ok_or_else(|| EngineError::Corrupted("BTree plan has no predicate".to_string()))?;
-            match execute_btree(engine, snap, table, entry, btree_filter)? {
+            match execute_btree(engine, snap, table, entry, btree_filter, spec.index_oid)? {
                 Some(rows) => rows,
                 // A query-literal size fallback must not be followed by a
                 // second, unrelated snapshot recheck or a different reason.
@@ -773,15 +773,28 @@ fn execute_btree(
     table: &str,
     entry: &TableEntry,
     filter: &Filter,
+    index_oid: pg_storage::types::Oid,
 ) -> Result<Option<ScanRows>> {
     let predicate = filter_to_predicate(engine, entry, filter)?;
-    let key = match encode_key(predicate.value()) {
+    let (index, index_entry) =
+        engine.btree_index_by_oid_for_xid(snap.current_xid(), table, index_oid)?;
+    let composite_prefix = index_entry.columns.len() > 1;
+    let key = match if composite_prefix {
+        pg_am_btree::encode_composite_key(&[Some(predicate.value().clone())])
+    } else {
+        encode_key(predicate.value())
+    } {
         Ok(key) => key,
         Err(pg_am_btree::BTreeError::KeyTooLarge(_)) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let index = engine.btree_index_for_xid(snap.current_xid(), table, &filter.column)?;
     let candidates = match filter.op {
+        CmpOp::Eq if composite_prefix => index
+            .range_scan(Some(key.as_slice()), None)?
+            .into_iter()
+            .take_while(|(candidate, _)| candidate.starts_with(&key))
+            .map(|(_, tid)| tid)
+            .collect(),
         CmpOp::Eq => index.lookup_all(&key)?,
         CmpOp::Lt => index
             .range_scan(None, Some(key.as_slice()))?
@@ -803,6 +816,18 @@ fn execute_btree(
             .collect(),
         // range_scan's end is EXCLUSIVE. Add the equal-key entries separately
         // so `<=` does not lose the boundary (including duplicate keys).
+        CmpOp::LtEq if composite_prefix => index
+            .range_scan(None, Some(key.as_slice()))?
+            .into_iter()
+            .map(|(_, tid)| tid)
+            .chain(
+                index
+                    .range_scan(Some(key.as_slice()), None)?
+                    .into_iter()
+                    .take_while(|(candidate, _)| candidate.starts_with(&key))
+                    .map(|(_, tid)| tid),
+            )
+            .collect(),
         CmpOp::LtEq => index
             .range_scan(None, Some(key.as_slice()))?
             .into_iter()

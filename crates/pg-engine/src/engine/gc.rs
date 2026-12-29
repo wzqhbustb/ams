@@ -1070,7 +1070,7 @@ impl EngineGcParticipant<'_> {
         rel: RelationDesc<'_>,
         stats: &mut GcStats,
     ) -> Result<()> {
-        for (index, col_index) in self.engine.indexes_of(&self.entry) {
+        for (index, _) in self.engine.indexes_of(&self.entry) {
             // Dead tuples arrive in heap order. Each index needs its own
             // encoded-key order so DeleteHint does not fall back to a full
             // descent (and an empty-leaf walk) whenever the key regresses.
@@ -1169,10 +1169,14 @@ impl EngineGcParticipant<'_> {
                     let mut btree = self.engine.open_btree(&index)?;
                     let mut entries = Vec::with_capacity(keys.len());
                     for (tid, values) in keys {
-                        let Some(datum) = &values[col_index] else {
+                        let Some(key) = crate::engine::encode_index_key_for_values(
+                            &index,
+                            &self.entry,
+                            values,
+                        )?
+                        else {
                             continue;
                         };
-                        let key = pg_am_btree::encode_key(datum)?;
                         entries.push((key, *tid));
                     }
                     entries.sort_by(|(ka, ta), (kb, tb)| ka.cmp(kb).then(ta.cmp(tb)));

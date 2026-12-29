@@ -42,6 +42,16 @@ fn encode_legacy_v2_copy(buf: &mut [u8], checkpoint_lsn: u64, created_at: u64) {
     buf[56..60].copy_from_slice(&crc.to_le_bytes());
 }
 
+fn encode_legacy_v3_copy(buf: &mut [u8], checkpoint_lsn: u64, created_at: u64) {
+    encode_legacy_v2_copy(buf, checkpoint_lsn, created_at);
+    buf[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&buf[0..56]);
+    hasher.update(&buf[60..SUPERBLOCK_SIZE]);
+    let crc = hasher.finalize();
+    buf[56..60].copy_from_slice(&crc.to_le_bytes());
+}
+
 fn write_legacy_file(path: &Path) {
     let created_at = 1_700_000_000_000_000_000u64;
     let mut copy_a = [0u8; SUPERBLOCK_SIZE];
@@ -103,6 +113,26 @@ fn v2_superblock_is_rejected_with_valid_checksums() {
     let error = Superblock::read(&path).unwrap_err();
     assert!(
         error.to_string().contains("unsupported version 2"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("export"), "{error}");
+}
+
+#[test]
+fn v3_superblock_is_rejected_with_valid_checksums() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = Superblock::path(tmp.path());
+    let created_at = 1_700_000_000_000_000_000u64;
+    let mut copy = [0u8; SUPERBLOCK_SIZE];
+    encode_legacy_v3_copy(&mut copy, 2048, created_at);
+    let mut bytes = Vec::with_capacity(SUPERBLOCK_SIZE * 2);
+    bytes.extend_from_slice(&copy);
+    bytes.extend_from_slice(&copy);
+    std::fs::write(&path, bytes).unwrap();
+
+    let error = Superblock::read(&path).unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported version 3"),
         "{error}"
     );
     assert!(error.to_string().contains("export"), "{error}");

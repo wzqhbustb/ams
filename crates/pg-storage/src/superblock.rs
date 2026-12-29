@@ -48,7 +48,7 @@ type ReadResult = (Superblock, usize);
 pub const SUPERBLOCK_MAGIC: u32 = 0x5047_5253;
 
 /// Current on-disk superblock format version.
-pub const SUPERBLOCK_VERSION: u32 = 3;
+pub const SUPERBLOCK_VERSION: u32 = 4;
 
 /// Size of a single superblock copy in bytes.
 pub const SUPERBLOCK_SIZE: usize = 512;
@@ -359,7 +359,7 @@ mod tests {
     fn fresh_superblock_is_current_with_first_user_oid() {
         let sb = Superblock::new(PAGE_SIZE as u32);
         assert_eq!(sb.version, SUPERBLOCK_VERSION);
-        assert_eq!(sb.version, 3);
+        assert_eq!(sb.version, 4);
         assert_eq!(sb.next_txn_id, TxnId(2));
         assert_eq!(sb.next_oid, Oid::FIRST_USER);
     }

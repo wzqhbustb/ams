@@ -118,6 +118,8 @@ pub enum ScanSpec {
 
 /// The parameters and estimates for a B+Tree scan.
 pub struct BTreeScanSpec {
+    /// The exact index selected by the planner.
+    pub index_oid: pg_storage::types::Oid,
     /// The predicate used for the index lookup.
     pub predicate: Option<Filter>,
     /// The optional ordering applied after the index scan.
@@ -458,11 +460,12 @@ fn plan_btree(req: &ScanRequest) -> Result<ScanPlan> {
     let Some(predicate) = &req.predicate else {
         return Ok(seq_plan(req, SeqScanReason::Plain));
     };
-    if index_on(req, AmKind::BTree, &predicate.column).is_none() {
+    let Some(index) = index_on(req, AmKind::BTree, &predicate.column) else {
         return Ok(seq_plan(req, SeqScanReason::NoIndex));
-    }
+    };
     Ok(ScanPlan {
         spec: ScanSpec::BTree(BTreeScanSpec {
+            index_oid: index.index_oid,
             predicate: Some(predicate.clone()),
             order_by: req.order_by.clone(),
             limit: req.limit,

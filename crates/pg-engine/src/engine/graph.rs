@@ -244,6 +244,9 @@ impl Engine {
                         index_oid,
                         table_oid: graph_oid,
                         column: graph_key_column(kind).to_string(),
+                        columns: vec![graph_key_column(kind).to_string()],
+                        key_types: vec![ColumnType::Bytea],
+                        unique: false,
                         key_type: ColumnType::Bytea,
                         meta_page,
                         map_page: None,
@@ -1045,6 +1048,7 @@ fn graph_index_catalog_rows(
                 Some(Datum::Int4(1)),
                 Some(Datum::Int4(0)),
                 Some(Datum::Int4(1)),
+                None,
             ],
         ),
         (
@@ -1055,6 +1059,7 @@ fn graph_index_catalog_rows(
                 Some(Datum::Int4(1)),
                 Some(Datum::Int4(0)),
                 Some(Datum::Int4(0)),
+                Some(Datum::Bytea(vec![1, 0])),
             ],
         ),
         (
