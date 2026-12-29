@@ -352,10 +352,9 @@ fn vacuum_hot_chains() {
     assert_eq!(stats.dead_tuples, 5);
     // Only X's chain root becomes an index-cleanup work item.
     assert_eq!(stats.index_keys, 1);
-    // X's entry was eagerly removed by the online delete (chain-root
-    // maintenance) ⇒ phase 4 tolerates EntryNotFound.
-    assert_eq!(stats.index_entries_removed, 0);
-    assert_eq!(stats.index_entries_already_gone, 1);
+    // Phase E 7a: the online delete leaves X's entry for GC.
+    assert_eq!(stats.index_entries_removed, 1);
+    assert_eq!(stats.index_entries_already_gone, 0);
 
     // X's chain is gone entirely: nothing collectable remains for it.
     let remaining = dead_tuples(&engine, "t", TxnId(u64::MAX));
@@ -418,10 +417,10 @@ fn vacuum_multi_index_exact_counts() {
     let stats = engine.vacuum("t").unwrap();
     assert_eq!(stats.dead_tuples, 10);
     assert_eq!(stats.index_keys, 10);
-    // 10 delete attempts on k + 6 on v (4 NULLs skipped) = 16, all already
-    // gone (eager online maintenance removed them at DELETE time).
-    assert_eq!(stats.index_entries_removed, 0);
-    assert_eq!(stats.index_entries_already_gone, 16);
+    // 10 delete attempts on k + 6 on v (4 NULLs skipped) = 16, all removed
+    // by GC after the online deletes left them in place (Phase E 7a).
+    assert_eq!(stats.index_entries_removed, 16);
+    assert_eq!(stats.index_entries_already_gone, 0);
 
     // Both indexes are clean: no dead key resolves, structure validates.
     for i in 0..10 {
@@ -814,9 +813,8 @@ fn vacuum_phase4_mid_failure_releases_and_next_pass_finishes() {
     engine.create_index(None, "t", "v").unwrap();
     let oid = table_oid(&engine, "t");
 
-    // 10 committed rows, then deleted (their index entries are eagerly
-    // removed online), plus 2 loser rows with dangling entries on BOTH
-    // indexes.
+    // 10 committed rows, then deleted (their index entries stay until GC,
+    // Phase E 7a), plus 2 loser rows with dangling entries on BOTH indexes.
     let tids: Vec<Tid> = (0..10)
         .map(|i| insert_row(&engine, "t", i, i, 32))
         .collect();
@@ -877,13 +875,13 @@ fn vacuum_phase4_mid_failure_releases_and_next_pass_finishes() {
     assert_eq!(raw_index_tids(&engine, "v", 900).len(), 1);
 
     // Vacuum #2 finishes the pass: k tolerated as EntryNotFound
-    // (12 attempts), v removes its 2 dangling entries for real (plus 10
-    // EntryNotFound for the committed deletes).
+    // (12 attempts), v removes its 2 dangling entries plus the 10 entries
+    // left by committed online deletes (Phase E 7a).
     let stats = engine.vacuum("t").unwrap();
     assert_eq!(stats.dead_tuples, 12);
     assert_eq!(stats.index_keys, 12);
-    assert_eq!(stats.index_entries_removed, 2);
-    assert_eq!(stats.index_entries_already_gone, 22);
+    assert_eq!(stats.index_entries_removed, 12);
+    assert_eq!(stats.index_entries_already_gone, 12);
     assert!(dead_tuples(&engine, "t", TxnId(u64::MAX)).is_empty());
     assert!(raw_index_tids(&engine, "v", 900).is_empty());
     assert!(raw_index_tids(&engine, "v", 901).is_empty());

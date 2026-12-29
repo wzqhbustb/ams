@@ -21,8 +21,6 @@ use crate::sql::{CmpOp, DistanceOp, Expr, Filter, Literal, OrderByExpr, OrderByK
 
 #[cfg(test)]
 thread_local! {
-    static POST_BTREE_SCAN_HOOK: std::cell::Cell<Option<fn(&Engine)>> =
-        std::cell::Cell::new(None);
     static BEFORE_INVERTED_CANDIDATE_SCAN_HOOK: std::cell::Cell<Option<fn(&Engine)>> =
         std::cell::Cell::new(None);
 }
@@ -69,21 +67,13 @@ pub(crate) fn execute(
     let mut plan = plan_for_predicate(&request)?;
     let mut fallback_reason = None;
     let rows = match &mut plan.spec {
-        ScanSpec::BTree(spec) if snapshot_allows_btree(engine, snap) => {
+        ScanSpec::BTree(spec) => {
             let btree_filter = spec
                 .predicate
                 .as_ref()
                 .ok_or_else(|| EngineError::Corrupted("BTree plan has no predicate".to_string()))?;
             match execute_btree(engine, snap, table, entry, btree_filter)? {
-                Some(rows) => recheck_btree(
-                    engine,
-                    snap,
-                    table,
-                    entry,
-                    filter,
-                    rows,
-                    &mut fallback_reason,
-                )?,
+                Some(rows) => rows,
                 // A query-literal size fallback must not be followed by a
                 // second, unrelated snapshot recheck or a different reason.
                 None => {
@@ -91,10 +81,6 @@ pub(crate) fn execute(
                     execute_seq_with_extra(engine, snap, table, entry, filter, extra_filter)?
                 }
             }
-        }
-        ScanSpec::BTree(_) => {
-            fallback_reason = Some(crate::planner::SeqScanReason::SnapshotFallback);
-            execute_seq_with_extra(engine, snap, table, entry, filter, extra_filter)?
         }
         ScanSpec::Seq(spec) => execute_seq_with_extra(
             engine,
@@ -116,8 +102,8 @@ pub(crate) fn execute(
                 rows
             } else {
                 // A concurrent refresh may have removed candidates that are
-                // still visible to this snapshot. Mirror the B+Tree recheck:
-                // discard the index result and use the MVCC-complete heap.
+                // still visible to this snapshot. Recheck only this inverted
+                // result against the MVCC-complete heap.
                 fallback_reason = Some(crate::planner::SeqScanReason::SnapshotFallback);
                 execute_seq_with_extra(engine, snap, table, entry, filter, extra_filter)?
             }
@@ -594,7 +580,8 @@ pub(crate) fn build_request_with_extra(
         .indexes_of_for_xid(snap.current_xid(), entry)
         .into_iter()
         .filter(|(idx, _)| {
-            !matches!(idx.kind, AmKind::Hnsw) || engine.index_creation_visible(idx, snap)
+            !matches!(idx.kind, AmKind::BTree | AmKind::Hnsw)
+                || engine.index_creation_visible(idx, snap)
         })
         .map(|(idx, _)| {
             let is_hnsw = matches!(idx.kind, AmKind::Hnsw);
@@ -650,15 +637,6 @@ pub(crate) fn build_request_with_extra(
         snapshot_frontier,
         indexes,
     })
-}
-
-/// Whether this snapshot can use an eager-removal B+Tree as a complete
-/// candidate source. Old snapshots and snapshots with other in-flight
-/// transactions must use the heap: an index delete may already have removed
-/// an entry that is still visible to the reader.
-fn snapshot_allows_btree(engine: &Engine, snap: &Snapshot) -> bool {
-    snap.xmax() == engine.txn_manager().current_xid()
-        && snap.xip().iter().all(|xid| *xid == snap.current_xid())
 }
 
 fn execute_seq(
@@ -737,9 +715,8 @@ pub(crate) fn explain(
             Err(pg_am_btree::BTreeError::KeyTooLarge(_))
         )
     });
-    if (matches!(&plan.spec, ScanSpec::BTree(_)) && !snapshot_allows_btree(engine, snap))
-        || matches!(&plan.spec, ScanSpec::Inverted(spec)
-            if !engine.inverted_snapshot_allows(spec.index_oid, snap))
+    if matches!(&plan.spec, ScanSpec::Inverted(spec)
+        if !engine.inverted_snapshot_allows(spec.index_oid, snap))
     {
         plan.spec = ScanSpec::Seq(crate::planner::SeqScanSpec {
             predicate: filter.clone(),
@@ -854,33 +831,6 @@ fn execute_btree(
     Ok(Some(rows))
 }
 
-/// Recheck only a completed B+Tree candidate scan. The KeyTooLarge fallback
-/// never reaches this function, so it cannot be overwritten by a second reason.
-fn recheck_btree(
-    engine: &Engine,
-    snap: &Snapshot,
-    table: &str,
-    entry: &TableEntry,
-    filter: &Option<Filter>,
-    rows: ScanRows,
-    fallback_reason: &mut Option<crate::planner::SeqScanReason>,
-) -> Result<ScanRows> {
-    #[cfg(test)]
-    POST_BTREE_SCAN_HOOK.with(|hook| {
-        if let Some(hook) = hook.get() {
-            hook(engine);
-        }
-    });
-    if engine.txn_manager().current_xid() == snap.xmax() {
-        return Ok(rows);
-    }
-    // A writer started after the snapshot and may have removed the very index
-    // entries we need. Discard the partial result and re-read through the heap,
-    // which is MVCC-complete for this snapshot. The plan is changed to match.
-    *fallback_reason = Some(crate::planner::SeqScanReason::SnapshotFallback);
-    execute_seq(engine, snap, table, entry, filter)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,8 +940,8 @@ mod tests {
 
         let output = execute_snapshot(&engine, &reader.snapshot(), id_eq(1));
         match output.plan.spec {
-            ScanSpec::Seq(spec) => assert_eq!(spec.reason, SeqScanReason::SnapshotFallback),
-            _ => panic!("old snapshot must use the heap fallback"),
+            ScanSpec::BTree(_) => {}
+            _ => panic!("old snapshot must keep using the B+Tree"),
         }
         assert_eq!(output.rows.len(), 1);
         assert_eq!(output.rows[0].1[0], Some(Datum::Int8(1)));
@@ -1019,8 +969,8 @@ mod tests {
 
         let output = execute_snapshot(&engine, &reader.snapshot(), id_eq(1));
         match output.plan.spec {
-            ScanSpec::Seq(spec) => assert_eq!(spec.reason, SeqScanReason::SnapshotFallback),
-            _ => panic!("old snapshot must use the heap fallback"),
+            ScanSpec::BTree(_) => {}
+            _ => panic!("old snapshot must keep using the B+Tree"),
         }
         assert_eq!(output.rows.len(), 1);
         assert_eq!(output.rows[0].1[0], Some(Datum::Int8(1)));
@@ -1031,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_delete_also_uses_heap_fallback() {
+    fn in_flight_delete_also_uses_btree() {
         let (_tmp, engine) = setup(true);
         let reader = engine.begin_txn().unwrap();
         let writer = engine.begin_txn().unwrap();
@@ -1041,8 +991,8 @@ mod tests {
 
         let output = execute_snapshot(&engine, &reader.snapshot(), id_eq(2));
         match output.plan.spec {
-            ScanSpec::Seq(spec) => assert_eq!(spec.reason, SeqScanReason::SnapshotFallback),
-            _ => panic!("in-flight delete must use the heap fallback"),
+            ScanSpec::BTree(_) => {}
+            _ => panic!("in-flight delete must keep using the B+Tree"),
         }
         assert_eq!(output.rows.len(), 1);
         assert_eq!(output.rows[0].1[0], Some(Datum::Int8(2)));
@@ -1199,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_explain_respects_no_index_and_snapshot_precedence() {
+    fn oversized_explain_respects_no_index_and_key_too_large() {
         let tmp = TempDir::new().unwrap();
         let plain = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
         plain.exec(None, "CREATE TABLE t (v TEXT)").unwrap();
@@ -1229,8 +1179,8 @@ mod tests {
                 .unwrap(),
         );
         assert!(text.contains("SeqScan"), "{text}");
-        assert!(text.contains("SnapshotFallback"), "{text}");
-        assert!(!text.contains("KeyTooLarge"), "{text}");
+        assert!(text.contains("KeyTooLarge"), "{text}");
+        assert!(!text.contains("SnapshotFallback"), "{text}");
         reader.abort().unwrap();
     }
 
@@ -1376,66 +1326,18 @@ mod tests {
     }
 
     #[test]
-    fn writer_already_in_xip_forces_heap_fallback() {
+    fn writer_already_in_xip_still_uses_btree() {
         let (_tmp, engine) = setup(true);
         let writer = engine.begin_txn().unwrap();
         let reader = engine.begin_txn().unwrap();
         let output = execute_snapshot(&engine, &reader.snapshot(), id_eq(1));
         match output.plan.spec {
-            ScanSpec::Seq(spec) => assert_eq!(spec.reason, SeqScanReason::SnapshotFallback),
-            _ => panic!("writer in xip must force the heap fallback"),
+            ScanSpec::BTree(_) => {}
+            _ => panic!("writer in xip must keep using the B+Tree"),
         }
         assert_eq!(output.rows.len(), 1);
         writer.abort().unwrap();
         reader.abort().unwrap();
-    }
-
-    fn delete_id_one(engine: &Engine) {
-        engine
-            .exec(None, "DELETE FROM hook_t WHERE id = 1")
-            .unwrap();
-    }
-
-    #[test]
-    fn post_scan_xid_recheck_falls_back_after_writer() {
-        let tmp = TempDir::new().unwrap();
-        let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
-        engine
-            .exec(None, "CREATE TABLE hook_t (id INT8, v TEXT)")
-            .unwrap();
-        engine
-            .exec(None, "INSERT INTO hook_t VALUES (1, 'a')")
-            .unwrap();
-        engine.create_index(None, "hook_t", "id").unwrap();
-        let entry = engine.describe_table("hook_t").unwrap();
-        let (snap, _guard) = engine
-            .txn_manager()
-            .snapshot(pg_storage::types::TxnId::INVALID);
-        struct ResetHook;
-        impl Drop for ResetHook {
-            fn drop(&mut self) {
-                POST_BTREE_SCAN_HOOK.with(|hook| hook.set(None));
-            }
-        }
-        let _reset = ResetHook;
-        POST_BTREE_SCAN_HOOK.with(|hook| hook.set(Some(delete_id_one)));
-        let output = execute(
-            &engine,
-            &snap,
-            "hook_t",
-            &entry,
-            &id_eq(1),
-            &None,
-            &None,
-            &None,
-        )
-        .unwrap();
-        match output.plan.spec {
-            ScanSpec::Seq(spec) => assert_eq!(spec.reason, SeqScanReason::SnapshotFallback),
-            _ => panic!("post-scan XID change must use the heap fallback"),
-        }
-        assert_eq!(output.rows.len(), 1);
-        assert_eq!(output.rows[0].1[0], Some(Datum::Int8(1)));
     }
 
     fn delete_and_refresh_inverted(engine: &Engine) {
@@ -1545,18 +1447,6 @@ mod tests {
     #[test]
     fn key_too_large_does_not_recheck_or_overwrite_reason() {
         let (_tmp, engine) = setup_text_index();
-        struct ResetHook;
-        impl Drop for ResetHook {
-            fn drop(&mut self) {
-                POST_BTREE_SCAN_HOOK.with(|hook| hook.set(None));
-            }
-        }
-        let _reset = ResetHook;
-        POST_BTREE_SCAN_HOOK.with(|hook| {
-            hook.set(Some(|_| {
-                panic!("post-fallback recheck must not run");
-            }))
-        });
         let oversized = "z".repeat(pg_am_btree::MAX_INDEX_KEY_BYTES + 1);
         let output = execute_with(
             &engine,

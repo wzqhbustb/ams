@@ -213,8 +213,8 @@ fn assert_heap_index_consistent(engine: &Engine, live: &[i32], gone: &[i32]) {
 
 /// Window ① end to end: index-cleanup WAL durable, `HeapCleanup` never
 /// written. The cleanup WAL has real content because the pass removes a
-/// crash-loser's dangling entry (committed deletes' entries were already
-/// eagerly removed online — phase 4 tolerates those as `EntryNotFound`).
+/// crash-loser's dangling entry. Phase E 7a also leaves committed deletes'
+/// entries for this GC phase.
 #[test]
 fn crash_window_1_index_cleanup_durable_heap_cleanup_not() {
     let tmp = TempDir::new().unwrap();
@@ -231,8 +231,8 @@ fn crash_window_1_index_cleanup_durable_heap_cleanup_not() {
     }
 
     // Session 2: recovery marks the loser aborted (the entry dangles).
-    // Delete rows 0..20 (committed; their index entries are eagerly
-    // removed online), then drive phases ②–④ and crash BEFORE reclaim.
+    // Delete rows 0..20 (committed; their entries stay until GC, Phase E 7a),
+    // then drive phases ②–④ and crash BEFORE reclaim.
     let (dead_len, removed) = {
         let engine = open(tmp.path());
         // The dangling entry survived recovery, physically present.
@@ -257,9 +257,9 @@ fn crash_window_1_index_cleanup_durable_heap_cleanup_not() {
         let (dead, removed) = drive_phases_2_to_4(&engine);
         // 20 committed deletes + 1 aborted loser insert.
         assert_eq!(dead.len(), 21, "dead set: {dead:?}");
-        // The only entry phase 4 actually removes is the loser's dangling
-        // one; the 20 committed deletes hit EntryNotFound (already gone).
-        assert_eq!(removed, 1);
+        // Phase E 7a: phase 4 removes the loser's dangling entry and all 20
+        // entries left by the committed online deletes.
+        assert_eq!(removed, 21);
         assert!(raw_index_tids(&engine, 1000).is_empty());
 
         // Crash: phase-4 WAL durable, reclaim never ran.

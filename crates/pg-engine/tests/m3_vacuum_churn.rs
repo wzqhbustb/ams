@@ -320,11 +320,11 @@ fn run_churn(dir: &Path, rounds: u32) {
             // The losers are invisible; the committed model is intact.
             assert_eq!(&live_set(e), &model, "loser inserts leaked into the scan");
             let stats = e.vacuum("t").unwrap();
-            // The aborted inserts are collected (rule 1) and their dangling
-            // entries are the one thing phase ④ physically removes.
-            assert_eq!(
-                stats.index_entries_removed, BATCH as usize,
-                "vacuum must remove the {BATCH} dangling loser entries: {stats:?}"
+            // Phase E 7a: phase ④ removes the aborted inserts and any
+            // ordinary dead versions left by DML, so this is a lower bound.
+            assert!(
+                stats.index_entries_removed >= BATCH as usize,
+                "vacuum must remove at least the {BATCH} dangling loser entries: {stats:?}"
             );
             loser_entries_removed_total += stats.index_entries_removed;
             assert_eq!(reclaimable_now(e), 0);

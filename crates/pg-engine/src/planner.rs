@@ -208,8 +208,8 @@ pub enum SeqScanReason {
     /// ANN or full-text selection cannot be combined with an additional
     /// WHERE predicate; execution must use the exact heap fallback.
     ExtraWhere,
-    /// The snapshot is too old for an eager-removal B+Tree to be a complete
-    /// candidate source, so execution must use the heap instead.
+    /// The inverted index is behind the snapshot's WAL frontier, so execution
+    /// must use the heap instead. B+Tree paths never use this reason (7a).
     SnapshotFallback,
     /// The current transaction has writes on this table, so the WAL-backed
     /// inverted index does not contain the transaction's own new versions.

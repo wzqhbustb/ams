@@ -406,6 +406,10 @@ fn dml_maintains_indexes() {
     }
     let index = engine.btree_index("t", "k").unwrap();
     let entries = index.range_scan(None, None).unwrap();
+    // Phase E 7a: all deleted versions still own entries until GC.
+    assert_eq!(entries.len(), 203);
+    engine.vacuum("t").unwrap();
+    let entries = index.range_scan(None, None).unwrap();
     // 200 rows minus the 100 even-key deletes (the earlier (NULL, 11) row
     // has no k entry, and the (2, 20) row was deleted above).
     assert_eq!(entries.len(), 100);
@@ -488,8 +492,14 @@ fn dml_on_a_hot_descendant_retires_the_chain_root_entry() {
     let index = engine.btree_index("t", "k").unwrap();
     assert_eq!(
         index.range_scan(None, None).unwrap().len(),
+        3,
+        "deleted and updated versions keep their entries until GC (7a)"
+    );
+    engine.vacuum("t").unwrap();
+    assert_eq!(
+        index.range_scan(None, None).unwrap().len(),
         1,
-        "only the surviving (k=2) row may still own an entry"
+        "only the surviving (k=2) row may still own an entry after GC"
     );
     index.validate().unwrap();
 }

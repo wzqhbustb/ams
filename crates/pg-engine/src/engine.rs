@@ -160,7 +160,6 @@ use pg_storage::config::StorageConfig;
 use pg_storage::engine::StorageEngine;
 use pg_storage::recovery::{AttProvider, UndoHandler};
 use pg_storage::types::{Lsn, Oid, PageId, Tid, TxnId, PAGE_SIZE};
-use pg_storage::wal::reader::WalReader;
 use pg_storage::wal::record::{HeapDeleteRecord, HeapUpdateRecord, WalRecord, WalRecordType};
 use pg_storage::wal::WalWriter;
 use pg_txn::{
@@ -210,8 +209,6 @@ static NEXT_SQL_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 enum IndexUndoOp {
     /// The transaction inserted `(key, tid)`; abort removes it.
     Inserted,
-    /// The transaction deleted `(key, tid)`; abort re-inserts it.
-    Deleted,
     /// The transaction inserted a graph node (M6 Stage C, tech-selection
     /// §6.2): abort tombstones it — the node id travels in `key` (4 LE
     /// bytes), and the entry locates through the index's own meta page.
@@ -221,7 +218,8 @@ enum IndexUndoOp {
 }
 
 /// One reversible index maintenance op performed inside a transaction.
-/// An UPDATE contributes two entries (delete old key + insert new key).
+/// An UPDATE contributes an entry for the new version; the old version stays
+/// in the tree until GC passes the snapshot horizon (Phase E 7a).
 #[derive(Debug, Clone)]
 struct IndexUndo {
     /// The index the op ran against (re-opened by OID + meta page on undo).
@@ -564,13 +562,12 @@ pub struct VacuumStats {
     pub index_keys: usize,
     /// Index entries physically removed by this pass (`BTreeDelete` WAL;
     /// HNSW sidecar-map entries included — the map IS a btree, M6 Stage D).
-    /// Under eager online index maintenance this is essentially only
-    /// crash-loser dangling entries and watermark-deferred map residue
-    /// (§4.3).
+    /// Phase E 7a makes ordinary B+Tree dead entries the common case;
+    /// crash-loser dangling entries and watermark-deferred map residue remain.
     pub index_entries_removed: usize,
     /// Phase-4 delete attempts that found the entry already gone
-    /// (`EntryNotFound` → Ok at the vacuum call site): eager online index
-    /// maintenance had removed them.
+    /// (`EntryNotFound` → Ok at the vacuum call site): abort-time undo or an
+    /// earlier idempotent GC pass had already removed them.
     pub index_entries_already_gone: usize,
     /// Physical TOAST chunk rows reclaimed after main-row reclamation. This
     /// directly proves that the pass performed out-of-line garbage collection.
@@ -1192,32 +1189,17 @@ impl Drop for TxnHandle<'_> {
 }
 
 /// Reverse-apply the per-transaction index undo log for `xid`, in reverse
-/// order of recording (Stage O review): `Inserted` entries are removed from
-/// the index, `Deleted` entries are re-inserted. The log slot is always
-/// removed, committed-or-not. Best-effort: a failed undo leaves the index
-/// inconsistent with the heap, so it is logged loudly rather than silently
-/// dropped, but abort itself must still proceed (heap MVCC via the CLOG is
-/// the primary consistency mechanism).
+/// order of recording. Only entries inserted by this transaction are removed;
+/// old versions deleted or updated by it stay in the tree for GC (Phase E 7a).
+/// The log slot is always removed, committed-or-not. Best-effort: a failed
+/// undo is logged loudly rather than silently dropped, but abort itself must
+/// still proceed (heap MVCC via the CLOG is the primary consistency mechanism).
 ///
-/// WAL semantics: the `index.delete()` / `index.insert()` calls below
-/// produce ordinary B+Tree WAL records stamped while transaction `xid` is
-/// aborting — i.e. the records logically belong to a transaction whose
-/// terminal state is ABORTED. That is harmless in M2b: btree redo is
-/// physical (page-image level), so on restart these records replay exactly
-/// like any committed transaction's, and the CLOG's aborted state for `xid`
-/// only governs HEAP tuple visibility, never index entry replay. Abort
-/// itself is not transactional (no undo-undo): if the process dies
-/// mid-undo, recovery replays the WAL prefix that did land, which is
-/// consistent because heap visibility never depends on index contents.
-///
-/// Restart budget (Stage Q review M3): the `Deleted` re-insert goes through
-/// [`BTreeIndex::insert_with_budget`] with [`UNDO_INSERT_RESTART_BUDGET`]
-/// instead of the online insert's 256. Undo runs on the abort path (no
-/// client waiting), and a spurious budget exhaustion during a split storm
-/// or a stale separator gap would permanently drop a LIVE row's index
-/// entry (heap visibility only masks the opposite direction of
-/// inconsistency). A genuine post-crash wedge still terminates — the
-/// budget is large, not infinite — and is reported at ERROR level.
+/// WAL semantics: abort-time B+Tree deletes and HNSW tombstones replay
+/// physically, while the CLOG's aborted state governs heap visibility. Abort
+/// itself is not transactional (no undo-undo): if the process dies mid-undo,
+/// recovery replays the WAL prefix that did land, which is consistent because
+/// heap visibility never depends on index contents.
 fn apply_index_undo(
     log: &Mutex<HashMap<TxnId, Vec<IndexUndo>>>,
     buffer_pool: &Arc<BufferPool>,
@@ -1246,19 +1228,13 @@ fn apply_index_undo(
                             .map_err(|e| format!("hnsw abort tombstone: {e}"))
                     })
             }
-            IndexUndoOp::Inserted | IndexUndoOp::Deleted => btree
+            IndexUndoOp::Inserted => btree
                 .open_index(
                     undo.index.index_oid,
                     undo.index.meta_page,
                     undo.index.key_type,
                 )
-                .and_then(|mut index| match undo.op {
-                    IndexUndoOp::Inserted => index.delete(&undo.key, undo.tid),
-                    IndexUndoOp::Deleted => {
-                        index.insert_with_budget(&undo.key, undo.tid, UNDO_INSERT_RESTART_BUDGET)
-                    }
-                    IndexUndoOp::HnswInserted => unreachable!(),
-                })
+                .and_then(|mut index| index.delete(&undo.key, undo.tid))
                 .map_err(|e| e.to_string()),
         };
         if let Err(e) = result {
@@ -1266,20 +1242,11 @@ fn apply_index_undo(
                 error = %e,
                 xid = xid.0,
                 index_oid = undo.index.index_oid.0,
-                "index undo failed after full retry budget; index is likely \
-                 inconsistent with the heap (a live row may have lost its \
-                 index entry) — rebuild the index"
+                "index undo failed; the index may be inconsistent with the heap — rebuild the index"
             );
         }
     }
 }
-
-/// Restart budget for abort-time index-undo re-inserts (see
-/// [`apply_index_undo`]): ~1M passes, versus the online insert's 256.
-/// Each pass is a full descent (~µs), so even a pathological split storm
-/// bounds the abort path at seconds, while a genuinely wedged tree still
-/// terminates and is logged at ERROR level.
-const UNDO_INSERT_RESTART_BUDGET: usize = 1 << 20;
 
 /// The deferred-action log's entry type (clarity for the field
 /// declarations; clippy type_complexity).
@@ -1697,24 +1664,10 @@ impl Engine {
         //     and catalog metadata once, transactionally, before any DML.
         engine.install_missing_toast_relations()?;
 
-        // 7c. Recovery-time index compensation for loser transactions
-        //     (Stage T stress finding): index maintenance WAL records are
-        //     physical (xid=0), so the CLOG/MVCC filtering that hides a
-        //     loser transaction's heap tuples does NOT cover the index. A
-        //     crash between a transaction's index maintenance and its
-        //     commit/abort record leaves the index physically updated
-        //     while the heap side stays invisible:
-        //
-        //     - loser-INSERTED entries point at invisible tuples — masked
-        //       by `index_lookup`'s visibility filter, no action needed;
-        //     - loser-DELETED entries (delete / non-HOT update old side)
-        //       leave a still-visible row with NO index entry — not
-        //       recoverable by filtering; compensated here by re-inserting
-        //       `(key, tid)` recomputed from the row's on-page bytes.
-        //
-        //     Idempotent across repeated recoveries: each re-insert is
-        //     preceded by an exact `(key, tid)` existence check.
-        engine.compensate_loser_index_entries(data_dir)?;
+        // Phase E 7a: no recovery-time loser-index compensation. DML leaves
+        // old B+Tree entries in place; loser-inserted entries point at
+        // invisible tuples and are filtered by visibility, then reclaimed by
+        // GC after their horizon passes.
         Ok(engine)
     }
 
@@ -7437,9 +7390,9 @@ impl Engine {
     ///
     /// Index maintenance (Stage M wave 3): an update is delete-old +
     /// insert-new per index — the old key is read back from the heap row
-    /// BEFORE the heap update, then `(old_key, old_tid)` is removed and
-    /// `(new_key, new_tid)` inserted, all in the same transaction. NULL keys
-    /// are skipped on both sides.
+    /// BEFORE the heap update, then `(new_key, new_tid)` is inserted in the
+    /// same transaction. The old entry stays until GC passes the snapshot
+    /// horizon (Phase E 7a). NULL keys are skipped.
     pub fn update(&self, table: &str, tid: Tid, values: &[Value]) -> Result<Tid> {
         self.auto_commit(|snap| {
             self.lock_table_entry(snap.current_xid(), table, LockMode::RowExclusive)?;
@@ -7567,17 +7520,6 @@ impl Engine {
                     continue;
                 }
                 let mut index = self.open_btree(idx)?;
-                if let Some(old_datum) = &old_values[*col_index] {
-                    let key = encode_key(old_datum)?;
-                    index.delete(&key, index_tid)?;
-                    self.record_index_undo(
-                        snap.current_xid(),
-                        idx,
-                        key,
-                        index_tid,
-                        IndexUndoOp::Deleted,
-                    );
-                }
                 if let Some(new_datum) = &values[*col_index] {
                     let key = encode_key(new_datum)?;
                     index.insert(&key, out_tid)?;
@@ -7721,27 +7663,11 @@ impl Engine {
                 })?;
                 self.hnsw_map_put_txn(snap.current_xid(), hnsw, node_id, out_tid)?;
 
-                let index_tid = if indexes.is_empty() {
-                    tid
-                } else {
-                    self.hot_chain_root(tid)?
-                };
                 for (idx, col_index) in &indexes {
                     if matches!(idx.kind, AmKind::Inverted) {
                         continue;
                     }
                     let mut index = self.open_btree(idx)?;
-                    if let Some(old_datum) = &old_values[*col_index] {
-                        let key = encode_key(old_datum)?;
-                        index.delete(&key, index_tid)?;
-                        self.record_index_undo(
-                            snap.current_xid(),
-                            idx,
-                            key,
-                            index_tid,
-                            IndexUndoOp::Deleted,
-                        );
-                    }
                     if let Some(new_datum) = &old_values[*col_index] {
                         let key = encode_key(new_datum)?;
                         index.insert(&key, out_tid)?;
@@ -7773,12 +7699,10 @@ impl Engine {
     /// Delete the row at `tid` (logical delete: stamps `t_xmax`; single
     /// auto-commit transaction).
     ///
-    /// Index maintenance (Stage M wave 3): the row's key is read back BEFORE
-    /// the heap delete, and `(key, tid)` is removed from every registered
-    /// index afterwards — heap first because its liveness check is the
-    /// authoritative validation; an index delete afterwards cannot fail on
-    /// a consistent index (its `EntryNotFound` would mean the index and the
-    /// table already disagreed). NULL keys are skipped.
+    /// Index maintenance (Phase E 7a): the old B+Tree entry stays in place so
+    /// older registered snapshots can still resolve the row. GC removes it
+    /// only after the tuple is dead below the oldest snapshot horizon. HNSW
+    /// tombstone and map removal keep their existing post-commit channel.
     pub fn delete(&self, table: &str, tid: Tid) -> Result<()> {
         self.auto_commit(|snap| {
             self.lock_table_entry(snap.current_xid(), table, LockMode::RowExclusive)?;
@@ -7798,22 +7722,20 @@ impl Engine {
         let hnsw = indexes
             .iter()
             .find(|(idx, _)| matches!(idx.key_type, ColumnType::Vector(_)));
-        // Index keys need values, while the trailing NodeId is read from the
-        // same physical row version before its xmax is stamped.
-        let (old_raw_values, old_node_id) =
-            self.read_row_by_tid_with_node_id(&entry, &col_types, tid)?;
-        let old_values = self.heap.detoast_values(
-            &relation_desc(&entry, &col_types),
-            snap,
-            self.clog.as_ref(),
-            &old_raw_values,
-        )?;
-        // The entry to remove belongs to the chain root: `tid` itself may be a
-        // HOT descendant, which never got an entry of its own.
-        let index_tid = if indexes.is_empty() {
-            tid
+        // Ordinary B+Tree entries stay in the tree until GC passes the oldest
+        // registered snapshot (Phase E 7a). The trailing NodeId and the chain
+        // root are needed only for the HNSW tombstone, so avoid the page read
+        // and chain walk entirely when the table has no HNSW index.
+        let (old_node_id, index_tid) = if hnsw.is_some() {
+            let (_, old_node_id) = self.read_row_by_tid_with_node_id(&entry, &col_types, tid)?;
+            let index_tid = if indexes.is_empty() {
+                tid
+            } else {
+                self.hot_chain_root(tid)?
+            };
+            (old_node_id, index_tid)
         } else {
-            self.hot_chain_root(tid)?
+            (None, tid)
         };
         self.heap.delete(DeleteContext {
             rel: relation_desc(&entry, &col_types),
@@ -7821,25 +7743,6 @@ impl Engine {
             tid,
             clog: self.clog.as_ref(),
         })?;
-        for (idx, col_index) in &indexes {
-            if matches!(idx.kind, AmKind::Inverted) {
-                continue;
-            }
-            if matches!(idx.key_type, ColumnType::Vector(_)) {
-                continue;
-            }
-            if let Some(old_datum) = &old_values[*col_index] {
-                let key = encode_key(old_datum)?;
-                self.open_btree(idx)?.delete(&key, index_tid)?;
-                self.record_index_undo(
-                    snap.current_xid(),
-                    idx,
-                    key,
-                    index_tid,
-                    IndexUndoOp::Deleted,
-                );
-            }
-        }
         // M6 Stage C: the graph is NEVER touched at statement time (the
         // row's xmax IS the delete until the commit is durable). The
         // tombstone + map removal are deferred to post-commit.
@@ -7947,6 +7850,10 @@ impl Engine {
             // Dead/loser rows cannot use query-snapshot detoast; their unique
             // valueids are resolved by the physical maintenance path instead.
             let keys = self.heap.collect_index_keys(rel, &dead)?;
+            // Phase E 7a: eager DML no longer removes these entries, so GC
+            // must reconstruct keys for external TOAST values too. The batch
+            // helper performs at most one physical TOAST scan.
+            let keys = self.heap.detoast_many_physical(&rel, &keys)?;
             stats.index_keys = keys.len();
 
             // Phase 4: push-mode index cleanup, one descent per (key, tid)
@@ -8063,11 +7970,6 @@ impl Engine {
                     let Some(datum) = &values[*col_index] else {
                         continue;
                     };
-                    if matches!(datum, Datum::External(_)) {
-                        // Ordinary DML removes these entries eagerly. Physical
-                        // detoast would not find additional cleanup work.
-                        continue;
-                    }
                     let key = encode_key(datum)?;
                     match index.delete(&key, *tid) {
                         Ok(()) => stats.index_entries_removed += 1,
@@ -8102,11 +8004,11 @@ impl Engine {
     /// Whether read snapshot `snap` may treat `idx` as a complete candidate
     /// source for the rows it can see. Other transactions' snapshots test the
     /// creating transaction's commit status through the catalog row's xmin.
-    /// The creating transaction's own snapshots carry its XID from the start,
-    /// so they are judged by command id instead: the backfill that fills a
-    /// new HNSW index rewrites rows under the creating statement's command id,
-    /// and a snapshot copied at or before that command still sees only the
-    /// pre-rewrite versions, which carry none of this index's NodeIds.
+    /// B+Tree and HNSW read paths use the creation XID to keep pre-creation
+    /// snapshots off the index. The creating transaction's own snapshots carry
+    /// its XID from the start, so they are judged by command id instead: a
+    /// snapshot copied at or before that command still sees only pre-creation
+    /// row versions and must not use the new index.
     pub(crate) fn index_creation_visible(&self, idx: &IndexEntry, snap: &Snapshot) -> bool {
         if idx.created_xid == snap.current_xid() {
             return snap.curcid() > idx.created_cid;
@@ -8212,21 +8114,6 @@ impl Engine {
         )?)
     }
 
-    /// Physical detoast for recovery's loser-index compensation. Aborted
-    /// chunks cannot be read through a query snapshot, but their exact valueid
-    /// is still needed to restore an index delete performed by that loser.
-    fn read_row_by_tid_physical(
-        &self,
-        entry: &TableEntry,
-        col_types: &[ColumnType],
-        tid: Tid,
-    ) -> Result<Vec<Value>> {
-        let (values, _) = self.read_row_by_tid_with_node_id(entry, col_types, tid)?;
-        self.heap
-            .detoast_values_physical(&relation_desc(entry, col_types), &values)
-            .map_err(EngineError::from)
-    }
-
     /// Read back a row's values AND its trailing NodeId (M6 Stage C):
     /// `None` for a row without the system column (no HNSW index, or a
     /// NULL vector at insert time).
@@ -8302,246 +8189,6 @@ impl Engine {
         Ok(xmax != TxnId::INVALID
             && xmax.0 < horizon.0
             && self.clog.get_state(xmax) == pg_storage::clog::TxnState::Committed)
-    }
-
-    /// Find the first WAL record whose start lies inside segment `segment_id`
-    /// by probing 8-byte-aligned offsets from the segment start with a
-    /// CRC-checked decode (WAL records may straddle segment boundaries, so a
-    /// segment start is NOT itself a record boundary). Used by the loser index
-    /// compensation to extend its scan to the front of the retained segment.
-    /// Returns `None` when nothing decodes within one maximum record length of
-    /// the segment start, or when the first record starts at/after
-    /// `upper_bound` (nothing to gain by rewinding).
-    fn first_record_lsn_in_segment(
-        wal_dir: &Path,
-        segment_size: u64,
-        segment_id: u64,
-        upper_bound: Lsn,
-    ) -> Option<Lsn> {
-        use std::io::{Read, Seek, SeekFrom};
-        // pg-storage wal/segment.rs filename layout: wal-{segment_id + 1:08}.log.
-        let path = wal_dir.join(format!("wal-{:08}.log", segment_id + 1));
-        let mut file = std::fs::File::open(path).ok()?;
-        const HEADER: u64 = 32; // wal/record.rs fixed record header
-        const MAX_RECORD: u64 = HEADER + u16::MAX as u64 + 8; // length prefix is u16
-                                                              // The segment FILE holds the segment's bytes at file offset 0 (file
-                                                              // offset = global LSN - segment start).
-        let seg_start = segment_id * segment_size;
-        file.seek(SeekFrom::Start(0)).ok()?;
-        // Probe window: one max record for a straddling record's tail, plus one
-        // max record so the candidate itself can be decoded fully.
-        let window_len = (2 * MAX_RECORD).min(segment_size);
-        let mut window = Vec::new();
-        file.by_ref()
-            .take(window_len)
-            .read_to_end(&mut window)
-            .ok()?;
-        // WAL records are 8-byte aligned (pg-storage LSN_ALIGNMENT); the
-        // resync probe steps by it.
-        const PROBE_STEP: usize = 8;
-        let mut off = 0usize;
-        while off as u64 <= MAX_RECORD && off + HEADER as usize <= window.len() {
-            let payload_len =
-                u16::from_le_bytes(window[off + 26..off + 28].try_into().unwrap()) as u64;
-            let total = (HEADER + payload_len).next_multiple_of(8);
-            let end = off + total as usize;
-            if end <= window.len() {
-                if let Ok((rec, _)) = WalRecord::decode(&window[off..end]) {
-                    // CRC passed; the position check pins the candidate to its
-                    // header LSN, ruling out a coincidental decode of tail bytes.
-                    if rec.lsn.0 == seg_start + off as u64 {
-                        let found = Lsn(seg_start + off as u64);
-                        return (found < upper_bound).then_some(found);
-                    }
-                }
-            }
-            off += PROBE_STEP;
-        }
-        None
-    }
-
-    /// Recovery-time index compensation for loser transactions (see the
-    /// `Engine::open` step 7c note). Scans the post-redo-point WAL for
-    /// `HeapDelete` / non-HOT `HeapUpdate` records of transactions that
-    /// never reached a terminal record, and re-inserts the index entries
-    /// those records physically removed. The removal is replayed
-    /// unconditionally by redo (index records carry xid=0), while the heap
-    /// side stays visible through the CLOG — without this step a committed,
-    /// visible row can lose its index entry whenever a crash lands inside
-    /// an in-flight delete/update.
-    ///
-    /// Idempotent: an entry is re-inserted only if the exact `(key, tid)`
-    /// pair is absent, so a crash mid-compensation re-runs cleanly, and a
-    /// second recovery after a clean one is a no-op.
-    ///
-    /// Boundary (documented): a loser whose delete/update record sits in a
-    /// WAL segment that checkpoint recycling has already dropped is not
-    /// compensable from the retained WAL. The scan rewinds to the first
-    /// record starting inside the redo start's segment (CRC-checked
-    /// resync), so the record must predate every segment that survived the
-    /// last checkpoint — only reachable with hand-held multi-checkpoint
-    /// transactions.
-    fn compensate_loser_index_entries(&self, data_dir: &Path) -> Result<()> {
-        let losers: HashSet<TxnId> = self
-            .storage
-            .recovered_active_xids()
-            .iter()
-            .copied()
-            .collect();
-        if losers.is_empty() {
-            return Ok(());
-        }
-
-        // Collect the loser transactions' victim row versions: each of
-        // these records physically removed the version's index entries.
-        //
-        // Scan-start choice (post-Stage-T review): the loser's delete may
-        // predate `recovered_redo_start` — the redo start is pulled back
-        // only for pages still DIRTY at the checkpoint's DPT sample, so a
-        // victim page flushed earlier (e.g. evicted under pool pressure)
-        // anchors nothing, and its delete record can sit in the same
-        // retained segment but BEFORE the redo start. WAL records may
-        // straddle segments, so a bare segment start is NOT a usable
-        // boundary; instead the scan rewinds to the first record starting
-        // inside the redo start's segment, found by a CRC-checked resync
-        // probe (`first_record_lsn_in_segment`). Once recycling has dropped
-        // the segment holding a loser's delete, the shape is no longer
-        // compensable from the retained WAL — the documented boundary (see
-        // fn doc).
-        let seg = self.storage.config().wal_segment_size;
-        let redo_start = self.storage.recovered_redo_start();
-        let wal_dir = data_dir.join("wal");
-        // A redo start in segment 0 scans from Lsn::FIRST: records begin at
-        // offset 8 there, not at the segment's byte 0.
-        let scan_start = if redo_start.segment_id(seg) == 0 {
-            Lsn::FIRST
-        } else {
-            redo_start
-        };
-        // Recovery's own replay opened at redo_start successfully, so this
-        // segment necessarily survives recycling.
-        let mut reader = WalReader::open_at(&wal_dir, seg, scan_start)?;
-        if scan_start != Lsn::FIRST {
-            if let Some(first) = Self::first_record_lsn_in_segment(
-                &wal_dir,
-                seg,
-                scan_start.segment_id(seg),
-                scan_start,
-            ) {
-                reader = WalReader::open_at(&wal_dir, seg, first)?;
-            }
-        }
-        let mut victim_tids: Vec<Tid> = Vec::new();
-        while let Some(rec) = reader.next_record()? {
-            if !losers.contains(&rec.txn_id) {
-                continue;
-            }
-            match rec.record_type {
-                WalRecordType::HeapDelete => {
-                    victim_tids.push(HeapDeleteRecord::decode(&rec.payload)?.tid);
-                }
-                WalRecordType::HeapUpdate => {
-                    // HeapHotUpdate never touches the index (key columns
-                    // unchanged by definition); a non-HOT HeapUpdate is
-                    // always paired with index delete+insert online.
-                    victim_tids.push(HeapUpdateRecord::decode(&rec.payload)?.old_tid);
-                }
-                _ => {}
-            }
-        }
-        if victim_tids.is_empty() {
-            return Ok(());
-        }
-        victim_tids.sort_by_key(|t| (t.page_id.0, t.slot_id));
-        victim_tids.dedup();
-
-        // page → owning table map (chain walk per live table).
-        let mut tables: Vec<(TableEntry, Vec<ColumnType>, HashSet<PageId>)> = Vec::new();
-        {
-            let registry = self.registry.read();
-            for entry in registry.values() {
-                let col_types = column_types(entry);
-                let pages: HashSet<PageId> = self
-                    .heap
-                    .relation_pages(&relation_desc(entry, &col_types))?
-                    .into_iter()
-                    .collect();
-                tables.push((entry.clone(), col_types, pages));
-            }
-        }
-
-        let mut compensated = 0usize;
-        for tid in victim_tids {
-            let Some((entry, col_types, _)) = tables
-                .iter()
-                .find(|(_, _, pages)| pages.contains(&tid.page_id))
-            else {
-                // The page belongs to no live table (dropped-table remnant
-                // or freelist reuse) — nothing live can reference the row.
-                tracing::warn!(
-                    page = tid.page_id.0,
-                    slot = tid.slot_id,
-                    "loser index compensation: no live table owns this page; skipping"
-                );
-                continue;
-            };
-            let indexes = self.indexes_of(entry);
-            if indexes.is_empty() {
-                continue;
-            }
-            // The row version's bytes are intact on its page (redo at most
-            // stamped the loser's xmax). Same chain-root rule as the online
-            // delete/update paths: HOT descendants never own entries.
-            let old_values = self.read_row_by_tid_physical(entry, col_types, tid)?;
-            let index_tid = self.hot_chain_root(tid)?;
-            for (idx, col_index) in &indexes {
-                if matches!(idx.kind, AmKind::Graph) {
-                    let kind = graph::graph_key_kind_from_column(&idx.column).ok_or_else(|| {
-                        EngineError::Corrupted(format!(
-                            "graph index {} has unknown key column {:?}",
-                            idx.index_oid, idx.column
-                        ))
-                    })?;
-                    let item = graph::graph_item_from_values(&old_values)?;
-                    let key = pg_am_graph::GraphKeyCodec::encode(kind, &item)
-                        .map_err(|error| EngineError::Corrupted(error.to_string()))?;
-                    let mut index = self.open_btree(idx)?;
-                    if index.lookup_all(&key)?.contains(&index_tid) {
-                        continue;
-                    }
-                    index.insert_with_budget(&key, index_tid, UNDO_INSERT_RESTART_BUDGET)?;
-                    compensated += 1;
-                    continue;
-                }
-                // HNSW and inverted have their own recovery channels; never
-                // compensate them through this B+Tree-only loop.
-                if matches!(idx.kind, AmKind::Inverted) {
-                    continue;
-                }
-                if matches!(idx.key_type, ColumnType::Vector(_)) {
-                    continue;
-                }
-                let Some(old_datum) = &old_values[*col_index] else {
-                    continue; // NULL keys carry no entry (online rule)
-                };
-                let key = encode_key(old_datum)?;
-                let mut index = self.open_btree(idx)?;
-                if index.lookup_all(&key)?.contains(&index_tid) {
-                    continue; // idempotent re-run
-                }
-                index.insert_with_budget(&key, index_tid, UNDO_INSERT_RESTART_BUDGET)?;
-                compensated += 1;
-            }
-        }
-        if compensated > 0 {
-            tracing::warn!(
-                compensated,
-                losers = losers.len(),
-                "recovery compensated loser transactions' index deletes \
-                 (crash inside an in-flight delete/update)"
-            );
-        }
-        Ok(())
     }
 
     /// Begin an explicit transaction, returning a [`TxnHandle`] for

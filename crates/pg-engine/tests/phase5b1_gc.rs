@@ -80,7 +80,7 @@ fn gc_reclaims_heap_in_batches_and_honors_oldest_horizon() {
         stats.work_items >= 2,
         "expected multiple batches: {stats:?}"
     );
-    assert!(stats.index_entries_already_gone > 0, "{stats:?}");
+    assert!(stats.index_entries_removed > 0, "{stats:?}");
     assert!(stats.heap_pages_compacted >= 2, "{stats:?}");
     let batch_windows = engine.gc_take_batch_windows();
     assert_eq!(batch_windows.len(), stats.work_items as usize);
@@ -123,7 +123,7 @@ fn gc_sorts_dead_index_keys_for_shuffled_heap_layout() {
                 .unwrap();
         }
         // Bulk-build the same ordered index shape for both heap layouts. DML
-        // eagerly removes the entries; GC must still enumerate its idempotent
+        // leaves entries for GC (7a), which must enumerate its idempotent
         // cleanup in encoded-key order rather than random heap order.
         engine.create_index(None, "t", "id").unwrap();
         assert_eq!(
@@ -134,7 +134,7 @@ fn gc_sorts_dead_index_keys_for_shuffled_heap_layout() {
         let stats = engine.gc_once().unwrap();
         let hits = engine.storage().buffer_pool().hits() - hits_before;
         assert_eq!(stats.dead_tuples, 3_000, "{stats:?}");
-        assert_eq!(stats.index_entries_already_gone, 3_000, "{stats:?}");
+        assert_eq!(stats.index_entries_removed, 3_000, "{stats:?}");
         assert_eq!(
             ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
             1_000
@@ -402,7 +402,7 @@ fn gc_sorts_hnsw_map_keys_for_shuffled_heap_layout() {
 }
 
 #[test]
-fn gc_toast_backed_btree_keys_skip_physical_detoast() {
+fn gc_toast_backed_btree_keys_detoast_and_remove() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path(), 1, 64);
     engine
@@ -427,8 +427,11 @@ fn gc_toast_backed_btree_keys_skip_physical_detoast() {
     let scans = engine.heap().physical_detoast_scan_count() - scans_before;
     assert_eq!(stats.dead_tuples, 480);
     assert!(stats.work_items > 1, "{stats:?}");
-    assert_eq!(scans, 0, "{stats:?}");
-    assert_eq!(stats.index_entries_removed, 0, "{stats:?}");
+    assert!(
+        scans > 0,
+        "external TOAST keys require physical detoast: {stats:?}"
+    );
+    assert_eq!(stats.index_entries_removed, 480, "{stats:?}");
     assert_eq!(stats.index_entries_already_gone, 0, "{stats:?}");
     assert!(ids(engine.exec(None, "SELECT id FROM t").unwrap()).is_empty());
     engine.shutdown();

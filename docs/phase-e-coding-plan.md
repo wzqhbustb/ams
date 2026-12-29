@@ -1,7 +1,7 @@
 # Phase E Coding Plan：EAM enablement — 多页目录、事务性 DDL、库接口、类型与完整性
 
-版本：v1.26（2026-12-25）
-依据：`docs/phase-e-tech-selection.md` v1.28（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
+版本：v1.32（2026-12-29）
+依据：`docs/phase-e-tech-selection.md` v1.34（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
 前置：Phase 1–4a 与 Phase 5b-1（PR #10）已合入。本文只写「按什么顺序做、动哪些代码、每个 Stage 怎么验收」；设计与取舍的理由都在技术选型文档里，本文引用它的节号（下文不带文件名的 § 节号都指它），不复述。开工基线是 `77bf129`，文中的行号都对着它。路径约定与技术选型相同：`engine.rs`、`executor.rs`、`planner.rs`、`sql.rs` 在 `crates/pg-engine/src/` 下，其余写 crate 相对路径。
 
 ---
@@ -21,7 +21,7 @@
 |---|---|---|---|
 | 1 | MSRV 上调到 1.89（技术选型 §5.3，**已拍板并实施**） | 无；Stage 3 的阻塞已解除 | 采用 std 文件锁，不引入 `libc` |
 | 2 | 私有 `coding_agent` 的只读令牌与启用开关（§10.1） | Stage 5 只能停在作业级 skipped，不能冒充通过 | 未启用时作业级 `if` 跳过且不起服务容器；启用后缺令牌明确失败；本地有仓库时手动跑同一条命令 |
-| 3 | 初值：召回门槛 0.95 与 ef 上限、清单分块 256 页、p99 与 DDL 耗时的 1.2 倍（§15 第 3 条） | 不卡开工，卡 Stage 14 的定稿 | 先按初值实现，读数进 `docs/phase-e-benchmarks.md`，收口时定稿 |
+| 3 | 初值：召回门槛 0.95 与 ef 上限、清单分块 256 页、点查 p50 与 DDL 事务耗时的 1.2 倍、post-GC 索引项页密度不低于改动前的 0.9 倍（§15 第 3 条） | 不卡开工，卡 Stage 14 的定稿 | 先按初值实现，读数进 `docs/phase-e-benchmarks.md`，收口时定稿 |
 | 4 | BM25 的分数不作为契约（§6.6 第 6 条） | Stage 7b 的验收口径 | 按技术选型的裁决实现：命中集合是契约，分数偏差登记读数。若改为按快照计算统计，Stage 7b 的范围要扩大，另补计划 |
 
 ---
@@ -386,7 +386,7 @@ cargo bench -p pg-engine --bench m2c_btree_tps
 - 外部 TOAST 的键：文本键的长度落在 TOAST 阈值与 `MAX_INDEX_KEY_BYTES` 之间，删除并提交，GC 之后项消失。
 - 建索引之前的快照不用新索引；建索引之后取的快照走新索引；门槛不挡写路径（建索引之前开始的事务在此之后插入的行，新快照经新索引能查到）。
 - 回滚一个 `DELETE` 之后崩溃再重开：行还在，它的索引项只有一份。
-- 延迟删除的读数（`--ignored`，10 万行与 100 万行两档）：删除占多数的混合负载跑 10 分钟后的 B+Tree 页数与扫描长度，点查与范围扫描的 p50、p99 与改动前对比。p99 不劣于改动前的 1.2 倍（初值）；GC 之后页数回到与活元组相称的水平。
+- 延迟删除的读数（`--ignored`，10 万行与 100 万行两档）：删除占多数的混合负载跑 10 分钟后的 B+Tree 页数与扫描长度，点查与范围扫描的 p50、p99 与**改动前提交 `d205fc0` 的同一负载 after-GC 读数**对比。**p50 不劣于改动前的 1.2 倍（主门槛）；p99 只作参考，不作门槛**，因为实测运行间噪声已超过 20% 的预算，单独用 p99 会把回归或正常波动混为一谈。不能用同构建的负载前读数代替。GC 之后页数回到与活元组相称的水平：除了页数不增长，还要求 `after_gc.entries / after_gc.pages` 不低于改动前密度的 0.9 倍，且 post-GC 测量必须使用带页合并的 `gc_once()`，不能用 legacy `vacuum()` 代替。跨版本读数统一由 `scripts/phase_e_7a_benchmark.sh` 生成，默认三次独立运行取中位数，避免单次运行方差决定验收结果。
 - 判别性：写路径改回即时删除，第一条必须失败；把 `snapshot_allows_btree` 加回去，「读事务在并发写入下仍走索引」的 EXPLAIN 断言必须失败。
 
 ---
@@ -699,7 +699,7 @@ cargo test -p pg-wire
 | 静态门禁 | `cargo check --workspace --all-features`、MSRV 实编译、逐 crate 的 clippy 与 rustdoc、fmt、`git diff --check`、loom |
 | 对抗审查两轮 | 在各 Stage 已经各做过一轮的基础上，做整体的第一轮实现审查，修复，第二轮复核。重点：覆盖层与同名重建、清单与崩溃停点、两条索引项生命周期的不变量、构建快照、唯一性与外键的并发、backfill 的行重写 |
 | 审查清单的固定项 | DML 路径上没有 B+Tree 的删除调用；行值比较的下推与沿 HOT 链的唯一性判定还在；没有字面量构造的快照；注册表重建不用 `Snapshot::everything()`；目录读取都带可见性判断；打开顺序没有被打乱；`SQLSTATE` 与错误类型的映射完整 |
-| 初值定稿 | 待拍板的第 3 项：召回门槛、ef 上限、清单分块大小、p99 与 DDL 耗时的容忍、`count(*)` 与 backfill 的门槛，按读数定稿，回写技术选型 §11 与 §15 |
+| 初值定稿 | 待拍板的第 3 项：召回门槛、ef 上限、清单分块大小、点查 p50 与 DDL 事务耗时的容忍、`count(*)` 与 backfill 的门槛，按读数定稿，回写技术选型 §11 与 §15。p99 仅作参考，不再作为独立门槛 |
 | 完成判据 | 技术选型 §2.3 的五条逐条核对；ROADMAP 覆盖表按 Stage 0 的映射逐行关闭 |
 | 归档 | `docs/stage_spec.md` 增加 Phase E 各节（交付内容、关键约束、审查回流、验证数字）；`docs/phase-e-benchmarks.md`；本计划各 Stage 的实现记录；ROADMAP 的进度与覆盖表 |
 
@@ -714,6 +714,7 @@ cargo test -p pg-wire
 ```text
 主线   0 → 1 → 2 → 7a → 7b → 6 → 8 → 9 → 10 → 12 → 13 → 14
 Stage 4   已完成（原计划排在 7a 之后；实际只依赖 2，自带 HNSW 专用的创建 XID 门槛）
+Stage 7a  已完成（B+Tree 延迟删除、创建 XID 门槛与 GC 回收）
 Stage 11  6 之后，可与 8–10 并行
 Stage 3   已完成；MSRV 1.89 已拍板，不阻塞任何后续 Stage
 Stage 5   2 之后建骨架；第 1 层要等 12 才可能真跑，第 2、3 层在 13
@@ -784,7 +785,7 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 - **目录的死元组只靠写路径的同步压实**：GC 今天碰不到目录关系（Stage 0 的核对）。`pg_rust_relpages` 的行在 DROP 后永不删除，多页化之后不再致命，但长期增长没有回收者；归 Phase 7a 的目录修复。
 - **唯一性冲突不等待**：独立服务形态下，两个事务恰好同时写同一个键时后到的立即失败，调用方要重试（技术选型 §9.3 第 5 条）。
 - **外键的子表检查用事务快照**：父行由别的事务在本事务快照之后提交时，子表的插入报 23503，与 PostgreSQL 的 READ COMMITTED 不同（技术选型 §9.5 第 3 条、§15 第 25 条）。多会话形态下父行与子行要在同一个事务里写。
-- **延迟删除的负载代价**：删除密集的负载下，B+Tree 在两轮 GC 之间保留死项，页数与扫描长度上升；p99 的初值是改动前的 1.2 倍，读数不可接受时调 GC 的批量，不退回即时删除。
+- **延迟删除的负载代价**：删除密集的负载下，B+Tree 在两轮 GC 之间保留死项，页数与扫描长度上升；p50 的初值是改动前的 1.2 倍，p99 仅作参考，读数不可接受时调 GC 的批量，不退回即时删除。
 - **待拍板的三件事**：`coding_agent` 的访问、初值、BM25 的分数口径。各自的处置见「开工前要拍板的事」；MSRV 已拍板为 1.89。
 - **分块登记的 `fsync`**：B+Tree 每 256 页一次，EAM 的表都是空表，总量与今天逐条 auto-commit 的提交刷盘同阶；大表上建索引时多出的刷盘次数在读数里登记。
 
@@ -828,3 +829,9 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 | v1.24 | 2026-12-24 | Stage 5 对抗审查返工：`.github/eam-ref` 推进到 `f1d1041`，EAM 的两个提交只改 `error.rs`、`write.rs`、`ams_open.rs`、`ams_contract.rs` 四个文件，包含内核锁、backfill 兼容及锁测试就绪竞态修复。运行器的列举与正式执行均改为 release；`EAM_TEST_SKIP_PG=1` 只按完整名称过滤四个 PG 生命周期用例和一个长属性测试，不再使用宽泛子串。CI gate 通过输出与后续六个步骤的条件，确保未启用或缺令牌时真正跳过 checkout 与测试。对 `f1d1041` 的干净 `git archive` 运行 release 契约：29 个 suite，609 过、0 失败、5 个按名过滤、6 个既有 ignored，含构建耗时 29 分 48 秒。GitHub 实际验收当时未完成：EAM 提交随后已推送；只读令牌与 `EAM_CONTRACT_ENABLED=true` 尚需配置并由独立 PR 启用。 |
 | v1.25 | 2026-12-24 | Stage 5 对抗审查返工：门控改为作业级 `if`，未启用显示 skipped 且不起服务容器；启用后缺令牌明确失败，零测试打印 `::notice::`。令牌移出作业级 env，私有 checkout 关闭凭据持久化；补 `--locked`、`--no-fail-fast`、镜像 digest、健康检查、120 分钟超时、只读权限与 action SHA。空数组展开兼容 bash 3.2，零测试注解和两种模式的 mock 运行通过。EAM 两条 backfill 用例新增近邻命中及「不得退回精确扫描」断言，并作为 `c3d9d09` 提交且按选择不推送；`rows.into_iter().take(0)` 故障注入实测 0 过 2 失败，恢复后 2 过。CI stable 1.100.1 的 `chunks_exact_to_as_chunks` 共修 8 处（初审列 5 处，全矩阵又发现 3 处），10 个 crate 的 Clippy 全过，MSRV 1.89 check 通过；pg-am-heap 127、pg-am-hnsw 261、pg-wire 95 与 CLOG 迁移 2 条回归通过。对 `c3d9d09` 的干净 `git archive` 运行 release 契约：29 个 suite，609 过、0 失败、5 个按名过滤、6 个既有 ignored，含构建耗时 13 分 40 秒。更正 checkout 路径、Stage 标题与 `main` 尚未转绿的事实；GitHub 真实验收仍待凭据、独立启用 PR 与绿色基线。 |
 | v1.26 | 2026-12-25 | Stage 5 对抗审查返工：零测试与选面改用 `cargo metadata`，只执行 6 个 `ams_*` target 加 `equivalence`、`scale`、`ddl_snapshots`，PG-only target 不再进入 AMS 合并门；`ams_*` 实际测试数单独计数，防止其它 target 掩盖空契约。脚本默认校验 EAM HEAD/pin 与洁净度，`EAM_CONTRACT_ALLOW_DRIFT=1` 仅限开发态；CI 增加远端 ref 可达检查。`EAM_TEST_SKIP_PG` 退役，PG 属性测试与本作业无关。补 DSN 对齐、SHA 钉扎理由和 `--locked` 的依赖耦合说明。mock 覆盖 target 选面、零 target、零 `ams_*` 测试与脏工作树拒绝。对 `c3d9d09` 的干净归档，在不设跳过开关、`EAM_TEST_REQUIRE_PG=1` 和外部 PostgreSQL 17 DSN 下验收：9 个 suite，发现 130 条，127 过、0 失败、3 个既有 ignored、0 过滤，含构建耗时 7 分 52 秒。 |
+| v1.27 | 2026-12-25 | Stage 7a 实现与自审：普通 UPDATE、DELETE 及 HNSW 回填不再即时删除 B+Tree 旧项；`IndexUndoOp::Deleted`、回滚重插和恢复期 loser-index 补偿全部移除。GC 在快照水位后物理删除，批量 `detoast_many_physical` 覆盖外部 TOAST。读路径去掉 `snapshot_allows_btree` 与扫描后回退，B+Tree 与 HNSW 共用创建 XID/CID 门槛，写维护不受门槛影响。新增 `phase_e_index_lifecycle` 5 条回归，即时删除变异被抓住。默认 pg-engine 615、all-features 637、B+Tree 默认 141、loom 2 全过；Clippy、fmt、workspace check、rustdoc、MSRV 1.89 与既有 Criterion 通过。100k/1M 删除密集 10 分钟读数：p99 分别为基线 1.083×、0.545×，GC 后页数均不增长；首次 100k 小样本 p99 超标的方法学问题也如实归档。 |
+| v1.28 | 2026-12-25 | Stage 7a 对抗审查返工：p99 改为对 `d205fc0` 的同一负载 after-GC 读数，不再拿同构建负载前基线冒充改动前。post-GC 测量改用带页合并的 `gc_once()`，增加 entries/pages 密度不低于基线 0.9 的断言，不再只检查页数不增长。跨版本结果：100k 为 0.400×、1M 为 0.816×，页密度均约 1.000，全部满足门槛。无 HNSW 表的 DELETE 不再做无用的页读取与 HOT 链走查。ROADMAP 的版本指针同步到 coding plan v1.28、技术选型 v1.30；最终 all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |
+| v1.29 | 2026-12-28 | Stage 7a 复核返工：跨版本测量改为可复现的 `scripts/phase_e_7a_benchmark.sh`，自动归档 d205fc0、复制测试文件、解析 after-GC p99 与密度并运行当前树；支持中断续跑。p99 和密度分别由 `PHASE_E7A_BASELINE_P99_MS`、`PHASE_E7A_BASELINE_DENSITY` 注入，测量模式必须显式声明，默认不再静默放行。三次独立运行取中位数，100k 为 1.114×、1M 为 0.489×，密度均约 1.000，均满足 1.2× 与 0.9 门槛。0.9 密度初值已登记到开工前拍板清单；运行间方差与「0.400× 不是快 2.5 倍证据」的说明已写入 benchmarks。最终生命周期回归、all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |
+| v1.30 | 2026-12-29 | Stage 7a 复核返工：p99 仅作参考，主门槛改为更稳定的 p50，并新增 `PHASE_E7A_BASELINE_P50_MS`；p99 噪声预算不再被误当作真实回归判据。100k/1M 的 p50 分别为 0.863×、0.821×，均通过 1.2× 主门槛；p99 参考分别为 0.881×、1.000×，密度均约 1.000。密度失败消息改打印真正的 baseline_density，告警数字改为当前表。脚本固定基线工作区、复用 release 构建并正确读取历史日志，干净 clone 也可运行。最终生命周期回归、all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |
+| v1.31 | 2026-12-29 | Stage 7a 复核返工：统一剩余 p99 表述为 p50 主门槛：待拍板初值、Stage 14 定稿清单、风险登记、benchmarks 命令与门槛定义句全部对齐；p99 明确只作诊断参考。告警数字更新为当前表的 106,600/580 与 0.881×/1.000×。同时清理修订记录中误重复的 v1.27/v1.29 行，恢复版本顺序。最终生命周期回归、all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |
+| v1.32 | 2026-12-29 | Stage 7a 复核返工：技术选型 §11 读数表与 §15 第 3 条也改为 p50 主门槛，消除设计文档与 coding plan 的权威口径冲突；ROADMAP 的 Initial acceptance thresholds 同步改为 p50，p99 仅作参考。最终生命周期回归、all-features 637、fmt、Clippy、workspace check、rustdoc、MSRV 均通过。 |

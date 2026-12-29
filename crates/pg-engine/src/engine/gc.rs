@@ -1038,6 +1038,10 @@ impl EngineGcParticipant<'_> {
         };
         if !dead.is_empty() {
             let keys = self.engine.heap.collect_index_keys(rel, &dead)?;
+            // Phase E 7a: eager DML no longer removes these entries, so GC
+            // must reconstruct keys for external TOAST values too. The batch
+            // helper performs at most one physical TOAST scan.
+            let keys = self.engine.heap.detoast_many_physical(&rel, &keys)?;
             self.clean_indexes(&keys, rel, &mut stats)?;
         }
 
@@ -1168,11 +1172,6 @@ impl EngineGcParticipant<'_> {
                         let Some(datum) = &values[col_index] else {
                             continue;
                         };
-                        if matches!(datum, pg_am_heap::tuple::Datum::External(_)) {
-                            // Ordinary DML removes these entries eagerly.
-                            // Rebuilding the large key would only scan TOAST.
-                            continue;
-                        }
                         let key = pg_am_btree::encode_key(datum)?;
                         entries.push((key, *tid));
                     }

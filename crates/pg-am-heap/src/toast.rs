@@ -346,7 +346,7 @@ pub(crate) fn detoast_values(
 /// Physical detoast for recovery-time index maintenance and vacuum. This never
 /// feeds a query result: valueid uniqueness makes the addressed group
 /// unambiguous even when its inserting transaction is a crashed loser whose
-/// index entry must be compensated. Query reads use [`detoast_values`] instead.
+/// index entry is reclaimed by GC. Query reads use [`detoast_values`] instead.
 pub(crate) fn detoast_values_physical(
     heap: &HeapAM,
     main: &RelationDesc<'_>,
