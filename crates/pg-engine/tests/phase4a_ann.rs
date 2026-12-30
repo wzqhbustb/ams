@@ -66,6 +66,7 @@ fn ann_sql_matches_m6_api_rows_and_order_for_every_metric_after_reopen() {
     ] {
         let (_tmp, engine) = setup(Some(opclass));
         engine.shutdown();
+        drop(engine);
         let engine = open(_tmp.path());
         let query = format!("SELECT * FROM t ORDER BY v {operator} '[1,0]' ASC LIMIT 2");
         let plan = plan_text(engine.exec(None, &format!("EXPLAIN {query}")).unwrap());

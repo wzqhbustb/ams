@@ -285,6 +285,7 @@ fn test_hot_update_crash_recovery() {
         let _tid1 = hot_update(&heap, first_page, tid0, TxnId(200), 1, "bob");
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash
         first_page
     };

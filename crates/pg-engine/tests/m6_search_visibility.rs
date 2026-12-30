@@ -17,19 +17,22 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         },
         ColumnDef {
             name: "v".to_string(),
             col_type: ColumnType::vector(DIM as u32).unwrap(),
+            ..Default::default()
         },
     ]
 }
 
 fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -484,7 +487,7 @@ fn update_with_old_snapshot_both_readers_see_the_row() {
     let (engine, _oid) = setup(tmp.path());
     // A secondary index on id forces the update non-HOT (an indexed column
     // changes).
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     insert(&engine, 1, vec![1.0, 0.0, 0.0]);
 
     // Old snapshot opens BEFORE the update.
@@ -559,7 +562,7 @@ fn vacuum_keeps_live_entry_of_reused_node_id() {
     let tmp = TempDir::new().unwrap();
     let (engine, oid) = setup(tmp.path());
     // A secondary index on id forces the update non-HOT.
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     let t_old = insert(&engine, 1, vec![1.0, 0.0, 0.0]);
 
     // Old snapshot alive ⟹ the update's old-version map removal defers.
@@ -621,16 +624,19 @@ fn vacuum_closes_deferred_entries_before_cross_table_page_reuse() {
             ColumnDef {
                 name: "id".to_string(),
                 col_type: ColumnType::Int4,
+                ..Default::default()
             },
             // The pad column keeps rows-per-page small so the layout below
             // needs only a handful of rows.
             ColumnDef {
                 name: "pad".to_string(),
                 col_type: ColumnType::Text,
+                ..Default::default()
             },
             ColumnDef {
                 name: "v".to_string(),
                 col_type: ColumnType::vector(u32::from(DIM)).unwrap(),
+                ..Default::default()
             },
         ]
     };
@@ -641,9 +647,10 @@ fn vacuum_closes_deferred_entries_before_cross_table_page_reuse() {
             pg_engine::Value::from(Some(pg_am_heap::Datum::Vector(vec![id as f32, 0.0, 0.0]))),
         ]
     };
-    engine.create_table("a", &wide_schema()).unwrap();
+    engine.create_table(None, "a", &wide_schema()).unwrap();
     let (a_oid, _) = engine
         .create_hnsw_index_on(
+            None,
             "a",
             "v",
             HnswParams::default(),
@@ -706,7 +713,7 @@ fn vacuum_closes_deferred_entries_before_cross_table_page_reuse() {
     // Cross-table reuse: b's main heap head is allocated immediately after
     // vacuum, before its TOAST metadata, making it the deterministic
     // reused-page anchor even with Stage D's extra hidden relation.
-    engine.create_table("b", &wide_schema()).unwrap();
+    engine.create_table(None, "b", &wide_schema()).unwrap();
     let b_head = engine.describe_table("b").unwrap().first_page;
     let a_on_first_freed: Vec<(u32, Tid)> = deleted
         .iter()

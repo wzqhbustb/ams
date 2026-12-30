@@ -33,6 +33,7 @@ fn create_register_reopen_open_roundtrip() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         let (oid, meta_page) = engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,
@@ -98,6 +99,7 @@ fn open_rejects_mismatch_and_warns_ef() {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
     let (_oid, meta_page) = engine
         .create_hnsw_index(
+            None,
             HnswParams::default(),
             DIM,
             Metric::L2,
@@ -147,6 +149,7 @@ fn hnsw_oids_do_not_collide_across_a_checkpointless_restart() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,
@@ -160,6 +163,7 @@ fn hnsw_oids_do_not_collide_across_a_checkpointless_restart() {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
     let (oid_b, meta_b) = engine
         .create_hnsw_index(
+            None,
             HnswParams::default(),
             DIM,
             Metric::L2,
@@ -211,6 +215,7 @@ fn hnsw_insert_survives_a_checkpointless_crash() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         let (oid, meta_page) = engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,
@@ -230,6 +235,7 @@ fn hnsw_insert_survives_a_checkpointless_crash() {
         }
         assert_eq!(index.hwm(), 5);
         assert_eq!(index.entry_point(), reference_entry_point(5));
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash: no checkpoint
         (oid, meta_page)
     };
@@ -283,6 +289,7 @@ fn hnsw_search_is_bitwise_stable_across_a_crash() {
         let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
         let (_oid, meta_page) = engine
             .create_hnsw_index(
+                None,
                 HnswParams::default(),
                 DIM,
                 Metric::L2,
@@ -305,6 +312,7 @@ fn hnsw_search_is_bitwise_stable_across_a_crash() {
             assert_eq!(hits[0].1, 0.0, "L2 self-distance");
             before.push(bits(&hits));
         }
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash: no checkpoint
         (meta_page, before)
     };

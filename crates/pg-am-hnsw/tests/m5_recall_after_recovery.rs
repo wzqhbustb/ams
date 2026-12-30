@@ -119,6 +119,7 @@ fn insert_range(
 /// clean shutdown), keep the directory.
 fn crash(engine: StorageEngine, index: HnswIndex) {
     std::mem::forget(index);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 }
 

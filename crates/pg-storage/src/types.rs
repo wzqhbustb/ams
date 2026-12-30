@@ -95,7 +95,7 @@ impl Lsn {
     /// debug_assert.
     pub fn advance(&self, record_size: u64) -> Lsn {
         assert!(
-            record_size % LSN_ALIGNMENT == 0,
+            record_size.is_multiple_of(LSN_ALIGNMENT),
             "record_size must be a multiple of {LSN_ALIGNMENT}"
         );
         Lsn(self.0 + record_size)
@@ -122,6 +122,14 @@ impl TxnId {
     /// The first valid transaction ID.
     pub const FIRST: TxnId = TxnId(1);
 }
+
+/// XID reserved exclusively for bootstrap catalog tuples.
+pub const BOOTSTRAP_TXN_ID: TxnId = TxnId::FIRST;
+
+/// First XID that may be allocated to non-bootstrap work. Engine
+/// initialization may allocate several internal DDL transactions before the
+/// first user-visible `begin_txn`.
+pub const FIRST_NON_BOOTSTRAP_TXN_ID: TxnId = TxnId(BOOTSTRAP_TXN_ID.0 + 1);
 
 impl fmt::Display for TxnId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

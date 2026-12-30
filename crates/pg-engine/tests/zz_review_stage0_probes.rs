@@ -11,7 +11,7 @@ fn extra_where_uses_exact_seqscan_fallback_end_to_end() {
     engine
         .exec(None, "CREATE TABLE t (id INT, content TEXT)")
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     engine
         .exec(None, "INSERT INTO t VALUES (1, 'hello'), (7, 'contract')")
         .unwrap();

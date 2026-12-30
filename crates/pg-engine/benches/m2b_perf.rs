@@ -47,10 +47,12 @@ fn setup() -> Fixture {
     let engine = Arc::new(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap());
     engine
         .create_table(
+            None,
             "t",
             &[ColumnDef {
                 name: "id".to_string(),
                 col_type: ColumnType::Int4,
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -105,7 +107,7 @@ fn bench_index_point_lookup(c: &mut Criterion) {
     let rows = bench_rows();
     let fixture = setup();
     load_rows(&fixture.engine, load_threads(), rows);
-    fixture.engine.create_index("t", "id").unwrap();
+    fixture.engine.create_index(None, "t", "id").unwrap();
 
     let mut group = c.benchmark_group("m2b_index_point_lookup");
     group.measurement_time(Duration::from_secs(5));

@@ -291,7 +291,7 @@ fn engine_index_lookup_registers_during_call() {
     let engine = Arc::new(open(tmp.path()));
     engine.exec(None, "CREATE TABLE t (k INT, v INT)").unwrap();
     load_rows(&engine, "t", 200);
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
     assert_drained(&engine);
     let expected_xmin = engine.oldest_snapshot_xmin();
 
@@ -334,7 +334,7 @@ fn create_index_re_snapshot_registers() {
 
     let builder = {
         let engine = Arc::clone(&engine);
-        thread::spawn(move || engine.create_index("t", "k"))
+        thread::spawn(move || engine.create_index(None, "t", "k"))
     };
 
     // The build's auto-commit XID is the only active transaction, so both

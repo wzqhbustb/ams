@@ -271,7 +271,8 @@ fn checkpoint_flushes_clog_between_begin_and_end() {
     let wal: Arc<dyn CommitWal> = Arc::clone(engine.wal_writer()) as Arc<dyn CommitWal>;
     let mgr = TxnManager::new(engine.txn_id_clock(), wal, clog.clone());
 
-    let xid = mgr.begin_txn(); // xid 1 on a fresh database
+    let xid = mgr.begin_txn();
+    assert_eq!(xid, TxnId(2), "XID 1 is reserved for bootstrap tuples");
     mgr.commit_txn(xid).unwrap();
 
     // The commit fsynced its WAL record, but the CLOG page is memory-only.
@@ -284,8 +285,8 @@ fn checkpoint_flushes_clog_between_begin_and_end() {
 
     engine.trigger_checkpoint().unwrap();
     assert_eq!(
-        pread_byte(tmp.path(), 0, 0),
-        0x01, // xid 1: byte 0, low nibble = Committed
+        pread_byte(tmp.path(), 0, 1),
+        0x10, // xid 2: byte 1, high nibble = Committed
         "checkpoint must flush dirty CLOG frames to disk"
     );
     engine.shutdown();
@@ -351,6 +352,7 @@ fn txn_redo_rebuilds_disk_clog_after_crash() {
 
         // "Crash": no shutdown, no checkpoint — the CLOG bits exist only in
         // memory and are lost; durability rests on the WAL alone.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -381,6 +383,7 @@ fn txn_redo_rebuilds_disk_clog_after_crash() {
         // WAL, so session 3 can only succeed via the segment files.
         engine.trigger_checkpoint().unwrap();
         engine.shutdown();
+        drop(engine);
     }
 
     // --- Session 3: states come back from the segment files. ---

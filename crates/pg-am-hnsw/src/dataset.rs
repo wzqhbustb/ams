@@ -170,7 +170,7 @@ fn read_vecs_stream<T, R: Read>(
     // 4-byte dim field, so a length not divisible by 4 cannot be aligned.
     // (2026-09-03, Stage D round 1: a byte-shifted file would otherwise
     // parse garbage dims deep into the stream before failing.)
-    if file_len % 4 != 0 {
+    if !file_len.is_multiple_of(4) {
         return Err(HnswError::Corrupted(format!(
             "{kind} file {display} has {file_len} bytes, not a multiple of the 4-byte record alignment"
         )));
@@ -272,7 +272,7 @@ fn read_vecs_stream<T, R: Read>(
                 // left, dim-sized single-record allocation, is closed by the
                 // u16 budget gate above).
                 let record_size = 4u64 + 4 * dim as u64;
-                if file_len % record_size != 0 {
+                if !file_len.is_multiple_of(record_size) {
                     return Err(HnswError::Corrupted(format!(
                         "{kind} file {display} has {file_len} bytes, not a multiple of record size {record_size} (dim {dim})"
                     )));
@@ -301,11 +301,7 @@ fn read_vecs_stream<T, R: Read>(
                 buf.len()
             )));
         }
-        out.push(
-            buf.chunks_exact(4)
-                .map(|c| parse([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        );
+        out.push(buf.as_chunks::<4>().0.iter().map(|c| parse(*c)).collect());
     }
 
     // Growth probe (2026-09-07, Stage D review round 4 P1): the loop ended

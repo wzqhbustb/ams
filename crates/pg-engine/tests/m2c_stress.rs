@@ -243,7 +243,7 @@ impl Worker {
     fn do_explicit_txn(&mut self) -> Result<(), String> {
         let txn = self
             .engine
-            .begin_txn()
+            .begin_txn_arc()
             .map_err(|e| format!("conn {}: begin failed: {e}", self.conn))?;
         let result = (|| {
             let id = self.next_id;
@@ -369,7 +369,7 @@ fn m2c_mixed_stress() {
         }
     }
     preload.commit().unwrap();
-    engine.create_index("stress", "id").unwrap();
+    engine.create_index(None, "stress", "id").unwrap();
 
     // Background checkpoints under write load.
     let stop = Arc::new(AtomicBool::new(false));

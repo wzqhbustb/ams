@@ -18,8 +18,8 @@
 //! binary itself as a child (`M5_RECOVERY_CHILD=1`); the child builds,
 //! checkpoints, inserts the increment, writes an atomic expectation file
 //! (tmp + fsync + rename) and then sleeps with the engine ALIVE until the
-//! parent's SIGKILL. The parent reopens (after removing the stale lock —
-//! the documented operator action) and times:
+//! parent's SIGKILL. The parent reopens directly once the kernel has released
+//! the child's directory lock and times:
 //!
 //! 1. `Engine::open` (redo replay happens here),
 //! 2. catalog resolution + `open_hnsw_index`,
@@ -166,15 +166,15 @@ fn m5_recovery_time_child_entry() {
 
 /// Never returns: the workload runs, then the child sleeps until the
 /// parent's SIGKILL. The engine and index MUST stay in scope until the
-/// kill — returning early would drop them, and `DataDirLock::drop` would
-/// remove the lock file (the same `-> !` contract as the crash-rounds
-/// child).
+/// kill — returning early would drop them and lose the live-engine crash
+/// shape (the same `-> !` contract as the crash-rounds child).
 fn run_child(data_dir: &Path, base: u64, incr: u64) -> ! {
     let engine = Engine::open(data_dir, engine_config(data_dir)).unwrap();
     fs::write(data_dir.join(ENGINE_READY_MARKER), b"").unwrap();
 
     let (oid, meta_page) = engine
         .create_hnsw_index(
+            None,
             params(),
             DIM,
             Metric::L2,
@@ -433,7 +433,6 @@ fn m5_recovery_time() {
         data_dir.join("lock").exists(),
         "lock file missing after SIGKILL — the child's engine was already dropped (the kill hit a torn-down process, not a live engine)"
     );
-    let _ = fs::remove_file(data_dir.join("lock"));
 
     let expectation = parse_expectation(
         &fs::read_to_string(data_dir.join(EXPECTATION_FILE))

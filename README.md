@@ -201,7 +201,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-**Requirements:** Rust 1.86+ (MSRV). The engine runs inside your process; an
+**Requirements:** Rust 1.89+ (MSRV). The engine runs inside your process; an
 optional `pg-server` binary (`cargo run -p pg-wire --bin pg-server -- <addr>
 <data-dir>`) exposes the same engine over the PostgreSQL wire protocol for
 `psql` / PG drivers.

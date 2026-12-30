@@ -83,6 +83,7 @@ fn recycled_page_recovers_as_hnsw_init_not_previous_tenant() {
         engine.wal_writer().flush_to(lsn).unwrap();
 
         // Simulated kill -9: no checkpoint, no clean shutdown.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (page_b, lsn)
     };

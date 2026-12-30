@@ -60,7 +60,12 @@ use crate::Result;
 /// Transaction ID stamped on bootstrap tuples. M2 has no FrozenXid; this
 /// synthetic "bootstrap transaction" is always considered committed (the
 /// tuples also carry the `HEAP_XMIN_COMMITTED` hint bit).
-pub const BOOTSTRAP_XID: TxnId = TxnId(1);
+pub const BOOTSTRAP_XID: TxnId = pg_storage::types::BOOTSTRAP_TXN_ID;
+
+const _: () = assert!(
+    pg_storage::types::FIRST_NON_BOOTSTRAP_TXN_ID.0 == BOOTSTRAP_XID.0 + 1,
+    "bootstrap XID must be immediately before the first non-bootstrap XID"
+);
 
 /// Run catalog bootstrap if the data directory needs it.
 ///
@@ -73,7 +78,11 @@ pub const BOOTSTRAP_XID: TxnId = TxnId(1);
 /// this fails loudly instead, matching [`crate::catalog::Catalog::open`]'s
 /// self-heal gate (Stage K review P1-2: this path runs *before* that gate
 /// and must apply the same policy).
-pub fn bootstrap_if_needed(engine: &StorageEngine) -> Result<bool> {
+pub fn bootstrap_if_needed(
+    engine: &StorageEngine,
+    snapshot: &pg_txn::Snapshot,
+    clog: &dyn pg_txn::ClogAccessor,
+) -> Result<bool> {
     // Allocate first: on a fresh directory the system pages do not exist
     // yet, and the validity check pins them.
     ensure_system_pages_allocated(engine)?;
@@ -82,7 +91,7 @@ pub fn bootstrap_if_needed(engine: &StorageEngine) -> Result<bool> {
         return Ok(false);
     }
 
-    if crate::catalog::user_ddl_present(engine) {
+    if crate::catalog::committed_user_ddl_present(engine, snapshot, clog)? {
         return Err(crate::CatalogError::Corrupted(
             "system catalog page header is corrupt and user DDL rows exist; \
              force_rebootstrap would orphan every user table — refusing to \
@@ -257,6 +266,7 @@ fn bootstrap_rows(def: &SystemTableDef) -> Vec<Vec<Option<Datum>>> {
                         // M2 has no bool type: 0/1 in an Int4 column (§5.1).
                         Some(Datum::Int4(col.not_null as i32)),
                         Some(Datum::Int4(!col.not_null as i32)),
+                        None,
                     ]
                 })
             })
@@ -318,13 +328,13 @@ mod tests {
     #[test]
     fn bootstrap_row_counts() {
         assert_eq!(bootstrap_rows(&crate::system_tables::PG_CLASS).len(), 6);
-        // 6 + 7 + 3 + 2 + 5 + 4 columns across the six system tables.
+        // 6 + 8 + 3 + 2 + 6 + 4 columns across the six system tables.
         assert_eq!(
             bootstrap_rows(&crate::system_tables::PG_ATTRIBUTE).len(),
-            6 + 7 + 3 + 2 + 5 + 4
+            6 + 8 + 3 + 2 + 6 + 4
         );
-        // Eight built-in scalar types plus the dynamically-dimensioned VECTOR.
-        assert_eq!(bootstrap_rows(&crate::system_tables::PG_TYPE).len(), 9);
+        // Ten built-in scalar types plus the dynamically-dimensioned VECTOR.
+        assert_eq!(bootstrap_rows(&crate::system_tables::PG_TYPE).len(), 11);
         assert_eq!(bootstrap_rows(&crate::system_tables::PG_AM).len(), 5);
         assert!(bootstrap_rows(&crate::system_tables::PG_INDEX).is_empty());
         assert!(bootstrap_rows(&crate::system_tables::PG_RELPAGES).is_empty());
@@ -336,9 +346,19 @@ mod tests {
         let config = StorageConfig::new(tmp.path());
 
         let engine = StorageEngine::open(tmp.path(), &config).unwrap();
-        assert!(bootstrap_if_needed(&engine).unwrap());
+        assert!(bootstrap_if_needed(
+            &engine,
+            &pg_txn::Snapshot::everything(),
+            engine.clog().as_ref()
+        )
+        .unwrap());
         // Second call on the same engine: the catalog is already valid.
-        assert!(!bootstrap_if_needed(&engine).unwrap());
+        assert!(!bootstrap_if_needed(
+            &engine,
+            &pg_txn::Snapshot::everything(),
+            engine.clog().as_ref()
+        )
+        .unwrap());
 
         // Pages 1..=6 were allocated, in order.
         assert_eq!(engine.page_allocator().lock().next_page_id(), PageId(7));

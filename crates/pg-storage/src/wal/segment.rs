@@ -56,7 +56,7 @@ impl WalSegmentManager {
                 "wal_segment_size must be > 0".to_string(),
             ));
         }
-        if segment_size % LSN_ALIGNMENT != 0 {
+        if !segment_size.is_multiple_of(LSN_ALIGNMENT) {
             return Err(StorageError::InvalidConfig(format!(
                 "wal_segment_size {segment_size} must be a multiple of {LSN_ALIGNMENT}"
             )));

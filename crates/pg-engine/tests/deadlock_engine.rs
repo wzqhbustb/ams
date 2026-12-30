@@ -44,7 +44,7 @@ fn open_with_accounts() -> (TempDir, Arc<Engine>) {
     engine
         .exec(None, "INSERT INTO accounts VALUES (2, 20)")
         .unwrap();
-    engine.create_index("accounts", "id").unwrap();
+    engine.create_index(None, "accounts", "id").unwrap();
     (tmp, engine)
 }
 
@@ -73,8 +73,8 @@ fn value_of(engine: &Engine, id: i64) -> i32 {
 fn row_lock_deadlock_via_exec_youngest_aborted_elder_commits() {
     let (_tmp, engine) = open_with_accounts();
 
-    let t1 = engine.begin_txn().unwrap();
-    let t2 = engine.begin_txn().unwrap();
+    let t1 = engine.begin_txn_arc().unwrap();
+    let t2 = engine.begin_txn_arc().unwrap();
     let (xid1, xid2) = (t1.xid(), t2.xid());
     assert!(xid2 > xid1, "t2 is the younger transaction");
 

@@ -254,7 +254,9 @@ impl Worker {
         }
         while Instant::now() < deadline {
             self.iterate(false)?;
-            if std::env::var("M6_STRESS_LOG_PROGRESS").is_ok() && self.iterations % 100 == 0 {
+            if std::env::var("M6_STRESS_LOG_PROGRESS").is_ok()
+                && self.iterations.is_multiple_of(100)
+            {
                 eprintln!(
                     "worker progress: iterations={} next_insert={}",
                     self.iterations, self.next_insert
@@ -276,21 +278,25 @@ fn setup(dir: &std::path::Path, seed: usize) -> (Engine, pg_storage::types::Oid)
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::vector(u32::from(DIM)).unwrap(),
+                    ..Default::default()
                 },
             ],
         )
         .unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),

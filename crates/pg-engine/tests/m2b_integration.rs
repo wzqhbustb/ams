@@ -313,11 +313,13 @@ fn exec_negative_paths_error() {
         .is_err());
     // Type mismatch on INSERT.
     assert!(engine.exec(None, "INSERT INTO t VALUES ('a', 1)").is_err());
-    // DDL inside an explicit transaction (locks in engine.rs exec_txn).
+    // Phase E Stage 2: DDL is transactional and rolls back with its owner.
     let txn = engine.begin_txn().unwrap();
-    assert!(engine.exec(Some(&txn), "CREATE TABLE u (id INT)").is_err());
-    assert!(engine.exec(Some(&txn), "CREATE INDEX ON t (id)").is_err());
+    engine.exec(Some(&txn), "CREATE TABLE u (id INT)").unwrap();
+    engine.exec(Some(&txn), "CREATE INDEX ON t (id)").unwrap();
     txn.abort().unwrap();
+    assert!(engine.describe_table("u").is_none());
+    assert!(engine.indexes().is_empty());
 }
 
 /// i64 → i32 truncation is an error, not a silent wrap (Stage O review).

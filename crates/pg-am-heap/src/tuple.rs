@@ -227,8 +227,12 @@ pub enum ColumnType {
     Int4,
     /// 8-byte integer.
     Int8,
+    /// 4-byte IEEE-754 floating-point value.
+    Float4,
     /// 8-byte IEEE-754 floating-point value.
     Float8,
+    /// 1-byte boolean value.
+    Bool,
     /// 8-byte timestamp (microseconds since epoch).
     Timestamptz,
     /// 16-byte UUID.
@@ -264,7 +268,9 @@ impl ColumnType {
     fn fixed_width(self) -> Option<usize> {
         match self {
             ColumnType::Int4 => Some(4),
+            ColumnType::Float4 => Some(4),
             ColumnType::Int8 | ColumnType::Float8 | ColumnType::Timestamptz => Some(8),
+            ColumnType::Bool => Some(1),
             ColumnType::Uuid => Some(16),
             ColumnType::Text | ColumnType::Bytea | ColumnType::Jsonb => None,
             ColumnType::Vector(dim) => Some(dim as usize * 4),
@@ -289,8 +295,12 @@ pub enum Datum {
     Int4(i32),
     /// 8-byte integer.
     Int8(i64),
+    /// 4-byte IEEE-754 floating-point value.
+    Float4(f32),
     /// 8-byte IEEE-754 floating-point value.
     Float8(f64),
+    /// 1-byte boolean value.
+    Bool(bool),
     /// 8-byte timestamp (microseconds since epoch).
     Timestamptz(i64),
     /// 16-byte UUID.
@@ -316,11 +326,13 @@ impl PartialEq for Datum {
         match (self, other) {
             (Datum::Int4(a), Datum::Int4(b)) => a == b,
             (Datum::Int8(a), Datum::Int8(b)) => a == b,
+            (Datum::Float4(a), Datum::Float4(b)) => (a.is_nan() && b.is_nan()) || a == b,
             (Datum::Float8(a), Datum::Float8(b)) => {
                 // PostgreSQL: NaN equals NaN; positive and negative zero are
                 // also equal. This intentionally matches PartialOrd.
                 (a.is_nan() && b.is_nan()) || a == b
             }
+            (Datum::Bool(a), Datum::Bool(b)) => a == b,
             (Datum::Timestamptz(a), Datum::Timestamptz(b)) => a == b,
             (Datum::Uuid(a), Datum::Uuid(b)) => a == b,
             (Datum::Text(a), Datum::Text(b)) => a == b,
@@ -338,6 +350,12 @@ impl PartialOrd for Datum {
         match (self, other) {
             (Datum::Int4(a), Datum::Int4(b)) => Some(a.cmp(b)),
             (Datum::Int8(a), Datum::Int8(b)) => Some(a.cmp(b)),
+            (Datum::Float4(a), Datum::Float4(b)) => match (a.is_nan(), b.is_nan()) {
+                (true, true) => Some(std::cmp::Ordering::Equal),
+                (true, false) => Some(std::cmp::Ordering::Greater),
+                (false, true) => Some(std::cmp::Ordering::Less),
+                (false, false) => a.partial_cmp(b),
+            },
             (Datum::Float8(a), Datum::Float8(b)) => match (a.is_nan(), b.is_nan()) {
                 // PostgreSQL: NaN sorts after every non-NaN, NaNs compare
                 // equal, and positive/negative zero compare equal.
@@ -346,6 +364,7 @@ impl PartialOrd for Datum {
                 (false, true) => Some(std::cmp::Ordering::Less),
                 (false, false) => a.partial_cmp(b),
             },
+            (Datum::Bool(a), Datum::Bool(b)) => Some(a.cmp(b)),
             (Datum::Timestamptz(a), Datum::Timestamptz(b)) => Some(a.cmp(b)),
             (Datum::Uuid(a), Datum::Uuid(b)) => Some(a.cmp(b)),
             (Datum::Text(a), Datum::Text(b)) => Some(a.cmp(b)),
@@ -368,7 +387,9 @@ impl Datum {
         match self {
             Datum::Int4(_) => ColumnType::Int4,
             Datum::Int8(_) => ColumnType::Int8,
+            Datum::Float4(_) => ColumnType::Float4,
             Datum::Float8(_) => ColumnType::Float8,
+            Datum::Bool(_) => ColumnType::Bool,
             Datum::Timestamptz(_) => ColumnType::Timestamptz,
             Datum::Uuid(_) => ColumnType::Uuid,
             Datum::Text(_) => ColumnType::Text,
@@ -533,7 +554,9 @@ fn encode_tuple_impl(
         match val {
             Datum::Int4(v) => out.extend_from_slice(&v.to_le_bytes()),
             Datum::Int8(v) | Datum::Timestamptz(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Datum::Float4(v) => out.extend_from_slice(&v.to_le_bytes()),
             Datum::Float8(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Datum::Bool(v) => out.push(u8::from(*v)),
             Datum::Uuid(v) => out.extend_from_slice(v.as_bytes()),
             Datum::Text(s) => write_inline_varlena(&mut out, s.as_bytes())?,
             Datum::Bytea(b) => write_inline_varlena(&mut out, b)?,
@@ -613,7 +636,7 @@ pub fn decode_tuple(
         }
     }
     let t_hoff = header.t_hoff as usize;
-    if t_hoff < TUPLE_HEADER_SIZE || t_hoff > bytes.len() || t_hoff % 8 != 0 {
+    if t_hoff < TUPLE_HEADER_SIZE || t_hoff > bytes.len() || !t_hoff.is_multiple_of(8) {
         return Err(HeapError::Corrupted(format!(
             "t_hoff {t_hoff} out of range or not 8-byte aligned (tuple is {} bytes)",
             bytes.len()
@@ -658,8 +681,25 @@ pub fn decode_tuple(
                         ColumnType::Int8 => {
                             Datum::Int8(i64::from_le_bytes(field.try_into().unwrap()))
                         }
+                        ColumnType::Float4 => {
+                            Datum::Float4(f32::from_le_bytes(field.try_into().unwrap()))
+                        }
                         ColumnType::Float8 => {
                             Datum::Float8(f64::from_le_bytes(field.try_into().unwrap()))
+                        }
+                        ColumnType::Bool => {
+                            let [value] = field.try_into().map_err(|_| {
+                                HeapError::Corrupted("Bool field is not one byte".to_string())
+                            })?;
+                            match value {
+                                0 => Datum::Bool(false),
+                                1 => Datum::Bool(true),
+                                other => {
+                                    return Err(HeapError::Corrupted(format!(
+                                        "invalid Bool field byte {other}"
+                                    )))
+                                }
+                            }
                         }
                         ColumnType::Timestamptz => {
                             Datum::Timestamptz(i64::from_le_bytes(field.try_into().unwrap()))
@@ -672,8 +712,8 @@ pub fn decode_tuple(
                             // width); dim was range-checked above, so this
                             // allocation is bounded by MAX_VECTOR_DIM.
                             let mut v = Vec::with_capacity(*dim as usize);
-                            for chunk in field.chunks_exact(4) {
-                                v.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+                            for chunk in field.as_chunks::<4>().0 {
+                                v.push(f32::from_le_bytes(*chunk));
                             }
                             Datum::Vector(v)
                         }
@@ -1177,6 +1217,31 @@ mod tests {
         let (h2, _) = decode_tuple(&clean, &columns).unwrap();
         assert_eq!(h2.t_infomask2 & HEAP_HAS_NODEID, 0);
         assert_eq!(tuple_node_id(&clean, &columns).unwrap(), None);
+    }
+
+    #[test]
+    fn bool_roundtrip_and_invalid_bytes_are_rejected() {
+        let decoded = decode_tuple(
+            &encode_tuple(
+                sample_header(),
+                &[ColumnType::Bool],
+                &[Some(Datum::Bool(true))],
+            )
+            .unwrap(),
+            &[ColumnType::Bool],
+        )
+        .unwrap();
+        assert_eq!(decoded.1, vec![Some(Datum::Bool(true))]);
+        for invalid in [2, u8::MAX] {
+            let mut encoded = encode_tuple(
+                sample_header(),
+                &[ColumnType::Bool],
+                &[Some(Datum::Bool(true))],
+            )
+            .unwrap();
+            encoded[64] = invalid;
+            assert!(decode_tuple(&encoded, &[ColumnType::Bool]).is_err());
+        }
     }
 
     #[test]

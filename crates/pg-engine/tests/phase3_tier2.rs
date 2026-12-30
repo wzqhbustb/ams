@@ -47,7 +47,7 @@ fn run_benchmark(merge_enabled: bool) {
                 for (offset, committed) in committed_times.iter_mut().enumerate() {
                     let sequence = batch * 15 + offset as u32;
                     let id = 4000 + client * 375 + sequence;
-                    let text = if sequence % 100 == 0 {
+                    let text = if sequence.is_multiple_of(100) {
                         format!("shared unique{id} {}", "x".repeat(9000))
                     } else {
                         format!("shared unique{id} {}", "x".repeat(1000))

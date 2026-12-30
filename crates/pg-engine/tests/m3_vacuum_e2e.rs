@@ -147,7 +147,9 @@ fn page_count(engine: &Engine, table: &str) -> usize {
 
 /// Allocator high-water mark: the data file's page count proxy. Freelist
 /// reuse keeps this flat; without reuse every new page grows it.
-fn allocated_pages(engine: &Engine) -> u64 {
+///
+/// This is deliberately different from Phase E's allocated-and-not-free count.
+fn allocator_high_water(engine: &Engine) -> u64 {
     engine.storage().page_allocator().lock().next_page_id().0
 }
 
@@ -261,12 +263,12 @@ fn vacuum_all_dead_table_reclaims_and_reuses_pages() {
 
     // Re-insert the same volume: the freed pages and the compacted head
     // must absorb it WITHOUT growing the data file.
-    let hi_water = allocated_pages(&engine);
+    let hi_water = allocator_high_water(&engine);
     for i in 0..120 {
         insert_row(&engine, "t", 1000 + i, i, 200);
     }
     assert_eq!(
-        allocated_pages(&engine),
+        allocator_high_water(&engine),
         hi_water,
         "freelist reuse: no new page allocated"
     );
@@ -282,7 +284,7 @@ fn vacuum_hot_chains() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     create_kv(&engine, "t");
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
 
     // Row X: HOT-updated 3× (pad is unindexed and stays same-size, so the
     // new versions fit the same page), then deleted ⇒ the whole chain dies.
@@ -350,10 +352,9 @@ fn vacuum_hot_chains() {
     assert_eq!(stats.dead_tuples, 5);
     // Only X's chain root becomes an index-cleanup work item.
     assert_eq!(stats.index_keys, 1);
-    // X's entry was eagerly removed by the online delete (chain-root
-    // maintenance) ⇒ phase 4 tolerates EntryNotFound.
-    assert_eq!(stats.index_entries_removed, 0);
-    assert_eq!(stats.index_entries_already_gone, 1);
+    // Phase E 7a: the online delete leaves X's entry for GC.
+    assert_eq!(stats.index_entries_removed, 1);
+    assert_eq!(stats.index_entries_already_gone, 0);
 
     // X's chain is gone entirely: nothing collectable remains for it.
     let remaining = dead_tuples(&engine, "t", TxnId(u64::MAX));
@@ -389,8 +390,8 @@ fn vacuum_multi_index_exact_counts() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     create_kv(&engine, "t");
-    engine.create_index("t", "k").unwrap();
-    engine.create_index("t", "v").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
+    engine.create_index(None, "t", "v").unwrap();
 
     // 10 rows: k unique and non-NULL in all; v NULL in 4 of them.
     let mut tids = Vec::new();
@@ -416,10 +417,10 @@ fn vacuum_multi_index_exact_counts() {
     let stats = engine.vacuum("t").unwrap();
     assert_eq!(stats.dead_tuples, 10);
     assert_eq!(stats.index_keys, 10);
-    // 10 delete attempts on k + 6 on v (4 NULLs skipped) = 16, all already
-    // gone (eager online maintenance removed them at DELETE time).
-    assert_eq!(stats.index_entries_removed, 0);
-    assert_eq!(stats.index_entries_already_gone, 16);
+    // 10 delete attempts on k + 6 on v (4 NULLs skipped) = 16, all removed
+    // by GC after the online deletes left them in place (Phase E 7a).
+    assert_eq!(stats.index_entries_removed, 16);
+    assert_eq!(stats.index_entries_already_gone, 0);
 
     // Both indexes are clean: no dead key resolves, structure validates.
     for i in 0..10 {
@@ -481,7 +482,7 @@ fn vacuum_failure_path_releases_locks() {
     // Drop queues FIRST (it is granted first when the holder commits).
     let dropper = {
         let engine = Arc::clone(&engine);
-        thread::spawn(move || engine.drop_table("t"))
+        thread::spawn(move || engine.drop_table(None, "t"))
     };
     assert!(
         poll_until(OBSERVE_DEADLINE, || {
@@ -616,7 +617,7 @@ fn vacuum_blocking_order_and_lock_free_coexistence() {
     );
 
     // An explicit-txn INSERT queues BEHIND vacuum (FIFO): ordered blocking.
-    let inserter_txn = engine.begin_txn().unwrap();
+    let inserter_txn = engine.begin_txn_arc().unwrap();
     let inserter = {
         let engine = Arc::clone(&engine);
         thread::spawn(move || {
@@ -808,13 +809,12 @@ fn vacuum_phase4_mid_failure_releases_and_next_pass_finishes() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     create_kv(&engine, "t");
-    engine.create_index("t", "k").unwrap();
-    engine.create_index("t", "v").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
+    engine.create_index(None, "t", "v").unwrap();
     let oid = table_oid(&engine, "t");
 
-    // 10 committed rows, then deleted (their index entries are eagerly
-    // removed online), plus 2 loser rows with dangling entries on BOTH
-    // indexes.
+    // 10 committed rows, then deleted (their index entries stay until GC,
+    // Phase E 7a), plus 2 loser rows with dangling entries on BOTH indexes.
     let tids: Vec<Tid> = (0..10)
         .map(|i| insert_row(&engine, "t", i, i, 32))
         .collect();
@@ -875,13 +875,13 @@ fn vacuum_phase4_mid_failure_releases_and_next_pass_finishes() {
     assert_eq!(raw_index_tids(&engine, "v", 900).len(), 1);
 
     // Vacuum #2 finishes the pass: k tolerated as EntryNotFound
-    // (12 attempts), v removes its 2 dangling entries for real (plus 10
-    // EntryNotFound for the committed deletes).
+    // (12 attempts), v removes its 2 dangling entries plus the 10 entries
+    // left by committed online deletes (Phase E 7a).
     let stats = engine.vacuum("t").unwrap();
     assert_eq!(stats.dead_tuples, 12);
     assert_eq!(stats.index_keys, 12);
-    assert_eq!(stats.index_entries_removed, 2);
-    assert_eq!(stats.index_entries_already_gone, 22);
+    assert_eq!(stats.index_entries_removed, 12);
+    assert_eq!(stats.index_entries_already_gone, 12);
     assert!(dead_tuples(&engine, "t", TxnId(u64::MAX)).is_empty());
     assert!(raw_index_tids(&engine, "v", 900).is_empty());
     assert!(raw_index_tids(&engine, "v", 901).is_empty());

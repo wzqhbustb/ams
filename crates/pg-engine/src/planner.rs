@@ -118,6 +118,8 @@ pub enum ScanSpec {
 
 /// The parameters and estimates for a B+Tree scan.
 pub struct BTreeScanSpec {
+    /// The exact index selected by the planner.
+    pub index_oid: pg_storage::types::Oid,
     /// The predicate used for the index lookup.
     pub predicate: Option<Filter>,
     /// The optional ordering applied after the index scan.
@@ -208,9 +210,12 @@ pub enum SeqScanReason {
     /// ANN or full-text selection cannot be combined with an additional
     /// WHERE predicate; execution must use the exact heap fallback.
     ExtraWhere,
-    /// The snapshot is too old for an eager-removal B+Tree to be a complete
-    /// candidate source, so execution must use the heap instead.
+    /// The inverted index is behind the snapshot's WAL frontier, so execution
+    /// must use the heap instead. B+Tree paths never use this reason (7a).
     SnapshotFallback,
+    /// The current transaction has writes on this table, so the WAL-backed
+    /// inverted index does not contain the transaction's own new versions.
+    OwnInvertedWrites,
     /// The query literal exceeds the index entry size limit, but is a valid
     /// heap predicate boundary and must use SeqScan instead.
     KeyTooLarge,
@@ -455,11 +460,12 @@ fn plan_btree(req: &ScanRequest) -> Result<ScanPlan> {
     let Some(predicate) = &req.predicate else {
         return Ok(seq_plan(req, SeqScanReason::Plain));
     };
-    if index_on(req, AmKind::BTree, &predicate.column).is_none() {
+    let Some(index) = index_on(req, AmKind::BTree, &predicate.column) else {
         return Ok(seq_plan(req, SeqScanReason::NoIndex));
-    }
+    };
     Ok(ScanPlan {
         spec: ScanSpec::BTree(BTreeScanSpec {
+            index_oid: index.index_oid,
             predicate: Some(predicate.clone()),
             order_by: req.order_by.clone(),
             limit: req.limit,

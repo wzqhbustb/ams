@@ -36,7 +36,12 @@ pub mod query_stats;
 pub mod sequence;
 pub mod session;
 pub mod sql;
+mod time_literal;
 
+pub use engine::phase_e::{
+    ApproxOptions, Bounds, Cmp, Cursor, DefaultValue, Filter, FilterPredicate, FilteredKnnContract,
+    Hit, RangeQuery, Target, Updated, Updates,
+};
 pub use engine::{
     ColumnDef, Engine, EngineConfig, HnswLeakReport, HnswVacuumStats, IndexEntry, Predicate,
     QueryResult, TableEntry, TxnHandle, VacuumStats, Value, DEFAULT_CLOG_BUFFER_FRAMES,

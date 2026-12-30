@@ -25,10 +25,12 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         },
         ColumnDef {
             name: "v".to_string(),
             col_type: ColumnType::vector(DIM as u32).unwrap(),
+            ..Default::default()
         },
     ]
 }
@@ -47,9 +49,10 @@ fn expected() -> ExpectedParams {
 
 fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -75,11 +78,11 @@ fn insert(engine: &Engine, id: i32, v: Vec<f32>) {
 }
 
 fn kill(engine: Engine) {
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 }
 
 fn reopen(dir: &std::path::Path) -> Engine {
-    let _ = std::fs::remove_file(dir.join("lock"));
     Engine::open(dir, EngineConfig::new(dir)).unwrap()
 }
 

@@ -942,6 +942,7 @@ mod tests {
                 pg_storage::page::set_page_pd_lsn(page, lsn);
             }
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // crash: no checkpoint
             index.meta_page_id()
         };

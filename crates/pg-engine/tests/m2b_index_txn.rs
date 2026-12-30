@@ -1,11 +1,10 @@
 //! M2b Stage O review acceptance: index maintenance is transactional.
 //!
-//! The B+Tree holds `(key, tid)` entries with no MVCC metadata, so the
-//! engine keeps a per-transaction index undo log: abort reverse-applies it
-//! (explicit `TxnHandle::abort`, `TxnHandle::drop` auto-abort, and the
-//! auto-commit failure path), commit discards it, and `index_lookup`
-//! re-checks every candidate TID against heap visibility (duplicates
-//! included — M2b indexes are non-unique).
+//! The B+Tree holds `(key, tid)` entries with no MVCC metadata. Abort removes
+//! only entries inserted by that transaction; old versions deleted or updated
+//! by it stay in the tree for GC (Phase E 7a). `index_lookup` re-checks every
+//! candidate TID against heap visibility (duplicates included — M2b indexes
+//! are non-unique).
 //!
 //! Acceptance: `cargo test -p pg-engine --test m2b_index_txn`
 
@@ -86,10 +85,10 @@ fn insert_abort_removes_index_entry() {
     assert_eq!(scan_count(&engine), 0, "aborted insert visible to scan");
 }
 
-/// DELETE inside an explicit txn, then ABORT: the index entry must be
-/// restored AND the scan must find the row.
+/// DELETE inside an explicit txn, then ABORT: the old index entry was never
+/// removed (7a), and the scan must find the row.
 #[test]
-fn delete_abort_restores_index_entry() {
+fn delete_abort_keeps_index_entry() {
     let (_tmp, engine) = setup();
     engine.exec(None, "INSERT INTO t VALUES (1)").unwrap();
     let txn = engine.begin_txn().unwrap();
@@ -217,16 +216,15 @@ fn sql_exec_insert_abort_index_consistent() {
 }
 
 // ---------------------------------------------------------------------
-// Stage T stress finding: recovery-time loser index compensation
+// Phase E 7a: crash recovery needs no loser-index compensation
 // ---------------------------------------------------------------------
 
 /// Crash with an in-flight DELETE (no commit/abort record) after a
-/// checkpoint made its records durable. The heap side stays visible
-/// through the CLOG (the xid reads InProgress), but the index delete is
-/// physical (xid=0) and replays unconditionally — without compensation the
-/// still-visible row loses its index entry. Recovery must re-insert it.
+/// checkpoint made its records durable. The heap side stays visible through
+/// the CLOG. Phase E 7a never removes the old B+Tree entry during DML, so
+/// recovery needs no compensation: the entry is still there exactly once.
 #[test]
-fn crash_mid_delete_compensates_index_entry() {
+fn crash_mid_delete_keeps_index_entry() {
     let tmp = TempDir::new().unwrap();
     {
         let engine = open(tmp.path());
@@ -238,13 +236,14 @@ fn crash_mid_delete_compensates_index_entry() {
         engine
             .exec(Some(&txn), "DELETE FROM t WHERE id = 1")
             .unwrap();
-        // Durability barrier: the in-flight delete's records (heap xmax
-        // stamp + index delete) must survive the kill; the checkpoint's
-        // ATT snapshot also records the loser as active.
+        // Durability barrier: the in-flight delete's heap xmax stamp must
+        // survive the kill; the checkpoint's ATT snapshot also records the
+        // loser as active. Phase E 7a writes no index delete.
         engine.checkpoint().unwrap();
         // kill -9 with the transaction in flight: forget the handle
         // WITHOUT aborting, then abandon the engine mid-transaction.
         std::mem::forget(txn);
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -256,13 +255,12 @@ fn crash_mid_delete_compensates_index_entry() {
     );
     assert!(
         lookup(&engine, 1),
-        "recovery must compensate the loser's index delete (P0 forensic: \
-         row reachable in the heap but not through the index)"
+        "DML must leave the live row's index entry in place (7a)"
     );
 
-    // Idempotency: crash again right after recovery (compensation records
-    // may be unsynced) and re-verify — a second run must not duplicate the
-    // entry or lose it.
+    // Idempotency: crash again right after recovery and re-verify — with no
+    // compensation path, a second open must not duplicate or lose the entry.
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let engine = open(tmp.path());
     assert_eq!(scan_count(&engine), 1);
@@ -270,12 +268,10 @@ fn crash_mid_delete_compensates_index_entry() {
 }
 
 /// Same shape through a non-HOT UPDATE (the indexed column changes): the
-/// in-flight update's index maintenance is delete-old-key + insert-new-key;
-/// after the crash the OLD key's entry must be restored (the heap keeps
-/// the old version visible) and the new key's entry is masked by
-/// visibility. This is the exact /tmp/conc_repro_round2 forensic shape.
+/// old key's entry stays in the tree (7a) while the new key's entry is masked
+/// by visibility. This is the exact /tmp/conc_repro_round2 forensic shape.
 #[test]
-fn crash_mid_update_compensates_index_entry() {
+fn crash_mid_update_keeps_old_index_entry() {
     let tmp = TempDir::new().unwrap();
     {
         let engine = open(tmp.path());
@@ -293,6 +289,7 @@ fn crash_mid_update_compensates_index_entry() {
             .unwrap();
         engine.checkpoint().unwrap();
         std::mem::forget(txn);
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -304,7 +301,7 @@ fn crash_mid_update_compensates_index_entry() {
             .index_lookup("t", "name", &Datum::Text("old".to_string()))
             .unwrap()
             .is_some(),
-        "recovery must restore the old key's index entry"
+        "the old key's index entry must survive crash recovery (7a)"
     );
     assert!(
         engine
@@ -315,16 +312,12 @@ fn crash_mid_update_compensates_index_entry() {
     );
 }
 
-/// Loser-compensation scan boundary (post-Stage-T review, item 3): a loser
-/// whose delete record PREDATES the recovery redo start must still be
-/// compensated when the record is readable. Construction: the victim table's
-/// pages are evicted (flushed) between the in-flight delete and the next
-/// checkpoint, so they anchor no DPT entry and the redo start lands AFTER
-/// the delete record; the checkpoint's begin (a record boundary in a
-/// retained segment) still precedes it. Pre-fix the compensation scan
-/// started at the redo start and silently skipped the delete.
+/// Phase E 7a crash boundary: a loser whose heap delete PREDATES the recovery
+/// redo start still needs no index compensation. The victim table's pages are
+/// evicted between the in-flight delete and the next checkpoint, so the redo
+/// start lands after the delete record; the old index entry simply remains.
 #[test]
-fn crash_loser_delete_before_redo_start_compensated() {
+fn crash_loser_delete_before_redo_start_keeps_index_entry() {
     let tmp = TempDir::new().unwrap();
     let tmp = tmp.path();
     let mut config = EngineConfig::new(tmp);
@@ -354,8 +347,8 @@ fn crash_loser_delete_before_redo_start_compensated() {
         // Checkpoint A: everything durable; att-A snapshot retained.
         engine.checkpoint().unwrap();
 
-        // The loser: an in-flight DELETE. Its records (heap xmax stamp +
-        // index delete) sit AFTER begin_A.
+        // The loser: an in-flight DELETE. Its heap xmax stamp sits AFTER begin_A;
+        // Phase E 7a writes no corresponding index delete.
         let txn = engine.begin_txn().unwrap();
         engine
             .exec(Some(&txn), "DELETE FROM t WHERE id = 1")
@@ -374,6 +367,7 @@ fn crash_loser_delete_before_redo_start_compensated() {
 
         // kill -9 with the transaction in flight.
         std::mem::forget(txn);
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -388,8 +382,7 @@ fn crash_loser_delete_before_redo_start_compensated() {
             .index_lookup("t", "name", &Datum::Text("victim".to_string()))
             .unwrap()
             .is_some(),
-        "the loser's pre-redo-start index delete must be compensated \
-         (scan starts at the oldest retained checkpoint begin)"
+        "the old index entry must survive redo-start boundaries without compensation (7a)"
     );
 }
 

@@ -23,10 +23,12 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "k".to_string(),
             col_type: ColumnType::Int8,
+            ..Default::default()
         },
         ColumnDef {
             name: "v".to_string(),
             col_type: ColumnType::Int8,
+            ..Default::default()
         },
     ]
 }
@@ -102,10 +104,10 @@ fn sample_keys(count: u64) -> Vec<i64> {
 fn create_index_point_lookup_and_range_scan() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     let tids = insert_rows(&engine, ROWS);
 
-    let index_oid = engine.create_index("t", "k").unwrap();
+    let index_oid = engine.create_index(None, "t", "k").unwrap();
     assert!(engine.indexes().iter().any(|e| e.index_oid == index_oid));
 
     // 1000 random keys must all hit, with the right heap TID.
@@ -148,10 +150,11 @@ fn create_index_survives_crash() {
     let tids;
     {
         let engine = open(tmp.path());
-        engine.create_table("t", &schema()).unwrap();
+        engine.create_table(None, "t", &schema()).unwrap();
         tids = insert_rows(&engine, ROWS);
-        engine.create_index("t", "k").unwrap();
+        engine.create_index(None, "t", "k").unwrap();
         engine.storage().wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9: no checkpoint, no shutdown
     }
 
@@ -178,7 +181,7 @@ fn crash_after_build_before_catalog_is_clean() {
     let meta_page;
     {
         let engine = open(tmp.path());
-        engine.create_table("t", &schema()).unwrap();
+        engine.create_table(None, "t", &schema()).unwrap();
         let tids = insert_rows(&engine, 10_000);
         // Drive the loader directly (no catalog rows), then crash.
         let btree = BTreeAM::new(
@@ -195,6 +198,7 @@ fn crash_after_build_before_catalog_is_clean() {
             .unwrap();
         meta_page = index.meta_page();
         engine.storage().wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9 before any catalog row exists
     }
 
@@ -210,7 +214,7 @@ fn crash_after_build_before_catalog_is_clean() {
     // The table itself is intact.
     assert_eq!(engine.scan("t", None).unwrap().len(), 10_000);
     // And a real create_index on the recovered engine works.
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
     assert!(engine
         .index_lookup("t", "k", &Datum::Int8(42))
         .unwrap()
@@ -222,25 +226,24 @@ fn crash_after_build_before_catalog_is_clean() {
 fn create_index_rejects_duplicates_and_unknown_columns() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     insert_rows(&engine, 100);
 
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
     assert!(matches!(
-        engine.create_index("t", "k"),
+        engine.create_index(None, "t", "k"),
         Err(EngineError::IndexExists(_))
     ));
     assert!(matches!(
-        engine.create_index("t", "nope"),
+        engine.create_index(None, "t", "nope"),
         Err(EngineError::InvalidArgument(_))
     ));
     assert!(matches!(
-        engine.create_index("missing_table", "k"),
+        engine.create_index(None, "missing_table", "k"),
         Err(EngineError::TableNotFound(_))
     ));
     // Index relations must NOT appear as tables in the DML registry.
-    let table_oid = engine.describe_table("t").unwrap().oid;
-    let index_name = format!("{}_k_idx", table_oid.0);
+    let index_name = "t_k_idx".to_string();
     assert!(matches!(
         engine.scan(&index_name, None),
         Err(EngineError::TableNotFound(_))
@@ -248,16 +251,16 @@ fn create_index_rejects_duplicates_and_unknown_columns() {
 }
 
 #[test]
-fn sql_create_index_does_not_silently_drop_name_or_opclass() {
+fn sql_create_index_preserves_name_and_rejects_invalid_opclass() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
 
-    let err = engine
+    engine
         .exec(None, "CREATE INDEX custom_name ON t (k)")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("named BTree index DDL"), "{err}");
+        .unwrap();
+    assert_eq!(engine.indexes().len(), 1);
+    assert_eq!(engine.indexes()[0].name, "custom_name");
 
     let err = engine
         .exec(None, "CREATE INDEX ON t (k vector_l2_ops)")
@@ -270,7 +273,7 @@ fn sql_create_index_does_not_silently_drop_name_or_opclass() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("requires a VECTOR column"), "{err}");
-    assert!(engine.indexes().is_empty());
+    assert_eq!(engine.indexes().len(), 1);
 }
 
 #[test]
@@ -279,10 +282,12 @@ fn btree_on_vector_column_is_rejected_for_default_and_explicit_methods() {
     let engine = open(tmp.path());
     engine
         .create_table(
+            None,
             "vectors",
             &[ColumnDef {
                 name: "embedding".to_string(),
                 col_type: ColumnType::Vector(3),
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -305,9 +310,9 @@ fn btree_on_vector_column_is_rejected_for_default_and_explicit_methods() {
 fn dml_maintains_indexes() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
-    engine.create_index("t", "k").unwrap();
-    engine.create_index("t", "v").unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
+    engine.create_index(None, "t", "k").unwrap();
+    engine.create_index(None, "t", "v").unwrap();
 
     // INSERT through the DML API: the row is indexed on both columns.
     let t1 = engine
@@ -400,6 +405,10 @@ fn dml_maintains_indexes() {
     }
     let index = engine.btree_index("t", "k").unwrap();
     let entries = index.range_scan(None, None).unwrap();
+    // Phase E 7a: all deleted versions still own entries until GC.
+    assert_eq!(entries.len(), 203);
+    engine.vacuum("t").unwrap();
+    let entries = index.range_scan(None, None).unwrap();
     // 200 rows minus the 100 even-key deletes (the earlier (NULL, 11) row
     // has no k entry, and the (2, 20) row was deleted above).
     assert_eq!(entries.len(), 100);
@@ -430,9 +439,9 @@ fn dml_maintains_indexes() {
 fn dml_on_a_hot_descendant_retires_the_chain_root_entry() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     // A single index, so an update that leaves `k` alone is HOT-eligible.
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
 
     let root = engine
         .insert("t", &[Some(Datum::Int8(1)), Some(Datum::Int8(10))])
@@ -482,62 +491,61 @@ fn dml_on_a_hot_descendant_retires_the_chain_root_entry() {
     let index = engine.btree_index("t", "k").unwrap();
     assert_eq!(
         index.range_scan(None, None).unwrap().len(),
+        3,
+        "deleted and updated versions keep their entries until GC (7a)"
+    );
+    engine.vacuum("t").unwrap();
+    assert_eq!(
+        index.range_scan(None, None).unwrap().len(),
         1,
-        "only the surviving (k=2) row may still own an entry"
+        "only the surviving (k=2) row may still own an entry after GC"
     );
     index.validate().unwrap();
 }
 
-/// P3-1: when a system catalog page is full, `create_index` must fail with
-/// `CatalogFull` from the pre-check — before running the heap scan and bulk
-/// load (the failure is cheap and leaves the table fully usable).
+/// Catalog rows may span pages: table/index creation continues after the
+/// first catalog page is full, and every object survives reopen.
 #[test]
-fn create_index_fails_fast_when_catalog_is_full() {
+fn create_index_succeeds_after_catalog_page_overflow() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    let mut hit = None;
-    for i in 0..500i64 {
+    for i in 0..200i64 {
         let name = format!("t{i}");
-        match engine.create_table(&name, &schema()) {
-            Ok(_) => {}
-            Err(EngineError::CatalogFull(_)) => {
-                hit = Some("create_table");
-                break;
-            }
-            Err(e) => panic!("unexpected create_table error: {e}"),
-        }
-        match engine.create_index(&name, "k") {
-            Ok(_) => {}
-            Err(EngineError::CatalogFull(_)) => {
-                hit = Some("create_index");
-                break;
-            }
-            Err(e) => panic!("unexpected create_index error: {e}"),
-        }
+        engine.create_table(None, &name, &schema()).unwrap();
+        engine.create_index(None, &name, "k").unwrap();
     }
-    let which = hit.expect("500 indexed tables must overflow a catalog page");
-    eprintln!("catalog full surfaced in {which}");
-    // The engine is still fully functional for reads.
-    assert!(!engine.indexes().is_empty());
+    assert_eq!(engine.indexes().len(), 200);
+    engine.shutdown();
+    drop(engine);
+
+    let engine = open(tmp.path());
+    for i in 0..200i64 {
+        let name = format!("t{i}");
+        assert!(engine.describe_table(&name).is_some(), "missing {name}");
+        engine.btree_index(&name, "k").unwrap().validate().unwrap();
+    }
+    assert_eq!(engine.indexes().len(), 200);
 }
 
 #[test]
 fn dropped_table_allows_btree_index_recreation_and_reopen() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
-    engine.create_index("t", "k").unwrap();
-    engine.drop_table("t").unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
+    engine.create_index(None, "t", "k").unwrap();
+    engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
-    engine.create_index("t", "k").unwrap();
-    engine.drop_table("t").unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
+    engine.create_index(None, "t", "k").unwrap();
+    engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
-    engine.create_index("t", "k").unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
+    engine.create_index(None, "t", "k").unwrap();
     engine.shutdown();
 }

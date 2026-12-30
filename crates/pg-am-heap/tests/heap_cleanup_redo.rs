@@ -186,6 +186,7 @@ fn test_heap_cleanup_redo_converges() {
         drop(guard);
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // simulate kill -9: no graceful shutdown
         (first_page, image)
     };
@@ -479,6 +480,7 @@ fn test_slot_reuse_after_compact_redo_insert() {
         );
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         first_page
     };
@@ -536,6 +538,7 @@ fn test_slot_reuse_after_compact_redo_hot_update() {
         );
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         first_page
     };
@@ -608,6 +611,7 @@ fn test_slot_reuse_after_compact_redo_same_page_update() {
         );
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         first_page
     };
@@ -691,6 +695,7 @@ fn test_slot_reuse_after_compact_redo_cross_page_update() {
         );
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (first_page, page_b, killed_slot)
     };
@@ -743,6 +748,7 @@ fn test_compact_after_checkpoint_replay_converges() {
         assert_eq!(tid.slot_id, 1, "insert recycles the first-fit Unused slot");
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         first_page
     };
@@ -791,6 +797,7 @@ fn test_heap_cleanup_non_ascending_kill_list_hard_fails_recovery() {
         // so the record on disk is CRC-valid with a poisoned payload.
         engine.wal_writer().append(poison).unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 

@@ -100,10 +100,12 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         },
         ColumnDef {
             name: "name".to_string(),
             col_type: ColumnType::Text,
+            ..Default::default()
         },
     ]
 }
@@ -171,13 +173,13 @@ fn run_child(data_dir: &Path, seed: u64) {
     // fair (module docs, kill timing).
     fs::write(data_dir.join(ENGINE_READY_MARKER), b"").unwrap();
     for table in BASE_TABLES {
-        engine.create_table(table, &schema()).unwrap();
+        engine.create_table(None, table, &schema()).unwrap();
     }
 
     // Odd seeds model the parent's mid-workload kill: the op stream is
     // restricted to non-destructive ops so the parent's prefix-durability
     // check is well-defined (module docs).
-    let destructive = seed % 2 == 0;
+    let destructive = seed.is_multiple_of(2);
     let mut rng = Rng(seed | 0x9E37_79B9_7F4A_7C15);
     let mut model = ChildModel {
         tids: BASE_TABLES
@@ -288,7 +290,7 @@ fn do_random_op(engine: &Engine, rng: &mut Rng, model: &mut ChildModel, destruct
         10 => {
             let name = format!("extra{}", model.extra_seq);
             model.extra_seq += 1;
-            engine.create_table(&name, &schema()).unwrap();
+            engine.create_table(None, &name, &schema()).unwrap();
             model.tids.insert(name, Vec::new());
         }
         // DROP an extra table (8%).
@@ -303,7 +305,7 @@ fn do_random_op(engine: &Engine, rng: &mut Rng, model: &mut ChildModel, destruct
                 return;
             }
             let victim = extras[rng.below(extras.len() as u64) as usize].clone();
-            engine.drop_table(&victim).unwrap();
+            engine.drop_table(None, &victim).unwrap();
             model.tids.remove(&victim);
             model.dropped.push(victim);
         }
@@ -588,10 +590,7 @@ fn m2a_crash_rounds() {
         child.kill().expect("failed to kill crash child");
         child.wait().expect("failed to reap crash child");
 
-        // M3 Stage E F1: the SIGKILLed child left its `{data_dir}/lock`
-        // file behind; the harness plays the documented operator action
-        // for crash residue (remove the stale lock) before reopening.
-        let _ = std::fs::remove_file(data_dir.join("lock"));
+        // The kernel released the child's directory lock on SIGKILL.
 
         verify_round(round, &data_dir);
     }

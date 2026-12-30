@@ -62,7 +62,7 @@ fn main() {
     engine
         .exec(None, "CREATE TABLE t (k INT, v INT, pad TEXT)")
         .unwrap();
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
 
     let mut next_key = 0i32;
     let mut live: Vec<i32> = Vec::new();

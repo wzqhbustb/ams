@@ -409,6 +409,7 @@ fn run_combo(
     // million-edge build WAL. Checkpoint time is deliberately outside query latency.
     engine.checkpoint().map_err(|error| error.to_string())?;
     engine.shutdown();
+    drop(engine);
     Ok(violations)
 }
 

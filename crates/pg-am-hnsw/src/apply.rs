@@ -73,7 +73,7 @@ use crate::page::{dir_count, dir_ordinal, DIR_HEADER_SIZE, DIR_OFF_COUNT, DIR_OF
 fn read_lp(page: &[u8; PAGE_SIZE], slot: u16) -> Option<(u16, u16)> {
     let pd_lower = u16::from_le_bytes(page[14..16].try_into().unwrap()) as usize;
     if !(PAGE_HEADER_SIZE..=PAGE_SIZE).contains(&pd_lower)
-        || (pd_lower - PAGE_HEADER_SIZE) % LINE_POINTER_SIZE != 0
+        || !(pd_lower - PAGE_HEADER_SIZE).is_multiple_of(LINE_POINTER_SIZE)
     {
         return None;
     }
@@ -245,7 +245,7 @@ fn append_bounds(page: &[u8; PAGE_SIZE], what: &str) -> Result<(usize, usize)> {
     let upper = pd_upper(page) as usize;
     let special = pd_special(page) as usize;
     if lower < PAGE_HEADER_SIZE
-        || (lower - PAGE_HEADER_SIZE) % LINE_POINTER_SIZE != 0
+        || !(lower - PAGE_HEADER_SIZE).is_multiple_of(LINE_POINTER_SIZE)
         || upper < lower
         || upper > PAGE_SIZE
     {
@@ -582,7 +582,7 @@ pub(crate) fn slot_is_occupied(node_page: &[u8; PAGE_SIZE], slot: u16) -> bool {
 pub(crate) fn slot_count(node_page: &[u8; PAGE_SIZE]) -> Result<u16> {
     let lower = pd_lower(node_page) as usize;
     if !(PAGE_HEADER_SIZE..=PAGE_SIZE).contains(&lower)
-        || (lower - PAGE_HEADER_SIZE) % LINE_POINTER_SIZE != 0
+        || !(lower - PAGE_HEADER_SIZE).is_multiple_of(LINE_POINTER_SIZE)
     {
         return Err(HnswError::Corrupted(format!(
             "slot_count: page is not slotted-initialized (pd_lower={lower})"

@@ -41,7 +41,7 @@ loom = ["pg-storage/loom", "dep:loom"]
 # default so production builds carry no injection surface; enabled for the
 # crate's own integration tests through the self-referencing dev-dependency
 # below (cargo unifies the feature onto the lib when compiling tests).
-test-hooks = []
+test-hooks = ["pg-storage/test-harness"]
 
 [dev-dependencies]
 # Self-reference that turns on `test-hooks` for test builds only (see the
@@ -51,7 +51,7 @@ pg-am-btree = { path = ".", features = ["test-hooks"] }
 
 # property-based testing
 # Pinned to ~1.4 to avoid proptest 1.5+ -> rand 0.9 -> getrandom 0.3 -> wasip2,
-# which requires Rust 1.87. This keeps the workspace MSRV at 1.86.
+# which requires Rust 1.87. This keeps the dependency chain compatible with the workspace MSRV.
 proptest = "~1.4"
 
 # integration tests drive a real StorageEngine on a temp data dir

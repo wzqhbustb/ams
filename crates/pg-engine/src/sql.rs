@@ -49,6 +49,14 @@ pub enum Statement {
     CreateSequence {
         name: String,
     },
+    DropTable {
+        name: String,
+        if_exists: bool,
+    },
+    DropIndex {
+        name: String,
+        if_exists: bool,
+    },
     CreateGraph {
         name: String,
         directed: bool,
@@ -112,7 +120,8 @@ pub enum Statement {
         /// Optional index name (Phase 4a: `CREATE INDEX name ON ...`).
         name: Option<String>,
         table: String,
-        column: String,
+        columns: Vec<String>,
+        unique: bool,
         /// `USING <method>` — defaults to `BTree` (PG's `USING btree/gin/gist`
         /// family). `USING hnsw` requires an explicit opclass (§5.1).
         method: Option<IndexMethod>,
@@ -120,6 +129,8 @@ pub enum Statement {
         opclass: Option<VectorOpclass>,
         /// Optional `WITH (fulltext_index = 'bm25')` declaration for inverted.
         fulltext_index: Option<String>,
+        /// `IF NOT EXISTS`: an existing matching index is a no-op.
+        if_not_exists: bool,
     },
 }
 
@@ -238,6 +249,7 @@ pub struct ColumnSpec {
     pub name: String,
     pub col_type: ColumnType,
     pub serial: bool,
+    pub default: Option<Literal>,
 }
 
 /// Which columns a SELECT returns.
@@ -290,6 +302,7 @@ pub struct OrderBy {
 pub enum Literal {
     Int(i64),
     Float(f64),
+    Bool(bool),
     Str(String),
     Null,
     Default,
@@ -308,6 +321,10 @@ enum Token {
     Commit,
     Rollback,
     Create,
+    Drop,
+    If,
+    Exists,
+    Not,
     Explain,
     Table,
     Insert,
@@ -328,11 +345,14 @@ enum Token {
     Set,
     Delete,
     Index,
+    Unique,
     On,
     Sequence,
     Serial,
+    BigSerial,
     Default,
     Null,
+    Bool(bool),
     Graph,
     Add,
     Node,
@@ -648,6 +668,10 @@ impl<'a> Tokenizer<'a> {
             "COMMIT" => Token::Commit,
             "ROLLBACK" => Token::Rollback,
             "CREATE" => Token::Create,
+            "DROP" => Token::Drop,
+            "IF" => Token::If,
+            "EXISTS" => Token::Exists,
+            "NOT" => Token::Not,
             "EXPLAIN" => Token::Explain,
             "TABLE" => Token::Table,
             "INSERT" => Token::Insert,
@@ -668,12 +692,16 @@ impl<'a> Tokenizer<'a> {
             "SET" => Token::Set,
             "DELETE" => Token::Delete,
             "INDEX" => Token::Index,
+            "UNIQUE" => Token::Unique,
             "ON" => Token::On,
             "USING" => Token::Using,
             "SEQUENCE" => Token::Sequence,
             "SERIAL" => Token::Serial,
+            "BIGSERIAL" => Token::BigSerial,
             "DEFAULT" => Token::Default,
             "NULL" => Token::Null,
+            "TRUE" => Token::Bool(true),
+            "FALSE" => Token::Bool(false),
             "GRAPH" if graph => Token::Graph,
             "ADD" if graph => Token::Add,
             "NODE" if graph => Token::Node,
@@ -689,7 +717,9 @@ impl<'a> Tokenizer<'a> {
             "MAX_DEPTH" if graph => Token::MaxDepth,
             "INT" | "INT4" | "INTEGER" => Token::Type(ColumnType::Int4),
             "BIGINT" | "INT8" => Token::Type(ColumnType::Int8),
+            "FLOAT4" | "REAL" => Token::Type(ColumnType::Float4),
             "FLOAT8" => Token::Type(ColumnType::Float8),
+            "BOOL" | "BOOLEAN" => Token::Type(ColumnType::Bool),
             "TEXT" | "VARCHAR" => Token::Type(ColumnType::Text),
             "BYTEA" => Token::Type(ColumnType::Bytea),
             "JSONB" => Token::Type(ColumnType::Jsonb),
@@ -838,6 +868,7 @@ impl Parser {
                 Ok(Statement::Explain(Box::new(self.parse_statement()?)))
             }
             Token::Create => self.parse_create(),
+            Token::Drop => self.parse_drop(),
             Token::Graph => self.parse_graph(),
             Token::Insert => self.parse_insert(),
             Token::Select => self.parse_select(),
@@ -853,12 +884,48 @@ impl Parser {
         self.bump(); // CREATE
         match self.peek().clone() {
             Token::Table => self.parse_create_table(),
-            Token::Index => self.parse_create_index(),
+            Token::Index | Token::Unique => self.parse_create_index(),
             Token::Sequence => self.parse_create_sequence(),
             Token::Graph => self.parse_create_graph(),
             other => Err(EngineError::InvalidArgument(format!(
                 "expected TABLE, INDEX, SEQUENCE or GRAPH after CREATE, got {other:?}"
             ))),
+        }
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement> {
+        self.bump(); // DROP
+        let table = match self.bump() {
+            Token::Table => true,
+            Token::Index => false,
+            other => {
+                return Err(EngineError::InvalidArgument(format!(
+                    "expected TABLE or INDEX after DROP, got {other:?}"
+                )))
+            }
+        };
+        let if_exists = if matches!(self.peek(), Token::If) {
+            self.bump();
+            self.eat(&Token::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = if table {
+            self.eat_ident()?
+        } else if matches!(self.peek(), Token::Int(_)) {
+            let Token::Int(prefix) = self.bump() else {
+                unreachable!()
+            };
+            format!("{prefix}{}", self.eat_ident()?)
+        } else {
+            self.eat_ident()?
+        };
+        self.eat(&Token::Eof)?;
+        if table {
+            Ok(Statement::DropTable { name, if_exists })
+        } else {
+            Ok(Statement::DropIndex { name, if_exists })
         }
     }
 
@@ -1052,16 +1119,24 @@ impl Parser {
             let (col_type, serial) = match self.bump() {
                 Token::Type(t) => (t, false),
                 Token::Serial => (ColumnType::Int4, true),
+                Token::BigSerial => (ColumnType::Int8, true),
                 other => {
                     return Err(EngineError::InvalidArgument(format!(
                         "expected column type, got {other:?}"
                     )))
                 }
             };
+            let default = if matches!(self.peek(), Token::Default) {
+                self.bump();
+                Some(self.parse_literal()?)
+            } else {
+                None
+            };
             columns.push(ColumnSpec {
                 name: col_name,
                 col_type,
                 serial,
+                default,
             });
             match self.peek() {
                 Token::Comma => {
@@ -1083,8 +1158,20 @@ impl Parser {
     }
 
     fn parse_create_index(&mut self) -> Result<Statement> {
-        self.bump(); // INDEX
-                     // Optional index name (Phase 4a: `CREATE INDEX name ON ...`).
+        let unique = matches!(self.peek(), Token::Unique);
+        if unique {
+            self.bump();
+        }
+        self.eat(&Token::Index)?;
+        let if_not_exists = if matches!(self.peek(), Token::If) {
+            self.bump();
+            self.eat(&Token::Not)?;
+            self.eat(&Token::Exists)?;
+            true
+        } else {
+            false
+        };
+        // Optional index name (Phase 4a: `CREATE INDEX name ON ...`).
         let name = if matches!(self.peek(), Token::Ident(_)) {
             Some(self.eat_ident()?)
         } else {
@@ -1109,7 +1196,7 @@ impl Parser {
             None
         };
         self.eat(&Token::LParen)?;
-        let column = self.eat_ident()?;
+        let mut columns = vec![self.eat_ident()?];
         // Optional vector opclass (required for HNSW).
         let opclass = if matches!(self.peek(), Token::Ident(_)) {
             match self.eat_ident()?.as_str() {
@@ -1125,7 +1212,21 @@ impl Parser {
         } else {
             None
         };
+        while matches!(self.peek(), Token::Comma) {
+            self.bump();
+            columns.push(self.eat_ident()?);
+        }
         self.eat(&Token::RParen)?;
+        if columns.len() != 1 && !matches!(method, None | Some(IndexMethod::BTree)) {
+            return Err(EngineError::InvalidArgument(
+                "only B+Tree indexes support multiple key columns".to_string(),
+            ));
+        }
+        if unique && !matches!(method, None | Some(IndexMethod::BTree)) {
+            return Err(EngineError::InvalidArgument(
+                "UNIQUE is supported only for B+Tree indexes".to_string(),
+            ));
+        }
         let fulltext_index = self.parse_optional_fulltext_index()?;
         if method != Some(IndexMethod::Inverted) && fulltext_index.is_some() {
             return Err(EngineError::InvalidArgument(
@@ -1149,10 +1250,12 @@ impl Parser {
         Ok(Statement::CreateIndex {
             name,
             table,
-            column,
+            columns,
+            unique,
             method,
             opclass,
             fulltext_index,
+            if_not_exists,
         })
     }
 
@@ -1261,6 +1364,7 @@ impl Parser {
         match self.bump() {
             Token::Int(n) => Ok(Literal::Int(n)),
             Token::Float(f) => Ok(Literal::Float(f)),
+            Token::Bool(value) => Ok(Literal::Bool(value)),
             Token::Str(s) => Ok(Literal::Str(s)),
             Token::Default => Ok(Literal::Default),
             Token::Null => Ok(Literal::Null),
@@ -1731,6 +1835,8 @@ pub(crate) fn max_parameter_index(stmt: &Statement) -> usize {
         | Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::CreateSequence { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. }
         | Statement::CreateGraph { .. }
         | Statement::SequenceQuery { .. } => 0,
     }
@@ -1938,9 +2044,9 @@ mod tests {
     fn parse_create_index() {
         let stmt = parse("CREATE INDEX ON users (email)").unwrap();
         match stmt {
-            Statement::CreateIndex { table, column, .. } => {
+            Statement::CreateIndex { table, columns, .. } => {
                 assert_eq!(table, "users");
-                assert_eq!(column, "email");
+                assert_eq!(columns, ["email"]);
             }
             other => panic!("expected CreateIndex, got {other:?}"),
         }
@@ -1961,14 +2067,14 @@ mod tests {
                 Statement::CreateIndex {
                     name,
                     table,
-                    column,
+                    columns,
                     method,
                     opclass,
                     ..
                 } => {
                     assert_eq!(name.as_deref(), Some("idx"));
                     assert_eq!(table, "items");
-                    assert_eq!(column, "embedding");
+                    assert_eq!(columns, ["embedding"]);
                     assert_eq!(method, Some(IndexMethod::Hnsw));
                     assert_eq!(opclass, Some(expected));
                 }
@@ -2127,10 +2233,12 @@ mod tests {
             Statement::CreateIndex {
                 name: Some("content_idx".to_string()),
                 table: "agent_memory".to_string(),
-                column: "content".to_string(),
+                columns: vec!["content".to_string()],
+                unique: false,
                 method: Some(IndexMethod::Inverted),
                 opclass: None,
                 fulltext_index: Some("bm25".to_string()),
+                if_not_exists: false,
             }
         );
         assert!(parse(
@@ -2393,5 +2501,33 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parse_drop_and_conditional_ddl() {
+        assert_eq!(
+            parse("DROP TABLE IF EXISTS t").unwrap(),
+            Statement::DropTable {
+                name: "t".to_string(),
+                if_exists: true,
+            }
+        );
+        assert_eq!(
+            parse("DROP INDEX idx").unwrap(),
+            Statement::DropIndex {
+                name: "idx".to_string(),
+                if_exists: false,
+            }
+        );
+        assert!(matches!(
+            parse("CREATE INDEX IF NOT EXISTS ON t (id)").unwrap(),
+            Statement::CreateIndex {
+                if_not_exists: true,
+                ..
+            }
+        ));
+        assert!(parse("DROP VIEW t").is_err());
+        assert!(parse("DROP TABLE IF t").is_err());
+        assert!(parse("CREATE INDEX IF EXISTS ON t (id)").is_err());
     }
 }

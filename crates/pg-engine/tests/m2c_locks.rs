@@ -399,7 +399,7 @@ fn drop_table_blocks_on_reader_then_select_fails() {
     run_blocked_then(
         "DROP TABLE vs in-flight AccessShare reader",
         Duration::from_millis(300),
-        move || engine2.drop_table("counter"),
+        move || engine2.drop_table(None, "counter"),
         move || reader.commit().unwrap(),
     );
 
@@ -428,7 +428,7 @@ fn create_index_exclusive_blocks_on_writer() {
     run_blocked_then(
         "CREATE INDEX vs in-flight RowExclusive writer",
         Duration::from_millis(300),
-        move || engine2.create_index("counter", "id").map(|_| ()),
+        move || engine2.create_index(None, "counter", "id").map(|_| ()),
         move || writer.commit().unwrap(),
     );
 
@@ -535,7 +535,7 @@ fn drop_table_vs_insert_resolution_race_fails_cleanly() {
     let engine2 = Arc::clone(&engine);
     let (drop_tx, drop_rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = drop_tx.send(engine2.drop_table("counter"));
+        let _ = drop_tx.send(engine2.drop_table(None, "counter"));
     });
     wait_until("DROP's AccessExclusive queued", || {
         engine
@@ -602,6 +602,7 @@ fn lock_only_stamp_survives_crash_without_hiding_row() {
     // no clean shutdown. The lock-only stamp is on disk, its owner never
     // ended.
     std::mem::forget(locker);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path());
@@ -731,8 +732,8 @@ fn cross_page_update_under_contention() {
 fn for_share_coexists_with_for_share() {
     let (_tmp, engine) = open_with_counter();
 
-    let a = engine.begin_txn().unwrap();
-    let b = engine.begin_txn().unwrap();
+    let a = engine.begin_txn_arc().unwrap();
+    let b = engine.begin_txn_arc().unwrap();
     let res = engine
         .exec(Some(&a), "SELECT v FROM counter WHERE id = 1 FOR SHARE")
         .unwrap();
@@ -843,8 +844,8 @@ fn for_share_upgrades_within_same_txn() {
     assert_eq!(counter_value(&engine), 5);
 
     // Two holders: one holder's upgrade waits for the OTHER holder.
-    let a = engine.begin_txn().unwrap();
-    let b = engine.begin_txn().unwrap();
+    let a = engine.begin_txn_arc().unwrap();
+    let b = engine.begin_txn_arc().unwrap();
     engine
         .exec(Some(&a), "SELECT v FROM counter WHERE id = 1 FOR SHARE")
         .unwrap();
@@ -888,8 +889,8 @@ fn for_share_upgrade_deadlock_detected() {
         .exec(None, "INSERT INTO counter VALUES (2, 2)")
         .unwrap();
 
-    let a = engine.begin_txn().unwrap();
-    let b = engine.begin_txn().unwrap();
+    let a = engine.begin_txn_arc().unwrap();
+    let b = engine.begin_txn_arc().unwrap();
     assert!(b.xid() > a.xid(), "b is the younger transaction");
     engine
         .exec(Some(&a), "SELECT v FROM counter WHERE id = 1 FOR SHARE")

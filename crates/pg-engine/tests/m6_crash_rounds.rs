@@ -134,21 +134,25 @@ fn setup(dir: &Path) -> (Engine, Oid) {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::vector(u32::from(DIM)).unwrap(),
+                    ..Default::default()
                 },
             ],
         )
         .unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -442,7 +446,6 @@ fn m6_crash_rounds() {
             data_dir.join("lock").exists(),
             "round {round}: lock file missing after SIGKILL — the child's engine was already dropped (not a live-engine kill)"
         );
-        let _ = std::fs::remove_file(data_dir.join("lock"));
 
         let reopen_started = Instant::now();
         let (engine, oid) = reopen(&data_dir);

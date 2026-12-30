@@ -71,7 +71,7 @@ struct GcFailedWork {
     error: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct GcDropUndo {
     failed: Option<GcFailedWork>,
     last_error: Option<String>,
@@ -1038,6 +1038,10 @@ impl EngineGcParticipant<'_> {
         };
         if !dead.is_empty() {
             let keys = self.engine.heap.collect_index_keys(rel, &dead)?;
+            // Phase E 7a: eager DML no longer removes these entries, so GC
+            // must reconstruct keys for external TOAST values too. The batch
+            // helper performs at most one physical TOAST scan.
+            let keys = self.engine.heap.detoast_many_physical(&rel, &keys)?;
             self.clean_indexes(&keys, rel, &mut stats)?;
         }
 
@@ -1066,7 +1070,7 @@ impl EngineGcParticipant<'_> {
         rel: RelationDesc<'_>,
         stats: &mut GcStats,
     ) -> Result<()> {
-        for (index, col_index) in self.engine.indexes_of(&self.entry) {
+        for (index, _) in self.engine.indexes_of(&self.entry) {
             // Dead tuples arrive in heap order. Each index needs its own
             // encoded-key order so DeleteHint does not fall back to a full
             // descent (and an empty-leaf walk) whenever the key regresses.
@@ -1165,15 +1169,14 @@ impl EngineGcParticipant<'_> {
                     let mut btree = self.engine.open_btree(&index)?;
                     let mut entries = Vec::with_capacity(keys.len());
                     for (tid, values) in keys {
-                        let Some(datum) = &values[col_index] else {
+                        let Some(key) = crate::engine::encode_index_key_for_values(
+                            &index,
+                            &self.entry,
+                            values,
+                        )?
+                        else {
                             continue;
                         };
-                        if matches!(datum, pg_am_heap::tuple::Datum::External(_)) {
-                            // Ordinary DML removes these entries eagerly.
-                            // Rebuilding the large key would only scan TOAST.
-                            continue;
-                        }
-                        let key = pg_am_btree::encode_key(datum)?;
                         entries.push((key, *tid));
                     }
                     entries.sort_by(|(ka, ta), (kb, tb)| ka.cmp(kb).then(ta.cmp(tb)));
@@ -1543,7 +1546,7 @@ mod tests {
             .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
             .unwrap();
         engine.exec(None, "INSERT INTO t VALUES (1, 'a')").unwrap();
-        let txn = engine.begin_txn().unwrap();
+        let txn = engine.begin_txn_arc().unwrap();
         engine
             .exec(Some(&txn), "INSERT INTO t VALUES (2, 'b')")
             .unwrap();

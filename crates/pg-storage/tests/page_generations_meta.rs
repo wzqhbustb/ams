@@ -79,6 +79,7 @@ fn page_generations_survive_checkpoint_and_reopen() {
     let snapshot = PageGenerationsMeta::read(&PageGenerationsMeta::path(tmp.path())).unwrap();
     assert_eq!(snapshot.checkpoint_lsn, checkpoint);
     engine.shutdown();
+    drop(engine);
 
     let engine = StorageEngine::open(tmp.path(), &cfg).unwrap();
     for (page, generation) in &expected {
@@ -92,6 +93,7 @@ fn page_generations_survive_checkpoint_and_reopen() {
     let beyond = engine.page_allocator().lock().next_page_id();
     assert_eq!(engine.buffer_pool().page_generation(beyond), None);
     engine.shutdown();
+    drop(engine);
 }
 
 #[test]
@@ -107,6 +109,7 @@ fn generations_of_freed_pages_are_dropped_and_reuse_installs_a_new_tenant() {
     // Free AFTER the checkpoint: only the WAL replay carries this.
     engine.page_allocator().lock().free_page(freed).unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = StorageEngine::open(tmp.path(), &cfg).unwrap();
     assert_eq!(engine.buffer_pool().page_generation(freed), None);
@@ -122,6 +125,7 @@ fn generations_of_freed_pages_are_dropped_and_reuse_installs_a_new_tenant() {
         "reuse must install the new tenant's allocation LSN"
     );
     engine.shutdown();
+    drop(engine);
 }
 
 #[test]
@@ -139,6 +143,7 @@ fn mismatched_or_missing_generation_snapshot_never_blocks_open() {
     };
     stale.write(&PageGenerationsMeta::path(tmp.path())).unwrap();
     engine.shutdown();
+    drop(engine);
     let engine = StorageEngine::open(tmp.path(), &cfg).unwrap();
     assert_eq!(engine.buffer_pool().page_generation(page), None);
     engine.shutdown();
@@ -201,6 +206,7 @@ fn snapshot_newer_than_the_superblock_still_seeds_generations() {
     let c2 = engine.checkpoint().trigger_checkpoint().unwrap();
     assert_ne!(c1, c2);
     engine.shutdown();
+    drop(engine);
     crash_between_snapshots_and_superblock(tmp.path(), &superblock_at_c1);
     assert_eq!(
         PageGenerationsMeta::read(&PageGenerationsMeta::path(tmp.path()))
@@ -252,6 +258,7 @@ fn matching_generation_snapshot_is_seeded_even_when_the_freelist_snapshot_is_not
     let c2 = engine.checkpoint().trigger_checkpoint().unwrap();
     assert_ne!(c1, c2);
     engine.shutdown();
+    drop(engine);
     crash_between_snapshots_and_superblock(tmp.path(), &superblock_at_c1);
     std::fs::write(&gens_path, &generations_at_c1).unwrap();
     assert_ne!(
@@ -304,6 +311,7 @@ fn replay_over_a_newer_snapshot_converges_to_the_allocator_state() {
     let last = allocate(&engine, 1);
     let truth = allocator_state(&engine);
     engine.shutdown();
+    drop(engine);
     crash_between_snapshots_and_superblock(tmp.path(), &superblock_at_c1);
 
     let engine = StorageEngine::open(tmp.path(), &cfg).unwrap();
@@ -380,6 +388,7 @@ fn unwritable_generation_snapshot_stops_the_checkpoint_before_the_superblock() {
     let c2 = engine.checkpoint().trigger_checkpoint().unwrap();
     assert_ne!(c1, c2);
     engine.shutdown();
+    drop(engine);
     let engine = StorageEngine::open(tmp.path(), &cfg).unwrap();
     assert_eq!(engine.superblock().lock().checkpoint_lsn, c2);
     for (page, generation) in before.iter().chain(&after) {
@@ -421,6 +430,7 @@ fn newer_generation_snapshot_keeps_the_matching_freelist_snapshot() {
     );
     engine.checkpoint().trigger_checkpoint().unwrap();
     engine.shutdown();
+    drop(engine);
     // The process died after the page-generations file was rewritten and
     // before the freelist file was.
     crash_between_snapshots_and_superblock(tmp.path(), &superblock_at_c1);

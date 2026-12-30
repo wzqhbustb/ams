@@ -72,7 +72,7 @@ fn indexed_table_concurrent_dml_aborts_and_checkpoints() {
     let tmp = TempDir::new().unwrap();
     let engine = Arc::new(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap());
     engine.exec(None, "CREATE TABLE t (id INT, v INT)").unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     // Committed pre-existing rows (the M3 delete-abort thread's targets).
     for i in 0..preloaded as i32 {
         engine
@@ -220,10 +220,16 @@ fn indexed_table_concurrent_dml_aborts_and_checkpoints() {
     let index_rows = engine.btree_index("t", "id").unwrap();
     let all_entries = index_rows.range_scan(None, None).unwrap();
     let heap_tids: HashSet<pg_engine::Tid> = rows.iter().map(|(t, _)| *t).collect();
+    assert!(
+        all_entries.len() >= heap_tids.len(),
+        "delayed GC may retain old versions, but every visible row needs an entry"
+    );
+    engine.vacuum("t").unwrap();
+    let after_gc = index_rows.range_scan(None, None).unwrap();
     assert_eq!(
-        all_entries.len(),
+        after_gc.len(),
         heap_tids.len(),
-        "index and heap disagree on the visible row set"
+        "GC must leave exactly one entry per visible row"
     );
 
     // Silence unused-import warning for QueryResult in case exec arms change.

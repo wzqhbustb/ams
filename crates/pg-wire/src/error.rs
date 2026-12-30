@@ -59,7 +59,24 @@ impl WireError {
             EngineError::GraphNotFound(_) => "42P01",                             // undefined_table
             EngineError::Unsupported(_) => "0A000", // feature_not_supported
             EngineError::InvalidArgument(_) | EngineError::InvalidPredicate(_) => "42601", // syntax_error
+            EngineError::ConstraintViolation { sqlstate, .. } => sqlstate,
             _ => "XX000", // internal_error
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constraint_violation_uses_its_own_sqlstate() {
+        let error = EngineError::ConstraintViolation {
+            sqlstate: "23505",
+            message: "duplicate key".to_string(),
+            constraint: "pk_t".to_string(),
+            table: "t".to_string(),
+        };
+        assert_eq!(WireError::sqlstate_of(&error), "23505");
     }
 }

@@ -141,6 +141,7 @@ fn test_recovery_incomplete_split_undo() {
         let left = index.root_page();
         let st = index.split_prepare(left).unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (index.meta_page(), n, st.left, st.right)
     };
@@ -191,6 +192,7 @@ fn test_clr_idempotent() {
         let left = index.root_page();
         let st = index.split_prepare(left).unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (index.meta_page(), n, st.left, st.right)
     };
@@ -220,6 +222,7 @@ fn test_clr_idempotent() {
         }
         previous = Some((state, root));
 
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // crash again with the CLR in the WAL
     }
 }
@@ -238,6 +241,7 @@ fn test_clr_after_copy_crash() {
         let st = index.split_prepare(left).unwrap();
         index.split_copy(&st).unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (index.meta_page(), n, st.left, st.right, st.copy_start_slot)
     };
@@ -266,6 +270,7 @@ fn test_clr_after_copy_crash() {
         page_state(&engine, right),
         page_state(&engine, root),
     ];
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let (engine, index) = recover(tmp.path(), &config, meta_page);
@@ -309,6 +314,7 @@ fn test_clr_non_root_split_undo() {
         let st = index.split_prepare(leaf).unwrap();
         engine.wal_writer().flush().unwrap();
         let root_before = index.root_page();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (index.meta_page(), n, root_before, st.left, st.right)
     };
@@ -336,6 +342,7 @@ fn test_clr_non_root_split_undo() {
     // And the repair survives a second crash.
     let r1_left = page_state(&engine, left);
     let r1_right = page_state(&engine, right);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let (engine, index) = recover(tmp.path(), &config, meta_page);
@@ -452,6 +459,7 @@ fn test_clr_pending_insert_landed_left() {
             index.insert(&key(pending), tid(PENDING_TID)).unwrap();
             assert_eq!(index.lookup(&key(pending)).unwrap(), Some(tid(PENDING_TID)));
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // kill -9: Prepare, Copy, BTreeInsert(left) durable
             (
                 index.meta_page(),
@@ -487,6 +495,7 @@ fn test_clr_pending_insert_landed_left() {
             page_state(&engine, right),
             page_state(&engine, root),
         ];
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(index.root_page(), root);
@@ -526,6 +535,7 @@ fn test_clr_pending_insert_landed_right() {
             let pending = 2 * st.copy_start_slot as i32 + 1;
             index.insert(&key(pending), tid(PENDING_TID)).unwrap();
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // kill -9: Prepare, Copy, BTreeInsert(right) durable
             (
                 index.meta_page(),
@@ -557,6 +567,7 @@ fn test_clr_pending_insert_landed_right() {
             page_state(&engine, right),
             page_state(&engine, root),
         ];
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(
@@ -597,6 +608,7 @@ fn test_clr_delete_in_window_below_split_slot() {
                 index.delete(&key(2 * i), tid(i as u64)).unwrap();
             }
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // kill -9: Prepare, Copy, BTreeDelete×3 durable
             (index.meta_page(), n, st.left, st.right)
         };
@@ -625,6 +637,7 @@ fn test_clr_delete_in_window_below_split_slot() {
             page_state(&engine, right),
             page_state(&engine, root),
         ];
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(
@@ -668,6 +681,7 @@ fn test_clr_right_half_deleted_in_window_unlinks() {
                 index.delete(&key(2 * i), tid(i as u64)).unwrap();
             }
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // kill -9
             (
                 index.meta_page(),
@@ -701,6 +715,7 @@ fn test_clr_right_half_deleted_in_window_unlinks() {
             .validate()
             .unwrap_or_else(|e| panic!("recovered tree must validate: {e}"));
 
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(index.root_page(), left);
@@ -747,6 +762,7 @@ fn setup_parent_full_crash(
     index.split_copy(&st).unwrap();
     engine.wal_writer().flush().unwrap();
     let root_before = index.root_page();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // kill -9: leaf split pending, parent full
     (index.meta_page(), n, root_before, st.left, st.right)
 }
@@ -787,6 +803,7 @@ fn test_undo_cascade_parent_full() {
             page_state(&engine, right),
             page_state(&engine, root),
         ];
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(index.root_page(), root);
@@ -842,6 +859,7 @@ fn test_undo_cascade_crash_mid_cascade_recovers() {
             .unwrap_or_else(|e| panic!("re-recovered cascade must validate: {e}"));
 
         // And a third crash/recovery stays put.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(index.tree_level(), 2);
@@ -918,6 +936,7 @@ fn test_undo_cascade_multi_level() {
             let st = index.split_prepare(leaf).unwrap();
             index.split_copy(&st).unwrap();
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // kill -9
             (index.meta_page(), (i + dup) as usize)
         };
@@ -958,6 +977,7 @@ fn test_undo_cascade_multi_level() {
         // Third recovery (the second one replayed the inter-level-crash
         // state) converges.
         let root = index.root_page();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(index.root_page(), root);
@@ -994,6 +1014,7 @@ fn test_undo_scan_split_prepare_before_checkpoint() {
             // The checkpoint flushes both pages (SPLIT_INCOMPLETE durable)
             // and moves the redo start PAST the Prepare record.
             engine.trigger_checkpoint().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // kill -9 before Commit
             (index.meta_page(), n, st.left, st.right)
         };
@@ -1016,6 +1037,7 @@ fn test_undo_scan_split_prepare_before_checkpoint() {
 
         // Second recovery: the CLR is in the post-checkpoint WAL tail and
         // replays as a no-op; the scan finds nothing flagged.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(index.tree_level(), 1);
@@ -1043,6 +1065,7 @@ fn test_undo_scan_split_copy_before_checkpoint() {
             index.split_copy(&st).unwrap();
             engine.wal_writer().flush().unwrap();
             engine.trigger_checkpoint().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine); // kill -9 before Commit
             (index.meta_page(), n, st.left, st.right, st.copy_start_slot)
         };
@@ -1064,6 +1087,7 @@ fn test_undo_scan_split_copy_before_checkpoint() {
             .validate()
             .unwrap_or_else(|e| panic!("recovered tree must validate: {e}"));
 
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         let (engine, index) = recover(tmp.path(), &config, meta_page);
         assert_eq!(index.tree_level(), 1);

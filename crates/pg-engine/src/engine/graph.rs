@@ -22,8 +22,7 @@ use pg_storage::types::{Oid, PageId, Tid, TxnId, PAGE_SIZE};
 use pg_txn::{LockMode, Snapshot};
 
 use crate::engine::{
-    column_types, relation_desc, tuple_header, Engine, IndexEntry, TableEntry, Value,
-    RELKIND_DROPPED,
+    column_types, relation_desc, Engine, IndexEntry, TableEntry, Value, RELKIND_DROPPED,
 };
 use crate::planner::AmKind;
 use crate::sequence::{sequence_class_row, SequenceManager, RELKIND_SEQUENCE};
@@ -196,25 +195,6 @@ impl Engine {
         let relation_name = graph_relation_name(graph_oid);
         let sequence_name = graph_sequence_name(graph_oid);
         let sequence_def = self.sequence_relation()?;
-        for (index_oid, kind) in index_oids.into_iter().zip(GRAPH_KEY_KINDS) {
-            self.ensure_graph_index_catalog_room(graph_oid, index_oid, kind)?;
-        }
-        for (def, row) in [
-            (&PG_CLASS, sequence_class_row(sequence_oid, &sequence_name)),
-            (
-                &sequence_def,
-                vec![
-                    Some(Datum::Int8(sequence_oid.0 as i64)),
-                    Some(Datum::Text(sequence_name.clone())),
-                    Some(Datum::Int8(0)),
-                ],
-            ),
-        ] {
-            let columns = def.column_types();
-            let tuple = pg_am_heap::tuple::encode_tuple(tuple_header(0), &columns, &row)?;
-            self.ensure_catalog_room(def, tuple.len())?;
-        }
-
         let created = RefCell::new(None);
         let result = self.auto_commit_with_hooks(
             |snap| {
@@ -225,6 +205,7 @@ impl Engine {
                     .map(|(name, col_type)| crate::ColumnDef {
                         name: name.to_string(),
                         col_type,
+                        ..Default::default()
                     })
                     .collect::<Vec<_>>();
                 let (first_page, toast) = self.create_table_inner(
@@ -257,14 +238,20 @@ impl Engine {
                         snap, graph_oid, index_oid, kind, meta_page,
                     )?;
                     self.indexes.write().push(IndexEntry {
+                        name: format!("{graph_oid}_{}_graph_idx", graph_key_column(kind)),
                         kind: AmKind::Graph,
                         inverted: None,
                         index_oid,
                         table_oid: graph_oid,
                         column: graph_key_column(kind).to_string(),
+                        columns: vec![graph_key_column(kind).to_string()],
+                        key_types: vec![ColumnType::Bytea],
+                        unique: false,
                         key_type: ColumnType::Bytea,
                         meta_page,
                         map_page: None,
+                        created_xid: snap.current_xid(),
+                        created_cid: snap.curcid(),
                     });
                 }
 
@@ -313,7 +300,7 @@ impl Engine {
                 self.graphs.write().insert(name.to_string(), graph);
                 Ok(())
             },
-            || {
+            |_| {
                 self.heap.unregister_toast_relation(graph_oid);
                 self.heap.drop_relation(graph_oid);
                 self.heap.drop_relation(toast_oid);
@@ -368,7 +355,7 @@ impl Engine {
                 Ok(())
             },
             || self.drop_graph_storage(name, &graph),
-            || {
+            |_| {
                 // The marker did not commit: the staged list must release
                 // nothing.
                 self.drop_cleanup.unstage(graph.metadata.oid);
@@ -413,7 +400,8 @@ impl Engine {
             .lock()
             .remove(&graph.metadata.edge_sequence_oid);
 
-        self.drop_cleanup.release(&self.storage, "graph DROP");
+        self.drop_cleanup
+            .release_relation(&self.storage, graph.table.oid, "graph DROP");
         self.forget_dropped_relation(&graph.table);
         remove_graph_directory(self.storage.data_dir(), graph.metadata.oid);
         Ok(())
@@ -460,6 +448,7 @@ impl Engine {
         let edge_id = self.nextval_oid_with_batch(
             graph.metadata.edge_sequence_oid,
             GRAPH_EDGE_SEQUENCE_RESERVATION,
+            None,
         )?;
         let item = GraphItem::edge(edge_id, source_node_id, target_node_id, properties)
             .map_err(graph_error)?;
@@ -1015,20 +1004,6 @@ fn remove_graph_directory(data_dir: &Path, graph_oid: Oid) {
 }
 
 impl Engine {
-    fn ensure_graph_index_catalog_room(
-        &self,
-        graph_oid: Oid,
-        index_oid: Oid,
-        kind: GraphKeyKind,
-    ) -> Result<()> {
-        for (def, row) in graph_index_catalog_rows(graph_oid, index_oid, kind, PageId(0)) {
-            let columns = def.column_types();
-            let tuple = pg_am_heap::tuple::encode_tuple(tuple_header(0), &columns, &row)?;
-            self.ensure_catalog_room(def, tuple.len())?;
-        }
-        Ok(())
-    }
-
     fn create_graph_index_catalog_rows(
         &self,
         snap: &Snapshot,
@@ -1073,6 +1048,7 @@ fn graph_index_catalog_rows(
                 Some(Datum::Int4(1)),
                 Some(Datum::Int4(0)),
                 Some(Datum::Int4(1)),
+                None,
             ],
         ),
         (
@@ -1083,6 +1059,7 @@ fn graph_index_catalog_rows(
                 Some(Datum::Int4(1)),
                 Some(Datum::Int4(0)),
                 Some(Datum::Int4(0)),
+                Some(Datum::Bytea(vec![1, 0])),
             ],
         ),
         (
@@ -1648,7 +1625,7 @@ fn graph_item_ids_from_tuple(bytes: &[u8]) -> Result<GraphItemIds> {
         ));
     }
     let data = header.t_hoff as usize;
-    if data < TUPLE_HEADER_SIZE || data % 8 != 0 {
+    if data < TUPLE_HEADER_SIZE || !data.is_multiple_of(8) {
         return Err(EngineError::Corrupted(format!(
             "GraphItem has invalid t_hoff {data}"
         )));

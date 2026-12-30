@@ -44,7 +44,7 @@ fn gc_reclaims_heap_in_batches_and_honors_oldest_horizon() {
     engine
         .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     let values = (1..=200)
         .map(|id| format!("({id}, 'payload-{id}')"))
         .collect::<Vec<_>>()
@@ -80,7 +80,7 @@ fn gc_reclaims_heap_in_batches_and_honors_oldest_horizon() {
         stats.work_items >= 2,
         "expected multiple batches: {stats:?}"
     );
-    assert!(stats.index_entries_already_gone > 0, "{stats:?}");
+    assert!(stats.index_entries_removed > 0, "{stats:?}");
     assert!(stats.heap_pages_compacted >= 2, "{stats:?}");
     let batch_windows = engine.gc_take_batch_windows();
     assert_eq!(batch_windows.len(), stats.work_items as usize);
@@ -123,9 +123,9 @@ fn gc_sorts_dead_index_keys_for_shuffled_heap_layout() {
                 .unwrap();
         }
         // Bulk-build the same ordered index shape for both heap layouts. DML
-        // eagerly removes the entries; GC must still enumerate its idempotent
+        // leaves entries for GC (7a), which must enumerate its idempotent
         // cleanup in encoded-key order rather than random heap order.
-        engine.create_index("t", "id").unwrap();
+        engine.create_index(None, "t", "id").unwrap();
         assert_eq!(
             engine.exec(None, "DELETE FROM t WHERE id <= 3000").unwrap(),
             QueryResult::Affected(3_000)
@@ -134,7 +134,7 @@ fn gc_sorts_dead_index_keys_for_shuffled_heap_layout() {
         let stats = engine.gc_once().unwrap();
         let hits = engine.storage().buffer_pool().hits() - hits_before;
         assert_eq!(stats.dead_tuples, 3_000, "{stats:?}");
-        assert_eq!(stats.index_entries_already_gone, 3_000, "{stats:?}");
+        assert_eq!(stats.index_entries_removed, 3_000, "{stats:?}");
         assert_eq!(
             ids(engine.exec(None, "SELECT id FROM t").unwrap()).len(),
             1_000
@@ -402,7 +402,7 @@ fn gc_sorts_hnsw_map_keys_for_shuffled_heap_layout() {
 }
 
 #[test]
-fn gc_toast_backed_btree_keys_skip_physical_detoast() {
+fn gc_toast_backed_btree_keys_detoast_and_remove() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path(), 1, 64);
     engine
@@ -416,7 +416,7 @@ fn gc_toast_backed_btree_keys_skip_physical_detoast() {
     engine
         .exec(None, &format!("INSERT INTO t VALUES {values}"))
         .unwrap();
-    engine.create_index("t", "payload").unwrap();
+    engine.create_index(None, "t", "payload").unwrap();
     assert_eq!(
         engine.exec(None, "DELETE FROM t WHERE id >= 0").unwrap(),
         QueryResult::Affected(480)
@@ -427,8 +427,11 @@ fn gc_toast_backed_btree_keys_skip_physical_detoast() {
     let scans = engine.heap().physical_detoast_scan_count() - scans_before;
     assert_eq!(stats.dead_tuples, 480);
     assert!(stats.work_items > 1, "{stats:?}");
-    assert_eq!(scans, 0, "{stats:?}");
-    assert_eq!(stats.index_entries_removed, 0, "{stats:?}");
+    assert!(
+        scans > 0,
+        "external TOAST keys require physical detoast: {stats:?}"
+    );
+    assert_eq!(stats.index_entries_removed, 480, "{stats:?}");
     assert_eq!(stats.index_entries_already_gone, 0, "{stats:?}");
     assert!(ids(engine.exec(None, "SELECT id FROM t").unwrap()).is_empty());
     engine.shutdown();
@@ -441,7 +444,7 @@ fn gc_scan_budget_counts_clean_pages_and_preserves_cursor() {
     engine
         .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     let values = (1..=200)
         .map(|id| format!("({id}, 'payload-{id}')"))
         .collect::<Vec<_>>()
@@ -469,7 +472,7 @@ fn gc_stats_count_only_actual_compactable_pages() {
     engine
         .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     engine
         .exec(None, "INSERT INTO t VALUES (1, 'old')")
         .unwrap();
@@ -533,6 +536,7 @@ fn gc_reclaims_graph_items_and_toast_without_reviving_edges() {
         vec![3, 4]
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 1, 64);
     assert_eq!(
@@ -554,7 +558,7 @@ fn gc_reclaims_inverted_hnsw_and_btree_together() {
             "CREATE TABLE docs (id INT8, content TEXT, embedding VECTOR(2))",
         )
         .unwrap();
-    engine.create_index("docs", "id").unwrap();
+    engine.create_index(None, "docs", "id").unwrap();
     engine
         .exec(
             None,
@@ -610,7 +614,7 @@ fn gc_joint_multi_am_snapshot_toast_empty_tokens_and_reuse() {
             "CREATE TABLE docs (id INT8, content TEXT, embedding VECTOR(2), payload TEXT)",
         )
         .unwrap();
-    engine.create_index("docs", "id").unwrap();
+    engine.create_index(None, "docs", "id").unwrap();
     engine
         .exec(
             None,
@@ -788,6 +792,7 @@ fn gc_joint_multi_am_snapshot_toast_empty_tokens_and_reuse() {
     assert_state(&engine, false);
     // Simulate a process crash: redo must recover every AM without first
     // taking a clean checkpoint.
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path(), 1, 64);
@@ -818,6 +823,7 @@ fn gc_joint_multi_am_snapshot_toast_empty_tokens_and_reuse() {
     engine.gc_once().unwrap();
     assert_state(&engine, true);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 1, 64);
     assert_state(&engine, true);
@@ -834,7 +840,7 @@ fn gc_joint_multi_am_concurrent_dml_and_gc() {
             "CREATE TABLE docs (id INT8, content TEXT, embedding VECTOR(2), payload TEXT)",
         )
         .unwrap();
-    engine.create_index("docs", "id").unwrap();
+    engine.create_index(None, "docs", "id").unwrap();
     engine
         .exec(
             None,
@@ -952,7 +958,7 @@ fn reader_gc_and_dml_are_concurrent() {
     engine
         .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     let values = (1..=100)
         .map(|id| format!("({id}, 'payload-{id}')"))
         .collect::<Vec<_>>()
@@ -1016,7 +1022,7 @@ fn reader_merge_and_dml_are_concurrent() {
     engine
         .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
         .unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     let values = (1..=4000)
         .map(|id| format!("({id}, 'payload-{id}')"))
         .collect::<Vec<_>>()
@@ -1195,16 +1201,21 @@ fn background_gc_makes_progress_with_back_to_back_writers() {
     let second_engine = std::sync::Arc::clone(&engine);
     let second =
         std::thread::spawn(move || second_engine.exec(None, "INSERT INTO t VALUES (2, 'b')"));
-    while waiters(&engine).len() != 2 {
+    // The GC lock wait can time out and requeue. Wait for one consistent
+    // snapshot instead of indexing into a queue that may have changed.
+    while !matches!(
+        waiters(&engine).as_slice(),
+        [
+            (_, pg_txn::LockMode::AccessExclusive),
+            (_, pg_txn::LockMode::RowExclusive)
+        ]
+    ) {
         assert!(
             Instant::now() < deadline,
-            "second writer never queued behind GC"
+            "second writer never queued behind GC in FIFO order"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    let queued = waiters(&engine);
-    assert_eq!(queued[0].1, pg_txn::LockMode::AccessExclusive);
-    assert_eq!(queued[1].1, pg_txn::LockMode::RowExclusive);
 
     first.commit().unwrap();
     assert_eq!(second.join().unwrap().unwrap(), QueryResult::Affected(1));
@@ -1275,7 +1286,7 @@ fn duplicate_key_reinsert_after_gc_preserves_descent_progress() {
             .exec(None, &format!("INSERT INTO t VALUES {values}"))
             .unwrap();
     }
-    engine.create_index("t", "payload").unwrap();
+    engine.create_index(None, "t", "payload").unwrap();
     assert_eq!(
         engine.exec(None, "DELETE FROM t WHERE id >= 0").unwrap(),
         QueryResult::Affected(1_000)
@@ -1335,7 +1346,7 @@ fn mixed_unique_and_duplicate_keys_reinsert_after_gc() {
             .exec(None, &format!("INSERT INTO t VALUES {values}"))
             .unwrap();
     }
-    engine.create_index("t", "payload").unwrap();
+    engine.create_index(None, "t", "payload").unwrap();
     assert_eq!(
         engine.exec(None, "DELETE FROM t WHERE id >= 0").unwrap(),
         QueryResult::Affected(1_000)
@@ -1386,7 +1397,7 @@ fn large_duplicate_key_reinsert_after_gc() {
             .exec(None, &format!("INSERT INTO t VALUES {values}"))
             .unwrap();
     }
-    engine.create_index("t", "payload").unwrap();
+    engine.create_index(None, "t", "payload").unwrap();
     assert_eq!(
         engine.exec(None, "DELETE FROM t WHERE id >= 0").unwrap(),
         QueryResult::Affected(1_000)
@@ -1451,7 +1462,7 @@ fn duplicate_key_lookup_after_range_delete_sees_surviving_rows() {
                 .exec(None, &format!("INSERT INTO t VALUES {values}"))
                 .unwrap();
         }
-        engine.create_index("t", "payload").unwrap();
+        engine.create_index(None, "t", "payload").unwrap();
         assert_eq!(
             engine.exec(None, "DELETE FROM t WHERE id >= 2250").unwrap(),
             QueryResult::Affected(750)
@@ -1496,7 +1507,7 @@ fn gc_merges_empty_btree_leaves_and_recovers() {
             .exec(None, &format!("INSERT INTO t VALUES {values}"))
             .unwrap();
     }
-    engine.create_index("t", "payload").unwrap();
+    engine.create_index(None, "t", "payload").unwrap();
     assert_eq!(
         engine.exec(None, "DELETE FROM t WHERE id >= 2250").unwrap(),
         QueryResult::Affected(750)
@@ -1516,6 +1527,7 @@ fn gc_merges_empty_btree_leaves_and_recovers() {
     engine.gc_once().unwrap();
     engine.validate_index("t", "payload").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     engine.validate_index("t", "payload").unwrap();
@@ -1549,7 +1561,7 @@ fn gc_stats_report_index_merges_apart_from_heap_merges() {
     engine
         .exec(None, &format!("INSERT INTO t VALUES {values}"))
         .unwrap();
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
     assert_eq!(
         engine.exec(None, "DELETE FROM t WHERE k < 10000").unwrap(),
         QueryResult::Affected(800)
@@ -1593,10 +1605,10 @@ fn drop_forgets_the_relation_gc_state() {
         .exec(None, "CREATE TABLE t (id INT8, payload TEXT)")
         .unwrap();
     engine.exec(None, "INSERT INTO t VALUES (1, 'x')").unwrap();
-    engine.create_index("t", "payload").unwrap();
+    engine.create_index(None, "t", "payload").unwrap();
     let entry = engine.describe_table("t").unwrap();
     engine.queue_gc("t").unwrap();
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     assert!(matches!(
         engine.queue_gc("t"),
         Err(EngineError::TableNotFound(_))
@@ -1614,6 +1626,7 @@ fn drop_forgets_the_relation_gc_state() {
     engine.gc_once().unwrap();
     assert!(engine.gc_failed_relations().is_empty());
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     assert!(matches!(
@@ -1675,6 +1688,7 @@ fn heap_generation_survives_reopen_and_tracks_structural_changes() {
     let reclaimed = engine.heap().relation_generation(oid);
     assert!(reclaimed > extended, "unlink/free must advance it");
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     assert_eq!(engine.heap().relation_generation(oid), reclaimed);
@@ -1823,6 +1837,7 @@ fn gc_heap_unlink_survives_a_crash_at_every_stop() {
                 if checkpoint {
                     engine.storage().trigger_checkpoint().unwrap();
                 }
+                engine.release_data_dir_lock_for_test();
                 std::mem::forget(engine);
                 (pages_before, generation_before)
             };
@@ -1906,6 +1921,7 @@ fn gc_heap_unlink_survives_a_crash_at_every_stop() {
                 "{label}: each released page costs exactly two advances"
             );
             engine.shutdown();
+            drop(engine);
 
             let engine = open(tmp.path(), 64, 1024 * 1024);
             assert_eq!(
@@ -1981,7 +1997,7 @@ fn gc_merges_keep_the_index_searchable_when_whole_internal_pages_drain() {
             .exec(None, &format!("INSERT INTO t VALUES {values}"))
             .unwrap();
     }
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
     for i in 25..100 {
         engine
             .exec(None, &format!("DELETE FROM t WHERE id = {i}"))
@@ -2042,6 +2058,7 @@ fn gc_merges_keep_the_index_searchable_when_whole_internal_pages_drain() {
     );
 
     engine.shutdown();
+    drop(engine);
     let engine = open(tmp.path(), 64, 1024 * 1024);
     engine.validate_index("t", "k").unwrap();
     for i in survivors {
@@ -2108,6 +2125,7 @@ fn drop_graph_frees_toast_pages() {
         "the new graph must draw its pages from the reclaimed ones"
     );
     engine.shutdown();
+    drop(engine);
 
     // Recovery rebuilds exactly the same freelist: no page lost, none twice.
     let engine = open(tmp.path(), 64, 1024 * 1024);
@@ -2164,6 +2182,7 @@ fn heap_generation_survives_a_checkpoint() {
     assert_eq!(engine.heap().relation_generation(oid), reclaimed);
     engine.checkpoint().unwrap();
     engine.shutdown();
+    drop(engine);
     let engine = open(tmp.path(), 64, 1024 * 1024);
     let redo_start = engine.storage().recovered_redo_start();
     assert!(
@@ -2216,8 +2235,8 @@ fn drop_table_frees_index_pages() {
             .exec(None, &format!("INSERT INTO t VALUES {values}"))
             .unwrap();
     }
-    engine.create_index("t", "payload").unwrap();
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "payload").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     let index_meta_pages: Vec<pg_storage::types::PageId> = engine
         .indexes()
         .iter()
@@ -2238,7 +2257,7 @@ fn drop_table_frees_index_pages() {
     );
 
     let before = freelist_len(&engine);
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     // Index pages belong to the index alone: the heap chain never contains
     // them, so each one being on the freelist proves the index was reclaimed.
     for page in &index_meta_pages {
@@ -2251,6 +2270,7 @@ fn drop_table_frees_index_pages() {
         "index pages must return to the allocator: {before} -> {freed}"
     );
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path(), 64, 1024 * 1024);
     assert!(freelist_len(&engine) >= freed);

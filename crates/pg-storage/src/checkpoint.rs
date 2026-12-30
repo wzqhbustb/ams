@@ -356,6 +356,21 @@ impl CheckpointCoordinator {
         Ok(())
     }
 
+    /// Persist only the allocator's OID high-water mark. Catalog compaction
+    /// uses this before dropping aborted OID evidence; unlike a full
+    /// checkpoint, it neither flushes dirty pages nor advances the redo LSN.
+    ///
+    /// It takes the same `checkpoint_lock` as a checkpoint, so it never
+    /// interleaves with one and writes a superblock whose other fields are
+    /// exactly those of the last completed checkpoint.
+    pub fn persist_next_oid(&self) -> Result<()> {
+        let _lock = self.checkpoint_lock.lock();
+        let next_oid = self.next_oid_source.lock().current();
+        let mut superblock = self.superblock.lock();
+        superblock.next_oid = next_oid;
+        superblock.write_metadata(&Superblock::path(&self.data_dir))
+    }
+
     /// Perform a checkpoint synchronously and return the `CheckpointBegin` LSN.
     ///
     /// The checkpoint is fuzzy: readers and writers on other pages proceed
@@ -375,8 +390,8 @@ impl CheckpointCoordinator {
     /// `reserve_lsn`, `set_checkpoint_lsn`, and `freelist.snapshot` are
     /// performed atomically under the `page_allocator` lock. This prevents a
     /// concurrent `free_page` from interleaving between the LSN reservation and
-    /// the snapshot: such an interleaving would place the freed page in both
-    /// the snapshot (in-memory push) and WAL replay (post-begin_lsn record),
+    /// the snapshot: such an interleaving would place the freed page in both the
+    /// snapshot (in-memory push) and WAL replay (post-begin_lsn record),
     /// producing a duplicate freelist entry on recovery.
     pub fn trigger_checkpoint(&self) -> Result<Lsn> {
         self.trigger_checkpoint_with_recycle_before(None)

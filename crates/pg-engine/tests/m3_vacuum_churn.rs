@@ -115,7 +115,7 @@ fn page_count(engine: &Engine) -> usize {
     engine.heap().relation_pages(&rel).unwrap().len()
 }
 
-fn allocated_pages(engine: &Engine) -> u64 {
+fn allocator_high_water(engine: &Engine) -> u64 {
     engine.storage().page_allocator().lock().next_page_id().0
 }
 
@@ -226,6 +226,7 @@ fn crash_in_window_1(engine: Engine) {
         }
     }
     engine.storage().wal_writer().flush().unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // kill -9: no HeapCleanup, no PageFree
 }
 
@@ -248,6 +249,7 @@ fn crash_with_inflight_inserts(engine: Engine, next_key: &mut i32, batch: i32) {
     }
     engine.storage().wal_writer().flush().unwrap();
     std::mem::forget(txn);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // kill -9 with the batch in flight
 }
 
@@ -257,7 +259,7 @@ fn run_churn(dir: &Path, rounds: u32) {
         let e = engine.as_ref().unwrap();
         e.exec(None, "CREATE TABLE t (k INT, v INT, pad TEXT)")
             .unwrap();
-        e.create_index("t", "k").unwrap();
+        e.create_index(None, "t", "k").unwrap();
     }
 
     let mut model: BTreeMap<i32, i32> = BTreeMap::new();
@@ -269,7 +271,7 @@ fn run_churn(dir: &Path, rounds: u32) {
         &mut next_key,
         LIVE_ROWS,
     );
-    let alloc_after_preload = allocated_pages(engine.as_ref().unwrap());
+    let alloc_after_preload = allocator_high_water(engine.as_ref().unwrap());
 
     // The two crash rounds (deterministically placed inside the run).
     let crash_window_round = rounds / 3;
@@ -307,7 +309,7 @@ fn run_churn(dir: &Path, rounds: u32) {
                 "all pre-crash deletes replayed"
             );
             pages_after_vacuum.push(page_count(e));
-            alloc_after_vacuum.push(allocated_pages(e));
+            alloc_after_vacuum.push(allocator_high_water(e));
             continue;
         }
         if round == crash_inflight_round {
@@ -318,16 +320,16 @@ fn run_churn(dir: &Path, rounds: u32) {
             // The losers are invisible; the committed model is intact.
             assert_eq!(&live_set(e), &model, "loser inserts leaked into the scan");
             let stats = e.vacuum("t").unwrap();
-            // The aborted inserts are collected (rule 1) and their dangling
-            // entries are the one thing phase ④ physically removes.
-            assert_eq!(
-                stats.index_entries_removed, BATCH as usize,
-                "vacuum must remove the {BATCH} dangling loser entries: {stats:?}"
+            // Phase E 7a: phase ④ removes the aborted inserts and any
+            // ordinary dead versions left by DML, so this is a lower bound.
+            assert!(
+                stats.index_entries_removed >= BATCH as usize,
+                "vacuum must remove at least the {BATCH} dangling loser entries: {stats:?}"
             );
             loser_entries_removed_total += stats.index_entries_removed;
             assert_eq!(reclaimable_now(e), 0);
             pages_after_vacuum.push(page_count(e));
-            alloc_after_vacuum.push(allocated_pages(e));
+            alloc_after_vacuum.push(allocator_high_water(e));
             continue;
         }
 
@@ -340,7 +342,7 @@ fn run_churn(dir: &Path, rounds: u32) {
                 "round {round}: reclaimable garbage survives vacuum"
             );
             pages_after_vacuum.push(page_count(e));
-            alloc_after_vacuum.push(allocated_pages(e));
+            alloc_after_vacuum.push(allocator_high_water(e));
         }
     }
 

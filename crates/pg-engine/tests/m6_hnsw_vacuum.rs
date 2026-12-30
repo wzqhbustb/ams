@@ -18,19 +18,22 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         },
         ColumnDef {
             name: "v".to_string(),
             col_type: ColumnType::vector(u32::from(DIM)).unwrap(),
+            ..Default::default()
         },
     ]
 }
 
 fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -44,7 +47,6 @@ fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
 }
 
 fn reopen(dir: &std::path::Path) -> Engine {
-    let _ = std::fs::remove_file(dir.join("lock"));
     Engine::open(dir, EngineConfig::new(dir)).unwrap()
 }
 
@@ -65,6 +67,7 @@ fn vacuum_tombstones_crash_residue_node_and_reclaims_orphan_entry() {
             .exec(Some(&txn), "INSERT INTO t VALUES (1, [1.0, 2.0, 3.0])")
             .unwrap();
         std::mem::forget(txn); // never committed, never aborted
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill: no checkpoint, no clean shutdown
     }
     let engine = reopen(&dir);
@@ -104,7 +107,7 @@ fn vacuum_never_tombstones_a_node_id_reused_by_a_live_version() {
     let tmp = TempDir::new().unwrap();
     let (engine, oid) = setup(tmp.path());
     // A secondary index on id forces the update non-HOT.
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     engine
         .exec(None, "INSERT INTO t VALUES (1, [1.0, 2.0, 3.0])")
         .unwrap();
@@ -239,6 +242,7 @@ fn hnsw_vacuum_redirects_in_edges_and_reports() {
     assert_eq!(second.redirect.edges_redirected, 0);
     assert_eq!(second.redirect.edges_dropped, 0);
     engine.shutdown();
+    drop(engine);
 }
 
 /// `hnsw_vacuum` on a table without an HNSW index fails loudly.
@@ -248,10 +252,12 @@ fn hnsw_vacuum_requires_an_hnsw_index() {
     let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
     engine
         .create_table(
+            None,
             "plain",
             &[ColumnDef {
                 name: "id".to_string(),
                 col_type: ColumnType::Int4,
+                ..Default::default()
             }],
         )
         .unwrap();

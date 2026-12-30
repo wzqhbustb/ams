@@ -82,14 +82,13 @@ impl StorageEngine {
     ///
     /// # Exclusive directory lock (M3 Stage E review F1)
     ///
-    /// Opening takes an exclusive lock on the data directory (a
-    /// `{data_dir}/lock` file, `create_new`) held until the engine value is
-    /// dropped; a second PROCESS opening the same directory fails with
-    /// [`StorageError::InvalidOperation`] ("already in use"). A stale lock
-    /// left by a crashed process must be removed by hand (the error says
-    /// so); a same-pid lock — the in-process `mem::forget` crash-test
-    /// idiom — is reclaimed automatically. See the `data_dir_lock` module
-    /// docs for the design and its limits.
+    /// Opening takes an exclusive kernel file lock on `{data_dir}/lock`, held
+    /// until the engine value is dropped. A second open of the same directory
+    /// in this or another process fails with [`StorageError::InvalidOperation`]
+    /// while a live handle holds the lock. The diagnostic `lock` file is never
+    /// deleted, including during normal `Drop`; crash recovery needs no
+    /// stale-file cleanup. See the `data_dir_lock` module docs for platform,
+    /// network-filesystem and stale-pid limitations.
     pub fn open(data_dir: impl AsRef<Path>, config: &StorageConfig) -> Result<Self> {
         Self::open_with_redo_handlers(data_dir, config, Vec::new(), Vec::new())
     }
@@ -836,6 +835,12 @@ impl StorageEngine {
         self.checkpoint.set_next_oid_source(source);
     }
 
+    /// Persist only the allocator's OID high-water mark, without flushing
+    /// dirty pages or advancing the redo LSN.
+    pub fn persist_next_oid(&self) -> Result<()> {
+        self.checkpoint.persist_next_oid()
+    }
+
     /// Manually trigger a checkpoint.
     pub fn trigger_checkpoint(&self) -> Result<Lsn> {
         self.checkpoint.trigger_checkpoint()
@@ -860,6 +865,20 @@ impl StorageEngine {
         self.checkpoint.shutdown();
         // WalWriter's Drop handles its own worker shutdown.
     }
+
+    /// Simulate process death in crash tests: release only the directory lock,
+    /// leaving buffers, registries and every other subsystem in their current,
+    /// un-cleaned state.
+    #[cfg(any(test, feature = "test-harness"))]
+    #[doc(hidden)]
+    pub fn release_data_dir_lock_for_test(&self) {
+        self._data_dir_lock.release();
+    }
+
+    /// No-op outside test builds.
+    #[cfg(not(any(test, feature = "test-harness")))]
+    #[doc(hidden)]
+    pub fn release_data_dir_lock_for_test(&self) {}
 }
 
 #[cfg(test)]
@@ -1017,6 +1036,7 @@ mod tests {
             // the OS reaps it. A more realistic crash is exercised by the
             // fork+kill integration tests in tests/crash_recovery.rs; this unit
             // test keeps the torn-page repair path fast and self-contained.
+            engine.release_data_dir_lock_for_test();
             mem::forget(engine);
             id
         };
@@ -1211,6 +1231,7 @@ mod tests {
             // Checkpoint recycles every segment before its begin_lsn.
             begin_lsn = engine.trigger_checkpoint().unwrap();
             engine.shutdown();
+            drop(engine);
         }
 
         // Segment 0 must be gone, or this test exercises nothing.
@@ -1260,6 +1281,7 @@ mod tests {
             }
             engine.trigger_checkpoint().unwrap();
             engine.shutdown();
+            drop(engine);
         }
 
         // Reopen and modify the on-disk page: with the seeded checkpoint_lsn
@@ -1396,6 +1418,7 @@ mod tests {
                 WalRecord::heap_insert(PageId(1), 0, vec![1, 2, 3, 4], TxnId(100)).unwrap();
             engine.wal_writer().append(record).unwrap();
             engine.wal_writer().flush().unwrap();
+            engine.release_data_dir_lock_for_test();
             std::mem::forget(engine);
         }
 

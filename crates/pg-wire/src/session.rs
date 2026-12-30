@@ -150,7 +150,7 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
 /// same maps as their named counterparts.
 pub struct Session {
     engine: Arc<Engine>,
-    txn: Option<TxnHandle>,
+    txn: Option<TxnHandle<'static>>,
     /// True while an extended-query series owns an implicit transaction that
     /// Sync must commit (success) or roll back (any earlier error).
     implicit_txn: bool,
@@ -403,7 +403,7 @@ impl Session {
         if self.txn.is_none() {
             self.txn = Some(
                 self.engine
-                    .begin_txn()
+                    .begin_txn_arc()
                     .map_err(|err| StatementError::engine(&err))?,
             );
             self.implicit_txn = true;
@@ -1119,7 +1119,7 @@ impl Session {
                         Ok(())
                     }
                 } else {
-                    match self.engine.begin_txn() {
+                    match self.engine.begin_txn_arc() {
                         Ok(handle) => {
                             self.txn = Some(handle);
                             self.explicit_txn = true;

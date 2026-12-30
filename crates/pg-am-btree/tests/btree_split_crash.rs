@@ -147,6 +147,7 @@ fn test_btree_split_crash_after_prepare() {
         let left = index.root_page();
         let st = index.split_prepare(left).unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9: Prepare durable, nothing else
         (index.meta_page(), n, st.left, st.right)
     };
@@ -180,6 +181,7 @@ fn test_btree_split_crash_after_prepare() {
         page_state(&engine, new_root),
     ];
 
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // crash again, mid/after recovery
 
     // Recovery 2: CLR replay is idempotent — same state.
@@ -217,6 +219,7 @@ fn test_btree_split_crash_after_copy() {
         let st = index.split_prepare(left).unwrap();
         index.split_copy(&st).unwrap();
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9: Prepare + Copy durable
         (index.meta_page(), n, st.left, st.right, st.copy_start_slot)
     };
@@ -232,6 +235,7 @@ fn test_btree_split_crash_after_copy() {
     assert_eq!(left_slots, copy_start_slot as usize);
     let (_, right_slots, _) = page_state(&engine, right);
     assert_eq!(right_slots, n as usize - copy_start_slot as usize);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // crash again
 
     // Recovery 2: CLR replay is idempotent — same state.
@@ -264,6 +268,7 @@ fn test_btree_split_crash_after_commit() {
         index.split_commit(&st, &mut Vec::new()).unwrap();
         assert_eq!(index.tree_level(), 1);
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9: the whole split is durable
         (index.meta_page(), n, st.left, st.right)
     };
@@ -286,6 +291,7 @@ fn test_btree_split_crash_after_commit() {
     // The root holds exactly two downlinks.
     let (_, root_slots, _) = page_state(&engine, index.root_page());
     assert_eq!(root_slots, 2);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine); // crash again
 
     // Recovery 2: idempotent re-replay of Prepare/Copy/Commit.
@@ -337,7 +343,7 @@ fn test_concurrent_split_delete_crash_recovers_deletions() {
     }
     /// The deleter removes even race keys; odd ones survive.
     fn deleted(i: u64) -> bool {
-        i % 2 == 0
+        i.is_multiple_of(2)
     }
 
     const SEED: u64 = 120; // pre-existing keys (untouched by the race)
@@ -434,6 +440,7 @@ fn test_concurrent_split_delete_crash_recovers_deletions() {
         }
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9
         meta_page
     };
@@ -531,6 +538,7 @@ fn test_root_split_on_recycled_page_crash_recovers() {
             "the new root must be the recycled page (freelist is LIFO)"
         );
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9
         (index.meta_page(), n, freed[0])
     };
@@ -671,6 +679,7 @@ fn test_recycled_split_right_page_torn_write_recovers() {
             .lock()
             .data_file_path()
             .to_path_buf();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9
         (
             index.meta_page(),
@@ -872,6 +881,7 @@ fn test_btree_split_commit_fpi_precedes_commit_record() {
             "no left-page FPI may land after its split Commit (pre-fix bug shape)"
         );
 
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9
         (index.meta_page(), n, l0, l1, root)
     };
@@ -1042,6 +1052,7 @@ fn test_third_party_write_on_committing_leaf_escalates_without_fpi() {
     // Crash + recover: the tree converges (every key except the deleted
     // (key(0), tid(0)) pair, plus the duplicate (key(0), tid(900000))).
     let meta_page = index.meta_page();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let (_engine, index) = recover(tmp.path(), &config, meta_page);
     index
@@ -1143,6 +1154,7 @@ fn test_btree_split_commit_guarded_fpi_precedes_commit_record() {
 
     // Crash + recover: converges, validates, no resurrected flag.
     let meta_page = index.meta_page();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let (engine, index) = recover(tmp.path(), &config, meta_page);
     index
@@ -1213,6 +1225,7 @@ fn test_btree_split_commit_guarded_root_branch_new_root_fpi_order() {
     // Crash + recover: the promoted tree must converge — every key
     // reachable, the right twin linked from the new root.
     let meta_page = index.meta_page();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let (engine, index) = recover(tmp.path(), &config, meta_page);
     assert_eq!(index.tree_level(), 1);
@@ -1317,6 +1330,7 @@ fn split_copy_redo_right_page_regressed_by_stale_fpi() {
         r0 = r0_local;
         r1 = r1_local;
         p = p_local;
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // kill -9: no checkpoint after the split
     }
 
@@ -1334,6 +1348,7 @@ fn split_copy_redo_right_page_regressed_by_stale_fpi() {
 
     // Crash again after recovery and replay the same stream a second time:
     // the reload branch is idempotent (P's disk image is still post-copy).
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let (engine, index) = recover(tmp.path(), &config, meta_page);
     assert_all_keys(&index, n);

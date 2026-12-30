@@ -170,11 +170,11 @@ fn graph_dml_and_reopen_preserve_items_indexes_and_sequence() {
     ));
     let internal_table = graph_table(&engine);
     assert!(matches!(
-        engine.create_index(&internal_table, "id"),
+        engine.create_index(None, &internal_table, "id"),
         Err(EngineError::Unsupported(_))
     ));
     assert!(matches!(
-        engine.drop_table(&internal_table),
+        engine.drop_table(None, &internal_table),
         Err(EngineError::Unsupported(_))
     ));
     assert_eq!(
@@ -263,6 +263,7 @@ fn graph_dml_and_reopen_preserve_items_indexes_and_sequence() {
     }));
     validate_graph_indexes(&engine);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(graph_rows(&engine).len(), 2);
@@ -329,6 +330,7 @@ fn graph_transactions_toast_vacuum_and_abort_are_consistent() {
         .any(|(_, values)| values[4] == Some(pg_engine::Datum::Jsonb(large.clone()))));
     validate_graph_indexes(&engine);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert!(graph_rows(&engine)
@@ -351,6 +353,7 @@ fn graph_create_commit_failure_allows_retry_and_cleans_orphan_metadata() {
     let metadata_path = GraphStore::metadata_path(tmp.path(), graph_oid);
     assert!(metadata_path.exists());
     engine.shutdown();
+    drop(engine);
 
     let orphan_oid = Oid(900_001);
     let orphan_metadata =
@@ -509,7 +512,6 @@ fn graph_loser_delete_is_compensated_after_process_crash() {
         tmp.path(),
     );
     assert!(!status.success());
-    let _ = std::fs::remove_file(tmp.path().join("lock"));
     let engine = open(tmp.path());
     let (edge_tid, _) = graph_rows(&engine)
         .into_iter()
@@ -521,6 +523,7 @@ fn graph_loser_delete_is_compensated_after_process_crash() {
     }
     validate_graph_indexes(&engine);
     engine.shutdown();
+    drop(engine);
 
     // A second recovery is a no-op, not a duplicate insertion.
     let engine = open(tmp.path());
@@ -558,7 +561,6 @@ fn graph_vacuum_crash_after_index_cleanup_converges() {
         tmp.path(),
     );
     assert!(!status.success());
-    let _ = std::fs::remove_file(tmp.path().join("lock"));
     let engine = open(tmp.path());
     let table = graph_table(&engine);
     engine.vacuum(&table).unwrap();
@@ -587,6 +589,7 @@ fn graph_fixture(data_dir: &Path) -> GraphMetadata {
         .metadata()
         .clone();
     engine.shutdown();
+    drop(engine);
     metadata
 }
 
@@ -648,6 +651,7 @@ fn graph_missing_index_is_corrupted() {
     engine.exec(None, "CREATE GRAPH memory").unwrap();
     delete_pg_index_entry(&engine, engine.indexes()[0].index_oid);
     engine.shutdown();
+    drop(engine);
     assert_reopen_corrupted(tmp.path());
 }
 
@@ -725,6 +729,7 @@ fn graph_missing_side_file_and_all_indexes_is_corrupted() {
     }
     std::fs::remove_file(GraphStore::metadata_path(tmp.path(), graph_oid)).unwrap();
     engine.shutdown();
+    drop(engine);
     assert_reopen_corrupted(tmp.path());
 }
 
@@ -785,7 +790,7 @@ fn graph_cold_update_keeps_node_visible_to_concurrent_writer() {
     let second_engine = Arc::clone(&engine);
     let second_barrier = Arc::clone(&barrier);
     let second_thread = std::thread::spawn(move || {
-        let second = second_engine.begin_txn().unwrap();
+        let second = second_engine.begin_txn_arc().unwrap();
         second_barrier.wait();
         let result = second_engine.exec(
             Some(&second),
@@ -835,7 +840,7 @@ fn graph_uncommitted_delete_keeps_edge_visible_to_concurrent_delete() {
     let second_engine = Arc::clone(&engine);
     let second_barrier = Arc::clone(&barrier);
     let second_thread = std::thread::spawn(move || {
-        let second = second_engine.begin_txn().unwrap();
+        let second = second_engine.begin_txn_arc().unwrap();
         second_barrier.wait();
         let result = second_engine.exec(Some(&second), "GRAPH DELETE EDGE memory 1");
         (second, result)
@@ -1079,7 +1084,7 @@ fn drop_graph_forgets_gc_and_removes_all_lifecycle_state() {
         );
     }
     engine
-        .create_sequence(&format!("__graph_{oid}_edges"))
+        .create_sequence(None, &format!("__graph_{oid}_edges"))
         .unwrap();
 
     assert!(matches!(
@@ -1098,6 +1103,7 @@ fn drop_graph_forgets_gc_and_removes_all_lifecycle_state() {
     assert!(engine.gc_is_idle());
 
     engine.shutdown();
+    drop(engine);
     let engine = open(tmp.path());
     assert!(matches!(
         engine.graph_entry("memory"),
@@ -1165,6 +1171,7 @@ fn graph_edge_ids_are_reserved_in_batches_and_never_reissued_after_crash() {
 
     // Do not shut down: reopen must recover the durable reservation (64), not
     // merely the last issued edge ID (3), and must therefore continue at 65.
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
     let engine = open(tmp.path());
     engine
@@ -1204,6 +1211,7 @@ fn graph_edge_sequence_reservation_clamps_at_int64_max() {
         .wal_writer()
         .flush_to(pg_storage::types::Lsn(lsn.0 + record_len))
         .unwrap();
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 
     let engine = open(tmp.path());

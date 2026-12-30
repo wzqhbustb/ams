@@ -84,21 +84,24 @@ fn setup() -> Fixture {
     let engine = Arc::new(Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap());
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "name".to_string(),
                     col_type: ColumnType::Text,
+                    ..Default::default()
                 },
             ],
         )
         .unwrap();
     // The indexed column: every timed insert maintains the B+Tree too.
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     Fixture { _tmp: tmp, engine }
 }
 

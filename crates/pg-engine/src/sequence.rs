@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use pg_am_heap::tuple::ColumnType;
-use pg_catalog::builtin_types::{INT4_OID, INT8_OID, TEXT_OID};
+use pg_catalog::builtin_types::{BYTEA_OID, INT4_OID, INT8_OID, TEXT_OID};
 use pg_catalog::system_tables::{SysColumn, SystemTableDef, HEAP_AM_OID};
 use pg_catalog::{TableOid, TypeOid};
 use pg_storage::error::Result as StorageResult;
 use pg_storage::recovery::{RedoContext, RedoHandler};
 use pg_storage::types::Oid;
 use pg_storage::wal::record::{SequenceAdvanceRecord, WalRecord, WalRecordType};
+
+use crate::error::{EngineError, Result};
 
 #[doc(hidden)]
 pub mod test_hooks {
@@ -75,10 +77,14 @@ const SEQUENCE_COLUMNS: [SysColumn; 3] = [
     col("name", TEXT_OID, ColumnType::Text, -1),
     col("high_water", INT8_OID, ColumnType::Int8, 8),
 ];
-const ATTRDEFAULT_COLUMNS: [SysColumn; 3] = [
+pub(crate) const DEFAULT_KIND_SEQUENCE: i32 = 1;
+pub(crate) const DEFAULT_KIND_CONSTANT: i32 = 2;
+
+const ATTRDEFAULT_COLUMNS: [SysColumn; 4] = [
     col("rel_oid", INT8_OID, ColumnType::Int8, 8),
     col("attnum", INT4_OID, ColumnType::Int4, 4),
-    col("sequence_oid", INT8_OID, ColumnType::Int8, 8),
+    col("default_kind", INT4_OID, ColumnType::Int4, 4),
+    col("payload", BYTEA_OID, ColumnType::Bytea, -1),
 ];
 
 pub(crate) fn sequences_table(first_page: pg_storage::types::PageId) -> SystemTableDef {
@@ -96,6 +102,124 @@ pub(crate) fn attrdefaults_table(first_page: pg_storage::types::PageId) -> Syste
         name: PG_RUST_ATTRDEFAULTS_NAME,
         first_page,
         columns: &ATTRDEFAULT_COLUMNS,
+    }
+}
+
+pub(crate) fn sequence_oid_payload(oid: Oid) -> Vec<u8> {
+    (oid.0 as i64).to_le_bytes().to_vec()
+}
+
+pub(crate) fn decode_sequence_oid_payload(payload: &[u8]) -> Result<Oid> {
+    let bytes: [u8; 8] = payload.try_into().map_err(|_| {
+        EngineError::Corrupted(format!(
+            "sequence default payload must be 8 bytes, got {}",
+            payload.len()
+        ))
+    })?;
+    let raw = i64::from_le_bytes(bytes);
+    let raw = u64::try_from(raw)
+        .map_err(|_| EngineError::Corrupted(format!("negative default sequence OID {raw}")))?;
+    Ok(Oid(raw))
+}
+
+/// Encode one constant default using its column's inline scalar representation.
+pub(crate) fn encode_default_payload(
+    col_type: ColumnType,
+    datum: &pg_am_heap::Datum,
+) -> Result<Vec<u8>> {
+    use pg_am_heap::Datum;
+
+    let mismatch = || {
+        EngineError::InvalidArgument(format!(
+            "default {datum:?} is not compatible with column type {col_type:?}"
+        ))
+    };
+    match (col_type, datum) {
+        (ColumnType::Int4, Datum::Int4(value)) => Ok(value.to_le_bytes().to_vec()),
+        (ColumnType::Int8, Datum::Int8(value)) => Ok(value.to_le_bytes().to_vec()),
+        (ColumnType::Float4, Datum::Float4(value)) => Ok(value.to_le_bytes().to_vec()),
+        (ColumnType::Float8, Datum::Float8(value)) => Ok(value.to_le_bytes().to_vec()),
+        (ColumnType::Bool, Datum::Bool(value)) => Ok(vec![u8::from(*value)]),
+        (ColumnType::Timestamptz, Datum::Timestamptz(value)) => Ok(value.to_le_bytes().to_vec()),
+        (ColumnType::Text, Datum::Text(value)) => Ok(value.as_bytes().to_vec()),
+        (ColumnType::Bytea, Datum::Bytea(value)) => Ok(value.clone()),
+        (ColumnType::Jsonb, Datum::Jsonb(value)) => {
+            let normalized = serde_json::from_str::<serde_json::Value>(value).map_err(|error| {
+                EngineError::InvalidArgument(format!("invalid JSONB default: {error}"))
+            })?;
+            Ok(normalized.to_string().into_bytes())
+        }
+        (ColumnType::Vector(dim), Datum::Vector(values)) if values.len() == dim as usize => {
+            let mut payload = Vec::with_capacity(values.len() * 4);
+            for value in values {
+                payload.extend_from_slice(&value.to_le_bytes());
+            }
+            Ok(payload)
+        }
+        _ => Err(mismatch()),
+    }
+}
+
+/// Decode a constant default using the owning attribute's type.
+pub(crate) fn decode_default_payload(
+    col_type: ColumnType,
+    payload: &[u8],
+) -> Result<pg_am_heap::Datum> {
+    use pg_am_heap::Datum;
+
+    fn fixed<const N: usize>(payload: &[u8], col_type: ColumnType) -> Result<[u8; N]> {
+        payload.try_into().map_err(|_| {
+            EngineError::Corrupted(format!(
+                "{col_type:?} default payload must be {N} bytes, got {}",
+                payload.len()
+            ))
+        })
+    }
+
+    match col_type {
+        ColumnType::Int4 => Ok(Datum::Int4(i32::from_le_bytes(fixed(payload, col_type)?))),
+        ColumnType::Int8 => Ok(Datum::Int8(i64::from_le_bytes(fixed(payload, col_type)?))),
+        ColumnType::Float4 => Ok(Datum::Float4(f32::from_le_bytes(fixed(payload, col_type)?))),
+        ColumnType::Float8 => Ok(Datum::Float8(f64::from_le_bytes(fixed(payload, col_type)?))),
+        ColumnType::Bool => match fixed::<1>(payload, col_type)?[0] {
+            0 => Ok(Datum::Bool(false)),
+            1 => Ok(Datum::Bool(true)),
+            value => Err(EngineError::Corrupted(format!(
+                "invalid BOOLEAN default payload byte {value}"
+            ))),
+        },
+        ColumnType::Timestamptz => Ok(Datum::Timestamptz(i64::from_le_bytes(fixed(
+            payload, col_type,
+        )?))),
+        ColumnType::Text => Ok(Datum::Text(String::from_utf8(payload.to_vec()).map_err(
+            |_| EngineError::Corrupted("TEXT default payload is not UTF-8".to_string()),
+        )?)),
+        ColumnType::Bytea => Ok(Datum::Bytea(payload.to_vec())),
+        ColumnType::Jsonb => {
+            let text = std::str::from_utf8(payload).map_err(|_| {
+                EngineError::Corrupted("JSONB default payload is not UTF-8".to_string())
+            })?;
+            let value = serde_json::from_str::<serde_json::Value>(text).map_err(|error| {
+                EngineError::Corrupted(format!("invalid JSONB default payload: {error}"))
+            })?;
+            Ok(Datum::Jsonb(value.to_string()))
+        }
+        ColumnType::Vector(dim) => {
+            if payload.len() != dim as usize * 4 {
+                return Err(EngineError::Corrupted(format!(
+                    "VECTOR({dim}) default payload has {} bytes",
+                    payload.len()
+                )));
+            }
+            let values = payload
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("four-byte chunk")))
+                .collect();
+            Ok(Datum::Vector(values))
+        }
+        ColumnType::Uuid => Err(EngineError::Unsupported(
+            "UUID constant defaults are not supported".to_string(),
+        )),
     }
 }
 

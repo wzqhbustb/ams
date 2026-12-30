@@ -20,7 +20,7 @@ bench = false
 # a compile-time no-op barrier. Integration tests (tests/) link the crate
 # WITH this feature via the dev-dependency self-reference below; pg-engine's
 # crash tests enable it through their own dev-dependency.
-test-harness = []
+test-harness = ["pg-storage/test-harness"]
 
 # M6 Stage B loom model (hnsw_loom.rs): swap the sync primitives for loom's
 # instrumented ones (pg-storage/loom sets --cfg loom for pg-storage; the

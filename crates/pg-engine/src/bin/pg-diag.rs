@@ -22,9 +22,9 @@
 //! process cannot see a running server's live transactions or lock waits.
 //! Pointing it at a data directory a live server has open fails cleanly
 //! with "data directory already in use" — the storage engine takes an
-//! exclusive `lock` file at open (M3 Stage E review F1; a stale lock left
-//! by a crashed process must be removed by hand, which the error message
-//! states). Live cross-process diagnostics is Phase 4a, exposing the same
+//! exclusive kernel file lock at open; the kernel releases it when the holder
+//! exits, so crash recovery needs no lock-file cleanup. Live cross-process
+//! diagnostics is Phase 4a, exposing the same
 //! §6.2 surface through pg-wire (coding-plan "遗留与归队", S1).
 //!
 //! Note: opening a directory whose previous engine did NOT shut down

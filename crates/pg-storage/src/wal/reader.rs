@@ -39,12 +39,12 @@ impl WalReader {
     /// middle of a record, decoding will fail. The caller is responsible for
     /// ensuring that the corresponding segment file exists.
     pub fn open_at(wal_dir: impl AsRef<Path>, segment_size: u64, start_lsn: Lsn) -> Result<Self> {
-        if !start_lsn.is_valid() || start_lsn.0 % LSN_ALIGNMENT != 0 {
+        if !start_lsn.is_valid() || !start_lsn.0.is_multiple_of(LSN_ALIGNMENT) {
             return Err(StorageError::InvalidConfig(format!(
                 "invalid WAL start LSN {start_lsn}"
             )));
         }
-        if segment_size == 0 || segment_size % LSN_ALIGNMENT != 0 {
+        if segment_size == 0 || !segment_size.is_multiple_of(LSN_ALIGNMENT) {
             return Err(StorageError::InvalidConfig(format!(
                 "invalid WAL segment size {segment_size}"
             )));

@@ -25,7 +25,7 @@
 use pg_am_heap::ColumnType;
 use pg_storage::types::{Oid, PageId};
 
-use crate::builtin_types::{INT4_OID, INT8_OID, TEXT_OID};
+use crate::builtin_types::{BYTEA_OID, INT4_OID, INT8_OID, TEXT_OID};
 use crate::TableOid;
 
 /// `pg_class` OID (PostgreSQL conventional value).
@@ -194,6 +194,13 @@ const PG_ATTRIBUTE_COLUMNS: &[SysColumn] = &[
         len: 4,
         not_null: true,
     },
+    SysColumn {
+        name: "attmissingval",
+        type_oid: BYTEA_OID,
+        column_type: ColumnType::Bytea,
+        len: -1,
+        not_null: false,
+    },
 ];
 
 const PG_TYPE_COLUMNS: &[SysColumn] = &[
@@ -276,6 +283,13 @@ const PG_INDEX_COLUMNS: &[SysColumn] = &[
         type_oid: INT4_OID,
         column_type: ColumnType::Int4,
         len: 4,
+        not_null: true,
+    },
+    SysColumn {
+        name: "indkey",
+        type_oid: BYTEA_OID,
+        column_type: ColumnType::Bytea,
+        len: -1,
         not_null: true,
     },
 ];
@@ -461,16 +475,15 @@ mod tests {
     #[test]
     fn expected_schemas() {
         assert_eq!(PG_CLASS.columns.len(), 6);
-        assert_eq!(PG_ATTRIBUTE.columns.len(), 7);
+        assert_eq!(PG_ATTRIBUTE.columns.len(), 8);
         assert_eq!(PG_TYPE.columns.len(), 3);
         assert_eq!(PG_AM.columns.len(), 2);
-        assert_eq!(PG_INDEX.columns.len(), 5);
+        assert_eq!(PG_INDEX.columns.len(), 6);
         assert_eq!(PG_RELPAGES.columns.len(), 4);
         // Type OIDs actually used by the system columns.
-        for oid in [INT8_OID, TEXT_OID, INT4_OID] {
+        for oid in [INT8_OID, TEXT_OID, INT4_OID, BYTEA_OID] {
             assert!(referenced_type_oids().contains(&oid));
         }
-        assert!(!referenced_type_oids().contains(&BYTEA_OID));
         assert!(!referenced_type_oids().contains(&TIMESTAMPTZ_OID));
         assert!(!referenced_type_oids().contains(&UUID_OID));
     }

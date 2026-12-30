@@ -39,6 +39,7 @@ fn clog_is_rebuilt_from_wal_after_restart() {
             }
         }
         engine.shutdown();
+        drop(engine);
     }
 
     // --- Session 2: reopen with txn redo handlers + a FRESH empty CLOG. ---
@@ -126,6 +127,7 @@ fn clog_is_rebuilt_from_wal_after_crash() {
         in_progress.push(mgr.begin_txn());
 
         // "Crash": no shutdown, no Drop, no final flush.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 

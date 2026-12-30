@@ -86,7 +86,7 @@ fn sql_ann_old_snapshot_survives_delete_and_vacuum() {
 fn sql_ann_non_hot_update_serves_old_and_new_snapshots() {
     let (_tmp, engine) = setup();
     // A second index forces the non-vector key update down the non-HOT path.
-    engine.create_index("t", "id").unwrap();
+    engine.create_index(None, "t", "id").unwrap();
     insert(&engine, 1, "[1,0]");
     insert(&engine, 2, "[0,1]");
     let reader = engine.begin_txn().unwrap();

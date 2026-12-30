@@ -226,6 +226,7 @@ fn heap_crash_recovery_after_update() {
         .unwrap();
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (first_page, new_tid)
     };
@@ -280,6 +281,7 @@ fn heap_crash_recovery() {
             .unwrap();
         }
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // simulate kill -9: no graceful shutdown
         first_page
     };
@@ -398,6 +400,7 @@ fn heap_cross_page_update_crash_recovery() {
         assert_eq!(updated.0, new_tid);
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // simulate kill -9
         (first_page, new_tid)
     };
@@ -477,6 +480,7 @@ fn rejected_delete_leaves_no_poison_wal_record() {
         assert!(err.is_err(), "delete of an illegal TID must be rejected");
 
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // simulate kill -9
         first_page
     };
@@ -737,6 +741,7 @@ fn multi_page_crash_recovery() {
             insert_one(&heap, first_page, &snap, &tuple);
         }
         engine.wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine); // simulate kill -9: no checkpoint, no shutdown
         first_page
     };

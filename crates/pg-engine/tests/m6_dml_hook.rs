@@ -9,6 +9,7 @@ use pg_am_hnsw::graph::NeighborSelection;
 use pg_am_hnsw::{ExpectedParams, HnswParams, Metric};
 use pg_engine::{ColumnDef, Engine, EngineConfig, Value};
 use pg_storage::types::Tid;
+use pg_txn::Snapshot;
 use tempfile::TempDir;
 
 const DIM: u16 = 3;
@@ -18,19 +19,22 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         },
         ColumnDef {
             name: "v".to_string(),
             col_type: ColumnType::vector(DIM as u32).unwrap(),
+            ..Default::default()
         },
     ]
 }
 
 fn setup(dir: &std::path::Path) -> (Engine, pg_storage::types::Oid) {
     let engine = Engine::open(dir, EngineConfig::new(dir)).unwrap();
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -122,6 +126,7 @@ fn hook_works_after_engine_reopen() {
         let (engine, oid) = setup(&dir);
         insert(&engine, 1, Some(vec![1.0, 1.0, 1.0]));
         engine.shutdown();
+        drop(engine);
         oid
     };
     // Reopen: the hook's lazy-open path (self-evidencing params) must work.
@@ -280,15 +285,16 @@ fn insert_commit_keeps_the_node_live() {
 // Review P2/P3 follow-ups
 // ---------------------------------------------------------------------
 
-/// P2-1: index creation on a NON-empty table is loudly refused (no
-/// backfill in M6 — no pre-existing row may silently escape the graph).
+/// Phase E Stage 4: index creation backfills a NON-empty table so no
+/// pre-existing row silently escapes the graph.
 #[test]
-fn create_index_on_nonempty_table_refused() {
+fn create_index_on_nonempty_table_backfills() {
     let tmp = TempDir::new().unwrap();
     let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     insert(&engine, 1, Some(vec![1.0, 2.0, 3.0]));
     let r = engine.create_hnsw_index_on(
+        None,
         "t",
         "v",
         HnswParams::default(),
@@ -297,9 +303,16 @@ fn create_index_on_nonempty_table_refused() {
         NeighborSelection::Heuristic,
         0x5EED,
     );
-    assert!(r.is_err(), "non-empty table must refuse index creation");
-    assert!(r.unwrap_err().to_string().contains("not empty"));
+    r.unwrap();
+    assert_eq!(
+        engine
+            .hnsw_search_visible("t", &[1.0, 2.0, 3.0], 1, Some(64), &Snapshot::everything())
+            .unwrap()
+            .len(),
+        1
+    );
     engine.shutdown();
+    drop(engine);
 }
 
 /// P2-2: a second HNSW index on the same table is refused (one trailing
@@ -313,21 +326,25 @@ fn second_hnsw_index_on_same_table_refused() {
     // column, so only the table-level arm can fire.
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::vector(DIM as u32).unwrap(),
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "w".to_string(),
                     col_type: ColumnType::vector(DIM as u32).unwrap(),
+                    ..Default::default()
                 },
             ],
         )
         .unwrap();
     engine
         .create_hnsw_index_on(
+            None,
             "t",
             "v",
             HnswParams::default(),
@@ -338,6 +355,7 @@ fn second_hnsw_index_on_same_table_refused() {
         )
         .unwrap();
     let r = engine.create_hnsw_index_on(
+        None,
         "t",
         "w",
         HnswParams::default(),

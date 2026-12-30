@@ -80,6 +80,7 @@ fn sql_hnsw_ddl_rejects_duplicate_names_across_tables_and_reopen() {
         .unwrap_err();
     assert!(matches!(err, EngineError::IndexExists(name) if name == "shared_name"));
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     let err = engine
@@ -93,7 +94,7 @@ fn sql_hnsw_ddl_rejects_duplicate_names_across_tables_and_reopen() {
 }
 
 #[test]
-fn sql_hnsw_ddl_preserves_m6_creation_guards() {
+fn sql_hnsw_ddl_preserves_creation_guards_and_backfills() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
     create_vector_table(&engine, "t");
@@ -116,14 +117,25 @@ fn sql_hnsw_ddl_preserves_m6_creation_guards() {
     engine
         .exec(None, "INSERT INTO nonempty VALUES (1, [1,2])")
         .unwrap();
-    let err = engine
+    engine
         .exec(
             None,
             "CREATE INDEX nonempty_idx ON nonempty USING hnsw (v vector_l2_ops)",
         )
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("is not empty"), "{err}");
+        .unwrap();
+    assert_eq!(
+        engine
+            .hnsw_search_visible(
+                "nonempty",
+                &[1.0, 2.0],
+                1,
+                Some(64),
+                &Snapshot::everything(),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
 
     engine.exec(None, "CREATE TABLE scalars (v INT4)").unwrap();
     let err = engine
@@ -141,7 +153,7 @@ fn sql_hnsw_ddl_preserves_m6_creation_guards() {
     ] {
         assert!(engine.exec(None, sql).is_err(), "must reject {sql}");
     }
-    assert_eq!(engine.indexes().len(), 1);
+    assert_eq!(engine.indexes().len(), 2);
     engine.shutdown();
 }
 
@@ -204,7 +216,7 @@ fn relation_names_are_unique_across_tables_indexes_and_system_relations() {
 
     // Drop markers are not live relations and must not block reuse.
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
-    engine.drop_table("d").unwrap();
+    engine.drop_table(None, "d").unwrap();
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
 }
@@ -238,17 +250,20 @@ fn dropped_table_names_can_be_reused_after_reopen() {
     let engine = open(tmp.path());
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
+    drop(engine);
 
     // The open-time catalog still contains the pre-DROP version. Name
     // validation must trust the fresh MVCC read for user relations.
     let engine = open(tmp.path());
-    engine.drop_table("d").unwrap();
+    engine.drop_table(None, "d").unwrap();
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
-    engine.drop_table("d").unwrap();
+    engine.drop_table(None, "d").unwrap();
     engine.shutdown();
+    drop(engine);
     let engine = open(tmp.path());
     engine.exec(None, "CREATE TABLE d (id INT4)").unwrap();
     engine.shutdown();
@@ -265,8 +280,9 @@ fn dropped_table_frees_hnsw_index_name_for_reuse_and_reopen() {
             "CREATE INDEX ann_idx ON t USING hnsw (v vector_l2_ops)",
         )
         .unwrap();
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     create_vector_table(&engine, "t");
@@ -276,8 +292,9 @@ fn dropped_table_frees_hnsw_index_name_for_reuse_and_reopen() {
             "CREATE INDEX ann_idx ON t USING hnsw (v vector_l2_ops)",
         )
         .unwrap();
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     create_vector_table(&engine, "t");

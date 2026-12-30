@@ -5,8 +5,8 @@
 //! - **Page format** ([`page`]): reuses the heap slotted page; the 16-byte
 //!   special space holds the `btpo_prev`/`btpo_next` sibling pointers and
 //!   `pd_flags` bits 8..11 / 12..15 carry `btpo_level` / `btpo_flags` (§13.1).
-//! - **Order-preserving keys** ([`key`]): single-column keys of type
-//!   `Int4`/`Int8`/`Text`/`Bytea`, encoded so byte order equals native order.
+//! - **Order-preserving keys** ([`key`]): scalar and composite keys, encoded
+//!   so byte order equals column-by-column native order.
 //! - **Concurrent Blink core** ([`index`], Stage Q): [`BTreeIndex`] with
 //!   latch-coupled point lookup / range scan, optimistic leaf writes, and
 //!   pessimistic full-path write descents for splits (§13.2). Blink-style
@@ -42,8 +42,8 @@ pub use am::BTreeAM;
 pub use error::{BTreeError, Result};
 pub use index::{BTreeIndex, DeleteHint, SplitState};
 pub use key::{
-    decode_i32, decode_i64, decode_key, encode_i32, encode_i64, encode_key, is_supported_key_type,
-    MAX_INDEX_KEY_BYTES,
+    decode_f32, decode_f64, decode_i32, decode_i64, decode_key, encode_composite_key, encode_f32,
+    encode_f64, encode_i32, encode_i64, encode_key, is_supported_key_type, MAX_INDEX_KEY_BYTES,
 };
 pub use redo::btree_redo_handlers;
 pub use undo::BTreeUndoHandler;

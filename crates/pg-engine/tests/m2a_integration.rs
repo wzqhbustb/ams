@@ -19,10 +19,12 @@ fn schema() -> Vec<ColumnDef> {
         ColumnDef {
             name: "id".to_string(),
             col_type: ColumnType::Int4,
+            ..Default::default()
         },
         ColumnDef {
             name: "name".to_string(),
             col_type: ColumnType::Text,
+            ..Default::default()
         },
     ]
 }
@@ -50,7 +52,7 @@ fn create_insert_scan_update_delete_drop_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
 
-    let oid = engine.create_table("t", &schema()).unwrap();
+    let oid = engine.create_table(None, "t", &schema()).unwrap();
     assert!(oid.0 >= pg_engine::Oid::FIRST_USER.0);
 
     let tid_a = engine.insert("t", &row(1, "alice")).unwrap();
@@ -97,7 +99,7 @@ fn create_insert_scan_update_delete_drop_roundtrip() {
     assert_eq!(rows[0].0, tid_b2);
 
     // Drop removes the table from the registry.
-    engine.drop_table("t").unwrap();
+    engine.drop_table(None, "t").unwrap();
     assert!(matches!(
         engine.scan("t", None),
         Err(EngineError::TableNotFound(_))
@@ -112,8 +114,8 @@ fn reopen_persists_tables_and_rows() {
 
     {
         let engine = open(tmp.path());
-        engine.create_table("a", &schema()).unwrap();
-        engine.create_table("b", &schema()).unwrap();
+        engine.create_table(None, "a", &schema()).unwrap();
+        engine.create_table(None, "b", &schema()).unwrap();
         for i in 0..50 {
             engine.insert("a", &row(i, &format!("a-{i}"))).unwrap();
         }
@@ -156,7 +158,7 @@ fn reopen_persists_tables_and_rows() {
 fn abort_invisible() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
 
     let entry = engine.describe_table("t").unwrap();
     let col_types = [ColumnType::Int4, ColumnType::Text];
@@ -232,7 +234,7 @@ fn crash_consistency_multi_page() {
 
     {
         let engine = Arc::new(open(tmp.path()));
-        engine.create_table("t", &schema()).unwrap();
+        engine.create_table(None, "t", &schema()).unwrap();
         std::thread::scope(|s| {
             for t in 0..LOAD_THREADS {
                 let engine = Arc::clone(&engine);
@@ -248,6 +250,7 @@ fn crash_consistency_multi_page() {
             }
         });
         // kill -9: no checkpoint, no shutdown, no Drop.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -274,14 +277,14 @@ fn duplicate_create_and_missing_drop_errors() {
     let tmp = TempDir::new().unwrap();
     let engine = open(tmp.path());
 
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
     assert!(matches!(
-        engine.create_table("t", &schema()),
+        engine.create_table(None, "t", &schema()),
         Err(EngineError::TableExists(name)) if name == "t"
     ));
 
     assert!(matches!(
-        engine.drop_table("nope"),
+        engine.drop_table(None, "nope"),
         Err(EngineError::TableNotFound(name)) if name == "nope"
     ));
     assert!(matches!(
@@ -301,8 +304,8 @@ fn duplicate_create_and_missing_drop_errors() {
 
     // Drop + recreate under the same name works (fresh OID, fresh chain).
     engine.insert("t", &row(1, "old")).unwrap();
-    engine.drop_table("t").unwrap();
-    let oid = engine.create_table("t", &schema()).unwrap();
+    engine.drop_table(None, "t").unwrap();
+    let oid = engine.create_table(None, "t", &schema()).unwrap();
     assert!(engine.scan("t", None).unwrap().is_empty());
     engine.insert("t", &row(2, "new")).unwrap();
     assert_eq!(engine.scan("t", None).unwrap().len(), 1);
@@ -328,7 +331,7 @@ fn clog_survives_checkpoint_and_crash() {
 
     {
         let engine = open(tmp.path());
-        engine.create_table("t", &schema()).unwrap();
+        engine.create_table(None, "t", &schema()).unwrap();
         engine
             .insert("t", &row(1, "committed-before-checkpoint"))
             .unwrap();
@@ -374,6 +377,7 @@ fn clog_survives_checkpoint_and_crash() {
         engine.checkpoint().unwrap();
         // Crash AFTER the checkpoint: the WAL prefix holding both the
         // commit and the abort records may be recycled by the checkpoint.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -393,6 +397,7 @@ fn clog_survives_checkpoint_and_crash() {
             .insert("t", &row(3, "committed-after-reopen"))
             .unwrap();
         engine.checkpoint().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -418,7 +423,7 @@ fn catalog_survives_reopen_after_ddl() {
     {
         let engine = open(tmp.path());
         for (name, id) in [("t1", 1), ("t2", 2), ("t3", 3)] {
-            engine.create_table(name, &schema()).unwrap();
+            engine.create_table(None, name, &schema()).unwrap();
             engine.insert(name, &row(id, name)).unwrap();
         }
         engine.checkpoint().unwrap();
@@ -433,7 +438,7 @@ fn catalog_survives_reopen_after_ddl() {
             assert_eq!(rows[0].1[0], Some(Datum::Int4(id)));
         }
         // A dropped table stays dropped across reopen (relkind = 'd').
-        engine.drop_table("t2").unwrap();
+        engine.drop_table(None, "t2").unwrap();
         engine.checkpoint().unwrap();
         engine.shutdown();
     }
@@ -462,7 +467,7 @@ fn concurrent_inserts_have_unique_tids_and_exact_count() {
 
     let tmp = TempDir::new().unwrap();
     let engine = Arc::new(open(tmp.path()));
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
 
     let tids: Arc<std::sync::Mutex<Vec<Tid>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     std::thread::scope(|s| {
@@ -525,7 +530,7 @@ fn commits_concurrent_with_checkpoint_all_survive_restart() {
 
     let tmp = TempDir::new().unwrap();
     let engine = Arc::new(open(tmp.path()));
-    engine.create_table("t", &schema()).unwrap();
+    engine.create_table(None, "t", &schema()).unwrap();
 
     std::thread::scope(|s| {
         for t in 0..COMMITTERS {
@@ -548,6 +553,7 @@ fn commits_concurrent_with_checkpoint_all_survive_restart() {
 
     assert_eq!(engine.scan("t", None).unwrap().len(), COMMITTERS * OPS_PER);
     engine.shutdown();
+    drop(engine);
 
     let engine = open(tmp.path());
     assert_eq!(
@@ -573,13 +579,14 @@ fn reused_page_recovers_as_fresh_after_crash() {
     // freelist with A's content still on disk.
     {
         let engine = open(tmp.path());
-        engine.create_table("a", &schema()).unwrap();
+        engine.create_table(None, "a", &schema()).unwrap();
         for i in 0..50 {
             engine.insert("a", &row(i, "tenant-a")).unwrap();
         }
         engine.checkpoint().unwrap();
-        engine.drop_table("a").unwrap();
+        engine.drop_table(None, "a").unwrap();
         // No shutdown of clean state — fall through with pages unflushed.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -587,10 +594,11 @@ fn reused_page_recovers_as_fresh_after_crash() {
     // durable) but the page contents are NOT flushed before the "crash".
     {
         let engine = open(tmp.path());
-        engine.create_table("b", &schema()).unwrap();
+        engine.create_table(None, "b", &schema()).unwrap();
         for i in 0..50 {
             engine.insert("b", &row(1000 + i, "tenant-b")).unwrap();
         }
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -671,7 +679,7 @@ fn test_disk_clog_end_to_end() {
 
     let (committed_xid, aborted_xid) = {
         let engine = open(tmp.path());
-        engine.create_table("t", &schema()).unwrap();
+        engine.create_table(None, "t", &schema()).unwrap();
         let committed_xid = drive_explicit_txn(&engine, "t", 1, "committed", true);
         let aborted_xid = drive_explicit_txn(&engine, "t", 2, "aborted", false);
 
@@ -679,6 +687,7 @@ fn test_disk_clog_end_to_end() {
         // fsync of the CLOG: after it returns, both nibbles are durable.
         engine.checkpoint().unwrap();
         // Crash AFTER the checkpoint: no shutdown, no Drop.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (committed_xid, aborted_xid)
     };
@@ -739,7 +748,7 @@ fn test_clog_survives_wal_recycle() {
 
     {
         let engine = Engine::open(tmp.path(), config.clone()).unwrap();
-        engine.create_table("t", &schema()).unwrap();
+        engine.create_table(None, "t", &schema()).unwrap();
         for i in 0..ROWS {
             engine.insert("t", &row(i, "durable")).unwrap();
         }
@@ -751,6 +760,7 @@ fn test_clog_survives_wal_recycle() {
             "WAL segment 0 was not recycled; test is vacuous"
         );
         // Crash AFTER the checkpoint + recycle.
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
     }
 
@@ -793,7 +803,7 @@ fn m2a_clog_snapshot_is_migrated_into_disk_clog() {
     let xid;
     {
         let engine = open(tmp.path());
-        engine.create_table("t", &schema()).unwrap();
+        engine.create_table(None, "t", &schema()).unwrap();
         xid = {
             // Use the txn backdoor to learn the XID of an insert.
             let x = engine.txn_manager().begin_txn();

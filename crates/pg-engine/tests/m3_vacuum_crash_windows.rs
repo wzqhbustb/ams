@@ -41,7 +41,7 @@ fn create_indexed(engine: &Engine) {
     engine
         .exec(None, "CREATE TABLE t (k INT, v INT, pad TEXT)")
         .unwrap();
-    engine.create_index("t", "k").unwrap();
+    engine.create_index(None, "t", "k").unwrap();
 }
 
 fn insert_row(engine: &Engine, k: i32, v: i32, pad_len: usize) -> Tid {
@@ -122,6 +122,7 @@ fn crash_loser_insert(engine: Engine, k: i32, v: i32) {
     // Make the loser's writes durable, then die without commit/abort.
     engine.storage().wal_writer().flush().unwrap();
     std::mem::forget(txn);
+    engine.release_data_dir_lock_for_test();
     std::mem::forget(engine);
 }
 
@@ -212,8 +213,8 @@ fn assert_heap_index_consistent(engine: &Engine, live: &[i32], gone: &[i32]) {
 
 /// Window ① end to end: index-cleanup WAL durable, `HeapCleanup` never
 /// written. The cleanup WAL has real content because the pass removes a
-/// crash-loser's dangling entry (committed deletes' entries were already
-/// eagerly removed online — phase 4 tolerates those as `EntryNotFound`).
+/// crash-loser's dangling entry. Phase E 7a also leaves committed deletes'
+/// entries for this GC phase.
 #[test]
 fn crash_window_1_index_cleanup_durable_heap_cleanup_not() {
     let tmp = TempDir::new().unwrap();
@@ -230,8 +231,8 @@ fn crash_window_1_index_cleanup_durable_heap_cleanup_not() {
     }
 
     // Session 2: recovery marks the loser aborted (the entry dangles).
-    // Delete rows 0..20 (committed; their index entries are eagerly
-    // removed online), then drive phases ②–④ and crash BEFORE reclaim.
+    // Delete rows 0..20 (committed; their entries stay until GC, Phase E 7a),
+    // then drive phases ②–④ and crash BEFORE reclaim.
     let (dead_len, removed) = {
         let engine = open(tmp.path());
         // The dangling entry survived recovery, physically present.
@@ -256,13 +257,14 @@ fn crash_window_1_index_cleanup_durable_heap_cleanup_not() {
         let (dead, removed) = drive_phases_2_to_4(&engine);
         // 20 committed deletes + 1 aborted loser insert.
         assert_eq!(dead.len(), 21, "dead set: {dead:?}");
-        // The only entry phase 4 actually removes is the loser's dangling
-        // one; the 20 committed deletes hit EntryNotFound (already gone).
-        assert_eq!(removed, 1);
+        // Phase E 7a: phase 4 removes the loser's dangling entry and all 20
+        // entries left by the committed online deletes.
+        assert_eq!(removed, 21);
         assert!(raw_index_tids(&engine, 1000).is_empty());
 
         // Crash: phase-4 WAL durable, reclaim never ran.
         engine.storage().wal_writer().flush().unwrap();
+        engine.release_data_dir_lock_for_test();
         std::mem::forget(engine);
         (dead.len(), removed)
     };

@@ -1101,7 +1101,10 @@ const GOLDEN_V1: &str = "f119c699484e53570100020010002000c8000000050000000000000
 
 /// Lowercase-hex decode (no hex crate — the dependency freeze forbids it).
 fn hex_decode(s: &str) -> Vec<u8> {
-    assert!(s.len() % 2 == 0, "hex string must have even length");
+    assert!(
+        s.len().is_multiple_of(2),
+        "hex string must have even length"
+    );
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
         .collect()

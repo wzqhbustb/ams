@@ -33,6 +33,7 @@ fn dataset_dir() -> std::path::PathBuf {
 fn create_index(engine: &Engine, table: &str) -> Oid {
     let (oid, _meta) = engine
         .create_hnsw_index_on(
+            None,
             table,
             "v",
             HnswParams::default(),
@@ -59,15 +60,18 @@ fn m6_benchmark_siftsmall() {
     let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
     engine
         .create_table(
+            None,
             "t",
             &[
                 ColumnDef {
                     name: "id".to_string(),
                     col_type: ColumnType::Int4,
+                    ..Default::default()
                 },
                 ColumnDef {
                     name: "v".to_string(),
                     col_type: ColumnType::vector(u32::from(DIM)).unwrap(),
+                    ..Default::default()
                 },
             ],
         )

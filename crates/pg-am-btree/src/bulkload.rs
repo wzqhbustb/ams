@@ -69,6 +69,18 @@ struct BuiltPage {
     low_key: Vec<u8>,
 }
 
+/// Allocation and publication stop points exposed to the engine's durable DDL
+/// inventory. Page chunks are reported before their contents are initialized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BulkLoadEvent {
+    /// The initially empty meta page exists.
+    MetaAllocated(PageId),
+    /// All pages of one bottom-up level have been allocated.
+    PagesAllocated(Vec<PageId>),
+    /// The meta record's root pointer is durable.
+    RootPublished(PageId),
+}
+
 /// Bulk-load `entries` into a brand-new index for `rel_oid`, returning the
 /// open handle. See the module docs for the packing, WAL and crash
 /// semantics.
@@ -77,7 +89,21 @@ pub fn build(
     wal_writer: &Arc<WalWriter>,
     rel_oid: Oid,
     key_type: ColumnType,
+    entries: Vec<(Vec<u8>, Tid)>,
+) -> Result<BTreeIndex> {
+    build_with_observer(buffer_pool, wal_writer, rel_oid, key_type, entries, |_| {
+        Ok(())
+    })
+}
+
+/// Bulk load with an observer for each allocation/publication event.
+pub fn build_with_observer(
+    buffer_pool: &Arc<BufferPool>,
+    wal_writer: &Arc<WalWriter>,
+    rel_oid: Oid,
+    key_type: ColumnType,
     mut entries: Vec<(Vec<u8>, Tid)>,
+    mut observer: impl FnMut(BulkLoadEvent) -> Result<()>,
 ) -> Result<BTreeIndex> {
     if !is_supported_key_type(key_type) {
         return Err(BTreeError::InvalidArgument(format!(
@@ -98,6 +124,7 @@ pub fn build(
     // The meta page exists from the start (FPI'd, empty) but its root
     // record is written only after the whole tree is durable (module docs).
     let meta_page = alloc_and_log_page(buffer_pool, wal_writer, 0, 0, &[])?;
+    observer(BulkLoadEvent::MetaAllocated(meta_page))?;
 
     // Leaf level. An empty entry set builds a single empty root leaf —
     // identical in shape to `BTreeIndex::create`.
@@ -108,6 +135,7 @@ pub fn build(
     let mut tree_level: u8 = 0;
     let mut current = pack_level(
         buffer_pool,
+        &mut observer,
         |page_id, prev, next, run: &[Vec<u8>]| {
             let mut guard = buffer_pool.pin_mut(page_id)?;
             let page: &mut [u8; PAGE_SIZE] =
@@ -136,6 +164,7 @@ pub fn build(
         let children = current;
         current = pack_level(
             buffer_pool,
+            &mut observer,
             |page_id, prev, next, run: &[BuiltPage]| {
                 let mut guard = buffer_pool.pin_mut(page_id)?;
                 let page: &mut [u8; PAGE_SIZE] =
@@ -179,6 +208,7 @@ pub fn build(
     );
     // Last step: publish the root (module docs, "meta record is written last").
     index.write_meta_record()?;
+    observer(BulkLoadEvent::RootPublished(root.page_id))?;
     Ok(index)
 }
 
@@ -189,6 +219,7 @@ pub fn build(
 /// root-of-empty-tree case).
 fn pack_level<T>(
     buffer_pool: &Arc<BufferPool>,
+    observer: &mut impl FnMut(BulkLoadEvent) -> Result<()>,
     fill: impl Fn(PageId, PageId, PageId, &[T]) -> Result<Vec<u8>>,
     items: &[T],
     entry_len: impl Fn(&T) -> usize,
@@ -219,7 +250,11 @@ fn pack_level<T>(
     let mut page_ids = Vec::with_capacity(runs.len());
     for _ in &runs {
         let guard = buffer_pool.new_page()?;
-        page_ids.push(guard.page_id());
+        let page_id = guard.page_id();
+        page_ids.push(page_id);
+        // Report each allocation immediately. Waiting for the whole level
+        // would leave an unbounded crash window larger than one manifest chunk.
+        observer(BulkLoadEvent::PagesAllocated(vec![page_id]))?;
     }
 
     let mut built = Vec::with_capacity(runs.len());

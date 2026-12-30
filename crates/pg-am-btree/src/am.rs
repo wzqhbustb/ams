@@ -117,6 +117,24 @@ impl BTreeAM {
         )
     }
 
+    /// Bulk load while reporting page allocations to a durable DDL inventory.
+    pub fn build_index_with_observer(
+        &self,
+        rel_oid: Oid,
+        key_type: pg_am_heap::tuple::ColumnType,
+        entries: Vec<(Vec<u8>, Tid)>,
+        observer: impl FnMut(crate::bulkload::BulkLoadEvent) -> crate::Result<()>,
+    ) -> crate::Result<BTreeIndex> {
+        crate::bulkload::build_with_observer(
+            &self.buffer_pool,
+            &self.wal_writer,
+            rel_oid,
+            key_type,
+            entries,
+            observer,
+        )
+    }
+
     /// Build a transient index handle from a trait-level relation
     /// descriptor: `rel.first_page` is the meta page, `rel.columns[0]` the
     /// indexed column type.

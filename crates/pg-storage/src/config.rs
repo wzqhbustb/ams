@@ -97,7 +97,7 @@ impl StorageConfig {
             ));
         }
 
-        if self.buffer_pool_size == 0 || self.buffer_pool_size % self.page_size != 0 {
+        if self.buffer_pool_size == 0 || !self.buffer_pool_size.is_multiple_of(self.page_size) {
             return Err(StorageError::InvalidConfig(format!(
                 "buffer_pool_size {} must be a positive multiple of page_size {}",
                 self.buffer_pool_size, self.page_size

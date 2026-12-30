@@ -14,8 +14,8 @@ const JSONB_FIELD_METADATA_VALUE: &str = "jsonb";
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Float32Array, Float64Array, Int32Array,
-    Int64Array, ListArray, StringArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float32Array, Float64Array,
+    Int32Array, Int64Array, ListArray, StringArray, TimestampMicrosecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -55,7 +55,7 @@ fn engine_error(error: impl std::fmt::Display) -> EngineError {
 /// this entry point, so their behavior is unchanged when the feature is off.
 pub(crate) async fn execute_datafusion(
     engine: &Arc<Engine>,
-    txn: Option<&crate::engine::TxnHandle>,
+    txn: Option<&crate::engine::TxnHandle<'_>>,
     sql: &str,
 ) -> Result<QueryResult> {
     let statement = crate::sql::parse(sql).ok();
@@ -653,7 +653,9 @@ fn arrow_field(column: &crate::engine::ColumnDef) -> Option<Field> {
     let data_type = match column.col_type {
         ColumnType::Int4 => DataType::Int32,
         ColumnType::Int8 => DataType::Int64,
+        ColumnType::Float4 => DataType::Float32,
         ColumnType::Float8 => DataType::Float64,
+        ColumnType::Bool => DataType::Boolean,
         ColumnType::Timestamptz => DataType::Timestamp(TimeUnit::Microsecond, None),
         ColumnType::Uuid => DataType::FixedSizeBinary(16),
         ColumnType::Text => DataType::Utf8,
@@ -728,6 +730,21 @@ fn arrow_column(
                 })
                 .collect::<datafusion::common::Result<Vec<_>>>()?,
         ))),
+        ColumnType::Float4 => Ok(Arc::new(Float32Array::from(
+            rows.iter()
+                .map(|(_, values)| {
+                    values
+                        .get(index)
+                        .ok_or_else(|| df_error(format!("row has no column {index}")))?
+                        .as_ref()
+                        .map(|datum| match datum {
+                            Datum::Float4(value) => Ok(*value),
+                            other => Err(df_error(format!("expected FLOAT4, got {other:?}"))),
+                        })
+                        .transpose()
+                })
+                .collect::<datafusion::common::Result<Vec<_>>>()?,
+        ))),
         ColumnType::Float8 => Ok(Arc::new(Float64Array::from(
             rows.iter()
                 .map(|(_, values)| {
@@ -738,6 +755,21 @@ fn arrow_column(
                         .map(|datum| match datum {
                             Datum::Float8(value) => Ok(*value),
                             other => Err(df_error(format!("expected FLOAT8, got {other:?}"))),
+                        })
+                        .transpose()
+                })
+                .collect::<datafusion::common::Result<Vec<_>>>()?,
+        ))),
+        ColumnType::Bool => Ok(Arc::new(BooleanArray::from(
+            rows.iter()
+                .map(|(_, values)| {
+                    values
+                        .get(index)
+                        .ok_or_else(|| df_error(format!("row has no column {index}")))?
+                        .as_ref()
+                        .map(|datum| match datum {
+                            Datum::Bool(value) => Ok(*value),
+                            other => Err(df_error(format!("expected BOOLEAN, got {other:?}"))),
                         })
                         .transpose()
                 })
@@ -891,7 +923,9 @@ fn arrow_column_type(field: &Field) -> Result<ColumnType> {
     match field.data_type() {
         DataType::Int32 => Ok(ColumnType::Int4),
         DataType::Int64 => Ok(ColumnType::Int8),
+        DataType::Float32 => Ok(ColumnType::Float4),
         DataType::Float64 => Ok(ColumnType::Float8),
+        DataType::Boolean => Ok(ColumnType::Bool),
         DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(ColumnType::Timestamptz),
         DataType::Utf8 => Ok(ColumnType::Text),
         DataType::FixedSizeBinary(16) => Ok(ColumnType::Uuid),
@@ -920,6 +954,15 @@ fn array_to_value(array: &ArrayRef, row: usize, col_type: ColumnType) -> Result<
             })?;
             Ok(Some(Datum::Int8(array.value(row))))
         }
+        ColumnType::Float4 => {
+            let array = array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| {
+                    EngineError::Corrupted("Arrow Float32 array downcast failed".to_string())
+                })?;
+            Ok(Some(Datum::Float4(array.value(row))))
+        }
         ColumnType::Float8 => {
             let array = array
                 .as_any()
@@ -928,6 +971,15 @@ fn array_to_value(array: &ArrayRef, row: usize, col_type: ColumnType) -> Result<
                     EngineError::Corrupted("Arrow Float64 array downcast failed".to_string())
                 })?;
             Ok(Some(Datum::Float8(array.value(row))))
+        }
+        ColumnType::Bool => {
+            let array = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| {
+                    EngineError::Corrupted("Arrow Boolean array downcast failed".to_string())
+                })?;
+            Ok(Some(Datum::Bool(array.value(row))))
         }
         ColumnType::Timestamptz => {
             let array = array
@@ -1029,7 +1081,9 @@ fn df_filter(expr: &Expr, entry: &TableEntry) -> Option<SqlFilter> {
         ScalarValue::Null => Literal::Null,
         ScalarValue::Int32(Some(value)) => Literal::Int(i64::from(*value)),
         ScalarValue::Int64(Some(value)) => Literal::Int(*value),
+        ScalarValue::Float32(Some(value)) => Literal::Float(f64::from(*value)),
         ScalarValue::Float64(Some(value)) => Literal::Float(*value),
+        ScalarValue::Boolean(Some(value)) => Literal::Bool(*value),
         ScalarValue::Utf8(Some(value)) | ScalarValue::LargeUtf8(Some(value)) => {
             Literal::Str(value.clone())
         }
@@ -1066,6 +1120,7 @@ mod tests {
                 columns: vec![crate::engine::ColumnDef {
                     name: "value".to_string(),
                     col_type,
+                    ..Default::default()
                 }],
                 defaults: vec![None],
                 toast: None,
@@ -1101,10 +1156,12 @@ mod tests {
                 crate::engine::ColumnDef {
                     name: "payload".to_string(),
                     col_type: ColumnType::Jsonb,
+                    ..Default::default()
                 },
                 crate::engine::ColumnDef {
                     name: "content".to_string(),
                     col_type: ColumnType::Text,
+                    ..Default::default()
                 },
             ],
             defaults: vec![None, None],

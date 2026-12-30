@@ -469,6 +469,7 @@ fn crash_between_unlink_and_free_releases_the_page_once() {
                 .count(),
             0
         );
+        fx.engine.release_data_dir_lock_for_test();
         std::mem::forget(fx.engine); // kill -9: PageFree never written
         (fx.first_page, page_b, base_generation)
     };
@@ -579,6 +580,7 @@ fn heap_unlink_recovers_in_every_crash_window() {
                 if checkpoint {
                     fx.engine.trigger_checkpoint().unwrap();
                 }
+                fx.engine.release_data_dir_lock_for_test();
                 std::mem::forget(fx.engine); // kill -9
                 pages
             };
@@ -605,6 +607,7 @@ fn heap_unlink_recovers_in_every_crash_window() {
             assert_page_released(&engine, &heap, &pages, &label);
             assert_generation(&heap, after_next_pass, &label);
             engine.shutdown();
+            drop(engine);
 
             let (engine, heap) = recover_heap(&tmp);
             assert_page_released(&engine, &heap, &pages, &label);
@@ -666,6 +669,7 @@ fn a_generation_that_cannot_be_published_leaves_the_page_untouched() {
         fx.engine.wal_writer().flush().unwrap();
         assert_no_unlink_logged(&tmp, label);
         fx.engine.trigger_checkpoint().unwrap();
+        fx.engine.release_data_dir_lock_for_test();
         std::mem::forget(fx.engine); // kill -9
         pages
     };
@@ -713,6 +717,7 @@ fn a_second_generation_advance_that_fails_leaves_nothing_half_done() {
             "{label}: the first advance is logged, the second refused"
         );
         fx.engine.trigger_checkpoint().unwrap();
+        fx.engine.release_data_dir_lock_for_test();
         std::mem::forget(fx.engine); // kill -9
         pages
     };
@@ -791,6 +796,7 @@ fn heap_unlink_replay_never_frees_a_reused_page() {
             let xo = fx.mgr.begin_txn();
             fx.insert_into(OTHER_OID, other_first, xo, 7, 100);
             fx.mgr.commit_txn(xo).unwrap();
+            fx.engine.release_data_dir_lock_for_test();
             std::mem::forget(fx.engine); // kill -9
             (pages, other_first)
         };
@@ -798,6 +804,7 @@ fn heap_unlink_replay_never_frees_a_reused_page() {
         let (engine, heap) = recover_heap(&tmp);
         assert_recovered_unlink_with_page_reused(&engine, &heap, &pages, other_first, &label);
         engine.shutdown();
+        drop(engine);
 
         let (engine, heap) = recover_heap(&tmp);
         assert_recovered_unlink_with_page_reused(&engine, &heap, &pages, other_first, &label);
@@ -994,6 +1001,7 @@ fn concurrent_heap_unlinks_and_checkpoints_keep_every_page_accounted_for() {
 
     // Lost without a further checkpoint: recovery starts from whichever
     // racing checkpoint was last to complete.
+    fx.engine.release_data_dir_lock_for_test();
     std::mem::forget(fx.engine);
 
     let (engine, heap) = recover_heap(&tmp);
@@ -1054,6 +1062,7 @@ fn reclaim_mid_crash_redo_converges_multi_page() {
         };
 
         fx.engine.wal_writer().flush().unwrap();
+        fx.engine.release_data_dir_lock_for_test();
         std::mem::forget(fx.engine); // kill -9 mid-vacuum
         (fx.first_page, page_a, page_b, page_c, image_a, image_c)
     };
@@ -1151,6 +1160,7 @@ fn unlink_prev_fpi_precedes_heap_cleanup_across_checkpoint() {
         };
 
         fx.engine.wal_writer().flush().unwrap();
+        fx.engine.release_data_dir_lock_for_test();
         std::mem::forget(fx.engine); // kill -9 right after the vacuum
         (fx.first_page, page_a, page_b, page_c, image_a, image_c)
     };
