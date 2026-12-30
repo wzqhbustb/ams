@@ -97,6 +97,16 @@ impl InvertedIndex {
         self.store.analyzer_config()
     }
 
+    /// Number of document changes not yet sealed into a segment.
+    pub fn pending_document_count(&self) -> usize {
+        self.store.pending_document_count()
+    }
+
+    /// Whether a TID already has a pending change and can be replaced in place.
+    pub fn has_pending_document(&self, tid: Tid) -> bool {
+        self.store.has_pending_document(tid)
+    }
+
     /// Return the current consumed and durable watermarks.
     pub fn watermark(&self) -> crate::Watermark {
         self.store.watermark()

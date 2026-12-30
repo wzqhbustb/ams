@@ -92,21 +92,13 @@ pub(crate) fn execute(
         )?,
         ScanSpec::Hnsw(spec) => execute_hnsw(engine, snap, table, entry, spec)?,
         ScanSpec::Inverted(spec) if !engine.inverted_snapshot_allows(spec.index_oid, snap) => {
-            fallback_reason = Some(crate::planner::SeqScanReason::SnapshotFallback);
+            fallback_reason = Some(crate::planner::SeqScanReason::OwnInvertedWrites);
             execute_seq_with_extra(engine, snap, table, entry, filter, extra_filter)?
         }
         ScanSpec::Inverted(spec) => {
             let (rows, candidate_count) = execute_inverted(engine, snap, entry, spec)?;
             spec.candidate_count = candidate_count;
-            if engine.txn_manager().current_xid() == snap.xmax() {
-                rows
-            } else {
-                // A concurrent refresh may have removed candidates that are
-                // still visible to this snapshot. Recheck only this inverted
-                // result against the MVCC-complete heap.
-                fallback_reason = Some(crate::planner::SeqScanReason::SnapshotFallback);
-                execute_seq_with_extra(engine, snap, table, entry, filter, extra_filter)?
-            }
+            rows
         }
     };
     if let Some(reason) = fallback_reason {
@@ -725,7 +717,7 @@ pub(crate) fn explain(
             limit: *limit,
             est_rows: 0,
             est_pages: 0,
-            reason: crate::planner::SeqScanReason::SnapshotFallback,
+            reason: crate::planner::SeqScanReason::OwnInvertedWrites,
         });
     } else if key_too_large && matches!(&plan.spec, ScanSpec::BTree(_)) {
         plan.spec = ScanSpec::Seq(crate::planner::SeqScanSpec {
@@ -1377,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn inverted_post_scan_xid_recheck_falls_back_after_writer() {
+    fn inverted_post_scan_xid_change_keeps_index_and_visible_row() {
         let tmp = TempDir::new().unwrap();
         let engine = Engine::open(tmp.path(), EngineConfig::new(tmp.path())).unwrap();
         engine
@@ -1417,10 +1409,7 @@ mod tests {
             &None,
         )
         .unwrap();
-        match output.plan.spec {
-            ScanSpec::Seq(spec) => assert_eq!(spec.reason, SeqScanReason::SnapshotFallback),
-            _ => panic!("post-scan XID change must use the heap fallback"),
-        }
+        assert!(matches!(output.plan.spec, ScanSpec::Inverted(_)));
         assert_eq!(output.rows.len(), 1);
         assert_eq!(output.rows[0].1[0], Some(Datum::Int8(1)));
     }

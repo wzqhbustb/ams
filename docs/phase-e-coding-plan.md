@@ -1,7 +1,7 @@
 # Phase E Coding Plan：EAM enablement — 多页目录、事务性 DDL、库接口、类型与完整性
 
-版本：v1.32（2026-12-29）
-依据：`docs/phase-e-tech-selection.md` v1.34（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
+版本：v1.39（2026-12-30）
+依据：`docs/phase-e-tech-selection.md` v1.40（含 §5.1 保留的 bootstrap XID、§5.2.2 的事务级 DDL 覆盖层与同名重建、§5.2.3 的允许泄漏表、§5.2.4 的构建快照、§6.4 的行值比较下推与界的开闭、§6.5 与 §6.6 的两条索引项生命周期、§9.3 沿 HOT 链的唯一性判定）
 前置：Phase 1–4a 与 Phase 5b-1（PR #10）已合入。本文只写「按什么顺序做、动哪些代码、每个 Stage 怎么验收」；设计与取舍的理由都在技术选型文档里，本文引用它的节号（下文不带文件名的 § 节号都指它），不复述。开工基线是 `77bf129`，文中的行号都对着它。路径约定与技术选型相同：`engine.rs`、`executor.rs`、`planner.rs`、`sql.rs` 在 `crates/pg-engine/src/` 下，其余写 crate 相对路径。
 
 ---
@@ -399,24 +399,27 @@ cargo bench -p pg-engine --bench m2c_btree_tps
 |---|---|
 | 延迟删除清单 | 每个倒排索引一份内存清单，项是（删除者 XID、tid、所在 LSN）。消费器读到提交记录时，`Delete { tid }` 与 `Upsert` 里删旧文档的那一半不再立刻应用（`engine.rs:5308-5320`），记进清单 |
 | 应用点 | `refresh_inverted`（规划前，`engine.rs:5076`）与 GC 的每一轮。项在两种时候应用：删除者的 XID 小于 `oldest_snapshot_xmin()`；或同一个 tid 上出现了新文档，这时先删旧再插新 |
-| 持久覆盖的下限 | `durable_applied_lsn` 的推进不得越过最老的未应用删除所在的 LSN。封段、合并、检查点与回收 WAL 之前的推进（`engine.rs:1883-1900`）都取这个下限。今天未提交的动作已经是硬下限，延迟删除加入同一个下限 |
+| 持久覆盖的停止条件 | 延迟删除清单非空时，封段、合并、检查点与回收 WAL 之前的覆盖推进（`engine.rs:1883-1900`）全部停止，`durable_applied_lsn` 保持不动；清单清空后才恢复。实现不做部分推进或钳制。今天未提交的动作已经是硬下限，延迟删除加入同一个下限 |
 | 读路径 | `inverted_snapshot_allows`（`engine.rs:4987-4998`，接在 `executor.rs:100-103`）去掉「快照不是最新」与「有其他在途事务」两条。保留「本事务在这张表上有过任何会产生倒排 WAL 动作的写入」，原因码改为 `OwnInvertedWrites`。条件不得收窄成「改过被索引的文本列」 |
 | 新鲜度闸门 | 不变（`planner.rs:352-360`） |
 | 分数 | 命中集合是契约，分数不是（技术选型 §6.6 第 6 条，待拍板）。测试分两层：索引内容等于快照语料时逐位相同；此外登记 top-k 的偏差率 |
+| 容量上限与恢复 | 每个索引的未封段文档变更与延迟删除共享 1024 项总预算，应用删除只在 tombstone 与清单之间移动。新项入场前检查总和；清单为空时在重放中直接封段并继续，不向查询暴露瞬态写压，清单非空而无法封段时才返回 `Unsupported`，不得提前应用删除。refresh 先应用过水位删除，阻塞解除后的重试必须能推进 |
 
 **验收**
 
 ```bash
 cargo test -p pg-engine --test phase_e_inverted_lifecycle
 cargo test -p pg-am-inverted
-cargo test -p pg-engine --test phase3_tier2
+cargo test -p pg-engine --release --test phase3_tier2 -- --ignored
 ```
 
 - 线程 A 开读事务并保持；线程 B 提交一次 `DELETE` 与一次改文本的非 HOT `UPDATE`。A 的全文查询 EXPLAIN 是 `InvertedScan`，命中集合与强制全表扫描逐行相同，仍含被删的文档与更新前的旧文档。
 - A 的快照一直开着时运行 GC 与 `refresh_inverted`，延迟删除不应用；A 结束、再运行，清单清空，对应的 posting 消失。
 - 槽位复用：被删文档的元组在 GC 之后槽位被新行复用，新行的 posting 正确，旧文档的 posting 不残留。
-- 持久覆盖的下限：延迟删除未过水位时触发封段与检查点，`durable_applied_lsn` 没有越过它；读事务结束、删除应用之后再封段与检查点，杀进程重开，该文档检索不到。
+- 持久覆盖的停止条件：延迟删除未过水位时触发封段与检查点，`durable_applied_lsn` 保持不动；读事务结束、删除应用之后再封段与检查点，覆盖恢复推进，杀进程重开后该文档检索不到。
 - 写事务在这张表上只做一次改非文本列的非 HOT `UPDATE`，再做全文查询：EXPLAIN 是 `SeqScan (reason=OwnInvertedWrites)`，这一行仍在结果里。
+- 容量：写视图已有 25 项时，延迟删除只能再接纳 999 项，下一次入场响亮报错；快照结束后 refresh 先封段/应用再重放并能完成。纯新文档写视图达到 1024 项时在重放中直接封段并继续，同一次 refresh 完成后 1025 篇文档全部可检索，不向查询报错。
+- 空文档、重复文档与并列分数：索引路径与无索引精确扫描逐行比较 ID、BM25 数值和 top-k 次序，空文档不得误命中。
 - 延迟读数（`--ignored`，10 万行与 100 万行两档）：读事务在另一会话提交之后的全文查询延迟；延迟删除清单的长度随时间的曲线。技术选型 §11「倒排的延迟删除」一行由本 Stage 产出。
 - 判别性：消费器改回「提交即删」，第一条必须失败；回退条件收窄成「改过文本列」，上一条里这一行丢失，必须失败。
 
@@ -787,6 +790,7 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 - **唯一性冲突不等待**：独立服务形态下，两个事务恰好同时写同一个键时后到的立即失败，调用方要重试（技术选型 §9.3 第 5 条）。
 - **外键的子表检查用事务快照**：父行由别的事务在本事务快照之后提交时，子表的插入报 23503，与 PostgreSQL 的 READ COMMITTED 不同（技术选型 §9.5 第 3 条、§15 第 25 条）。多会话形态下父行与子行要在同一个事务里写。
 - **延迟删除的负载代价**：删除密集的负载下，B+Tree 在两轮 GC 之间保留死项，页数与扫描长度上升；p50 的初值是改动前的 1.2 倍，p99 仅作参考，读数不可接受时调 GC 的批量，不退回即时删除。
+- **倒排写视图的容量背压**：未封段变更与延迟删除共享 1024 项预算；无延迟删除时重放中直接封段，不向查询暴露瞬态写压。长快照叠加高 churn 会让 refresh 返回 `Unsupported`，调用方必须结束旧快照并重试；这是防止无界内存增长的显式降级，不是磁盘溢出方案。后台消费、按字节限流与磁盘溢出留作后续设计。
 - **待拍板的三件事**：`coding_agent` 的访问、初值、BM25 的分数口径。各自的处置见「开工前要拍板的事」；MSRV 已拍板为 1.89。
 - **分块登记的 `fsync`**：B+Tree 每 256 页一次，EAM 的表都是空表，总量与今天逐条 auto-commit 的提交刷盘同阶；大表上建索引时多出的刷盘次数在读数里登记。
 
@@ -839,3 +843,7 @@ CARGO_TARGET_DIR=target/msrv-phase-e cargo +1.89.0 check --workspace --all-featu
 | v1.33 | 2026-12-29 | Stage 6 实现与自审：新增 `time_literal.rs`，支持带/不带时区、微秒小数与非法输入拒绝；`BOOLEAN`、`FLOAT4`、`BIGSERIAL`、浮点整数比较和 wire/DataFusion 类型映射全部接通。默认值目录改为 `(rel_oid, attnum, default_kind, payload)`，常量按列类型编码并在重开后物化，`pg_attribute` 增加 `attmissingval`，superblock 升到 4。多列命名 B+Tree 支持 `CREATE [UNIQUE] INDEX`、`pg_index.indkey`、完整注册表恢复、统一 DML/GC 键重建及首列前缀扫描；单列 NULL 规则不变，多列保留 NULL 段。新增 `phase_e_types_indexes` 10 条（all-features 11 条）与 `multi_key` 随机对拍，EAM 的 5 个多列索引均建成并查询；唯一性检查仍由 Stage 12a 实现。默认/all-features 全量 627/650 通过，B+Tree 全量 147、loom 两个模型按 `LOOM_MAX_PREEMPTIONS=3` 通过，fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 通过。 |
 | v1.34 | 2026-12-29 | Stage 6 对抗审查返工：未命名多列索引用完整键列序列生成名称，修复同首列组合的 `IndexExists`；FLOAT4 字面量统一做上溢/下溢检查并覆盖 INSERT、WHERE、DEFAULT。TIMESTAMPTZ 严格要求两位时、分、秒及时区字段，堆 BOOLEAN 只接受 0/1。`DEFAULT nextval(...)` 明确不在本阶段范围，序列默认值仅指 SERIAL/BIGSERIAL。新增同前缀索引、FLOAT4 范围、时间宽度与 BOOLEAN 非法字节回归，phase_e_types_indexes 默认/all-features 12/13 通过。最终默认/all-features 全量 629/652 通过，B+Tree 147、loom 2、fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过。 |
 | v1.35 | 2026-12-29 | Stage 6 复核返工：`COLLATE` 验收移回 Stage 8，验收命令补 `cargo test -p pg-engine --all-features --test phase_e_types_indexes`。UNIQUE 在 12b 之前落盘 `indisunique=0`，目录不再声称未执行的唯一性；`IndexEntry.unique` 同步为 false，恢复路径仍保留未来读回能力。四条探针以原名恢复为正式非 ignore 测试，专项默认/all-features 16/17。倒排未命名索引的 OID 派生名登记为既有约定，不在 Stage 6 改动。最终默认/all-features 全量 633/656 通过，fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过。 |
+| v1.36 | 2026-12-29 | Stage 7b 实现与自审：倒排删除以 XID/LSN 清单延迟到快照水位后应用，refresh 重放前后各应用一次并避免锁重入。封段、合并与覆盖推进在清单非空时停止；重放恢复旧版本使用物理 detoast，缺失 TOAST 块不阻塞后续记录。`inverted_snapshot_allows` 去掉旧快照/其他在途事务限制，仅保留本事务写入的 `OwnInvertedWrites`，执行器不再因 XID 变化二次回退。新增 `phase_e_inverted_lifecycle` 7 条及两条原名探针迁移，倒排 73 条与邻近回归通过。最终 release 默认/all-features 全量 640/663 通过，B+Tree 147、loom 2、fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过；10 万/100 万行延迟读数已归档到 `docs/phase-e-benchmarks.md`。 |
+| v1.37 | 2026-12-30 | Stage 7b 对抗审查返工：物理 detoast 只把明确的“无可见 TOAST 块”视为已回收，其他错误继续上抛，新增损坏指针判别用例。top-k 测试改为索引路径与无索引精确扫描逐行比较 ID 和 BM25 数值，补上分数断言缺口。重复 refresh 的槽位复用回归确认新租户不会被旧删除清理。最终默认/all-features 全量 641/664 通过，fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过。 |
+| v1.38 | 2026-12-30 | Stage 7b 深度审查返工：未封段文档变更与延迟删除改为共享 1024 项总预算，应用删除只在 tombstone 与清单间移动，避免分别限额仍无界增长。超限返回 `Unsupported`；refresh 先应用过水位删除，写视图达到上限且清单为空时先封段再重放，恢复路径有用例钉住。新增共享预算、纯写视图恢复及空文档/重复文档/并列 BM25 三项回归，并登记长快照高 churn 的背压风险。生命周期 10 条、倒排 73 条、默认/all-features 全量 644/667 通过，fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过。 |
+| v1.39 | 2026-12-30 | Stage 7b 复核返工：第三条验收命令改为 `cargo test -p pg-engine --release --test phase3_tier2 -- --ignored`，不再以两条 ignore 冒充验收；旧快照测试新增 `gc_once` 前后清单数量不变，持久覆盖任务行与验收统一为“清单非空时完全停止”。release 实测发现纯写视图容量错误会使正常查询失败，改为无延迟删除时在重放中直接封段并继续；拆出不重取清单锁的封段 helper，避免重入死锁。两条 Tier 2 负载均通过，p95 为 686.562/436.688ms。最终默认/all-features 644/667 项均通过；sequence 子进程就绪超时一例单独复跑 23/23，未改超时。fmt、Clippy、workspace check、rustdoc 与 MSRV 1.89 均通过。 |

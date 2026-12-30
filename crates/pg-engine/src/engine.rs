@@ -666,6 +666,42 @@ impl InvertedWalAction {
 
 type PendingInvertedLog = HashMap<Oid, HashMap<TxnId, Vec<InvertedWalAction>>>;
 
+/// Committed deletions held until no live snapshot can still see the old row.
+/// The commit LSN is retained so durable coverage can never advance past an
+/// unapplied deletion, including after a process restart.
+type DeferredInvertedDeletes = HashMap<Oid, BTreeMap<Lsn, Vec<(TxnId, Tid)>>>;
+
+const INVERTED_WRITE_VIEW_LIMIT: usize = 1024;
+
+fn deferred_delete_count(deferred: &DeferredInvertedDeletes, index_oid: Oid) -> usize {
+    deferred
+        .get(&index_oid)
+        .map_or(0usize, |entries| entries.values().map(Vec::len).sum())
+}
+
+fn push_deferred_delete(
+    deferred: &mut DeferredInvertedDeletes,
+    index_oid: Oid,
+    pending_documents: usize,
+    lsn: Lsn,
+    xid: TxnId,
+    tid: Tid,
+) -> Result<()> {
+    let count = deferred_delete_count(deferred, index_oid);
+    if pending_documents.saturating_add(count) >= INVERTED_WRITE_VIEW_LIMIT {
+        return Err(EngineError::Unsupported(format!(
+            "inverted deferred deletion list exceeds {INVERTED_WRITE_VIEW_LIMIT}-entry write-view budget"
+        )));
+    }
+    deferred
+        .entry(index_oid)
+        .or_default()
+        .entry(lsn)
+        .or_default()
+        .push((xid, tid));
+    Ok(())
+}
+
 const INVERTED_PENDING_LIMIT: usize = 1024;
 const INVERTED_PENDING_BYTES_LIMIT: usize = 16 * 1024 * 1024;
 const INVERTED_PENDING_XID_LIMIT: usize = 64;
@@ -804,6 +840,8 @@ pub struct Engine {
         Arc<Mutex<std::collections::HashMap<Oid, Arc<Mutex<pg_am_inverted::InvertedIndex>>>>>,
     /// Uncommitted WAL actions retained across synchronous catch-up calls.
     pending_inverted: Arc<Mutex<PendingInvertedLog>>,
+    /// Committed deletions awaiting the snapshot horizon or a replacement row.
+    deferred_inverted: Arc<Mutex<DeferredInvertedDeletes>>,
     /// Per-index consumer lag and last-progress observations.
     inverted_lag: Arc<Mutex<HashMap<Oid, pg_am_inverted::tier2::LagMetrics>>>,
     /// Commit completion times used by the test-only visibility-latency hook.
@@ -1612,6 +1650,7 @@ impl Engine {
             hnsw_handles: Arc::new(Mutex::new(std::collections::HashMap::new())),
             inverted_handles: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_inverted: Arc::new(Mutex::new(HashMap::new())),
+            deferred_inverted: Arc::new(Mutex::new(HashMap::new())),
             inverted_lag: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             inverted_commit_finished: Arc::new(Mutex::new(HashMap::new())),
@@ -2174,7 +2213,12 @@ impl Engine {
                 .pending_inverted
                 .lock()
                 .get(&index_entry.index_oid)
-                .is_none_or(|pending| pending.is_empty());
+                .is_none_or(|pending| pending.is_empty())
+                && self
+                    .deferred_inverted
+                    .lock()
+                    .get(&index_entry.index_oid)
+                    .is_none_or(|entries| entries.is_empty());
             if !no_pending {
                 continue;
             }
@@ -4417,6 +4461,7 @@ impl Engine {
         self.hnsw_handles.lock().remove(&index.index_oid);
         self.inverted_handles.lock().remove(&index.index_oid);
         self.pending_inverted.lock().remove(&index.index_oid);
+        self.deferred_inverted.lock().remove(&index.index_oid);
         self.inverted_lag.lock().remove(&index.index_oid);
         remove_inverted_directory(self.storage.data_dir(), index.index_oid);
         self.drop_cleanup
@@ -6921,15 +6966,10 @@ impl Engine {
             )
     }
 
-    /// Whether an inverted scan is complete for this snapshot. Read-only
-    /// implicit transactions may use the index; any older snapshot, other
-    /// in-flight writer, or write by the snapshot's own XID forces the heap.
+    /// Whether an inverted scan is complete for this snapshot. Older snapshots
+    /// and other in-flight writers are safe after deferred deletion; only the
+    /// snapshot owner's own writes remain invisible to the WAL-backed index.
     pub(crate) fn inverted_snapshot_allows(&self, index_oid: Oid, snap: &Snapshot) -> bool {
-        if snap.xmax() != self.txn.current_xid()
-            || snap.xip().iter().any(|xid| *xid != snap.current_xid())
-        {
-            return false;
-        }
         !self
             .pending_inverted
             .lock()
@@ -6938,6 +6978,25 @@ impl Engine {
     }
 
     fn seal_inverted(
+        &self,
+        index_oid: Oid,
+        index: &mut pg_am_inverted::InvertedIndex,
+    ) -> Result<()> {
+        if !self
+            .deferred_inverted
+            .lock()
+            .get(&index_oid)
+            .is_none_or(|entries| entries.is_empty())
+        {
+            // Sealing would advance durable_applied_lsn past these deletions.
+            return Ok(());
+        }
+        self.seal_inverted_write_view(index_oid, index)
+    }
+
+    /// Seal after the caller has established that no deferred deletion blocks
+    /// durable coverage. Unlike `seal_inverted`, this does not re-lock the list.
+    fn seal_inverted_write_view(
         &self,
         index_oid: Oid,
         index: &mut pg_am_inverted::InvertedIndex,
@@ -6977,6 +7036,11 @@ impl Engine {
             || index.merge_capacity_blocked()
             || index.seal_capacity_blocked()
             || index.has_unsealed_changes()
+            || !self
+                .deferred_inverted
+                .lock()
+                .get(&index_oid)
+                .is_none_or(|entries| entries.is_empty())
         {
             return Ok(());
         }
@@ -7045,6 +7109,13 @@ impl Engine {
     ) -> Result<InvertedIndexMetadata> {
         let handle = self.inverted_handle_for_xid(xid, index_entry.index_oid)?;
         let mut index = handle.lock();
+        self.apply_deferred_inverted(index_entry.index_oid, &mut index)?;
+        if index.pending_document_count() >= INVERTED_WRITE_VIEW_LIMIT {
+            // A previous replay may have stopped at the write-view cap. Once
+            // deferred deletions permit sealing, persist that view before
+            // replaying more commits so retrying the same commit can progress.
+            self.seal_inverted(index_entry.index_oid, &mut index)?;
+        }
         let start = index.watermark().consumed_lsn;
         let current = self.storage.wal_writer().current_lsn();
         let frontier = if start == current {
@@ -7123,6 +7194,7 @@ impl Engine {
         );
         let records = pg_storage::tier2::WalTailReader::tail_from(&tail, replay_start);
         let mut all_pending = self.pending_inverted.lock();
+        let mut all_deferred = self.deferred_inverted.lock();
         let pending = all_pending.entry(index_entry.index_oid).or_default();
         for record in records {
             let record = record?;
@@ -7268,21 +7340,74 @@ impl Engine {
                                         &tuple_bytes,
                                     )?
                                 } else {
-                                    None
+                                    self.decode_inverted_text_physical(
+                                        &rel,
+                                        &col_types,
+                                        col_index,
+                                        &tuple_bytes,
+                                    )?
                                 };
-                                index
-                                    .delete_document(tid)
-                                    .map_err(|error| EngineError::Corrupted(error.to_string()))?;
                                 if let Some(text) = text {
+                                    let write_view_entries = index
+                                        .pending_document_count()
+                                        .saturating_add(deferred_delete_count(
+                                            &all_deferred,
+                                            index_entry.index_oid,
+                                        ));
+                                    if write_view_entries >= INVERTED_WRITE_VIEW_LIMIT
+                                        && !index.has_pending_document(tid)
+                                    {
+                                        if deferred_delete_count(
+                                            &all_deferred,
+                                            index_entry.index_oid,
+                                        ) == 0
+                                        {
+                                            // No old snapshot is blocking coverage:
+                                            // seal and continue instead of failing
+                                            // a read with transient write pressure.
+                                            self.seal_inverted_write_view(
+                                                index_entry.index_oid,
+                                                &mut index,
+                                            )?;
+                                        }
+                                        let remaining = index
+                                            .pending_document_count()
+                                            .saturating_add(deferred_delete_count(
+                                                &all_deferred,
+                                                index_entry.index_oid,
+                                            ));
+                                        if remaining >= INVERTED_WRITE_VIEW_LIMIT {
+                                            return Err(EngineError::Unsupported(format!(
+                                                "inverted pending documents exceed {INVERTED_WRITE_VIEW_LIMIT}-entry write-view budget"
+                                            )));
+                                        }
+                                    }
+                                    // A replacement at the same TID is safe:
+                                    // any older tenant was already reclaimed.
+                                    // Upsert removes that tenant before inserting.
                                     index.insert_document(tid, &text).map_err(|error| {
                                         EngineError::Corrupted(error.to_string())
                                     })?;
+                                } else {
+                                    push_deferred_delete(
+                                        &mut all_deferred,
+                                        index_entry.index_oid,
+                                        index.pending_document_count(),
+                                        record_end,
+                                        record.txn_id,
+                                        tid,
+                                    )?;
                                 }
                             }
                             InvertedWalAction::Delete { tid } => {
-                                index
-                                    .delete_document(tid)
-                                    .map_err(|error| EngineError::Corrupted(error.to_string()))?;
+                                push_deferred_delete(
+                                    &mut all_deferred,
+                                    index_entry.index_oid,
+                                    index.pending_document_count(),
+                                    record_end,
+                                    record.txn_id,
+                                    tid,
+                                )?;
                             }
                         }
                     }
@@ -7297,6 +7422,8 @@ impl Engine {
             }
             index.advance_consumed(record_end);
         }
+        drop(all_deferred);
+        self.apply_deferred_inverted(index_entry.index_oid, &mut index)?;
         #[cfg(test)]
         self.run_before_inverted_seal_hook();
         // Do not jump consumed_lsn to either administrative marker's end:
@@ -7318,6 +7445,42 @@ impl Engine {
         drop(index);
         self.publish_inverted_watermark(index_entry.index_oid, &metadata);
         Ok(metadata)
+    }
+
+    /// Apply only deletions whose writer is below the current snapshot horizon.
+    /// Replacement upserts already remove any reclaimed tenant at the same TID.
+    fn apply_deferred_inverted(
+        &self,
+        index_oid: Oid,
+        index: &mut pg_am_inverted::InvertedIndex,
+    ) -> Result<()> {
+        let horizon = self.oldest_snapshot_xmin();
+        let mut deferred = self.deferred_inverted.lock();
+        let Some(entries) = deferred.get_mut(&index_oid) else {
+            return Ok(());
+        };
+        let mut remaining = BTreeMap::new();
+        for (lsn, deletes) in entries.iter() {
+            let mut pending = Vec::new();
+            for (xid, tid) in deletes {
+                if *xid < horizon {
+                    index
+                        .delete_document(*tid)
+                        .map_err(|error| EngineError::Corrupted(error.to_string()))?;
+                } else {
+                    pending.push((*xid, *tid));
+                }
+            }
+            if !pending.is_empty() {
+                remaining.insert(*lsn, pending);
+            }
+        }
+        if remaining.is_empty() {
+            deferred.remove(&index_oid);
+        } else {
+            *entries = remaining;
+        }
+        Ok(())
     }
 
     /// Return whether `tid` is still the visible version written by `xid`.
@@ -7360,6 +7523,35 @@ impl Engine {
         let values = self
             .heap
             .detoast_values(rel, snap, self.clog.as_ref(), &values)?;
+        match &values[col_index] {
+            Some(Datum::Text(text)) => Ok(Some(text.clone())),
+            None => Ok(None),
+            other => Err(EngineError::Corrupted(format!(
+                "inverted TEXT column decoded as {other:?}"
+            ))),
+        }
+    }
+
+    /// Decode an older WAL version independently of the current snapshot.
+    /// Superseded TOAST groups may already be reclaimed; those versions are
+    /// treated as deleted rather than blocking every later replay.
+    fn decode_inverted_text_physical(
+        &self,
+        rel: &RelationDesc<'_>,
+        col_types: &[ColumnType],
+        col_index: usize,
+        tuple_bytes: &[u8],
+    ) -> Result<Option<String>> {
+        let (_, values) = decode_tuple(tuple_bytes, col_types)?;
+        let values = match self.heap.detoast_values_physical(rel, &values) {
+            Ok(values) => values,
+            Err(pg_am_heap::HeapError::Corrupted(message))
+                if message.starts_with("no visible chunks for TOAST valueid") =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         match &values[col_index] {
             Some(Datum::Text(text)) => Ok(Some(text.clone())),
             None => Ok(None),
@@ -13146,6 +13338,56 @@ mod tests {
             engine.scan("t", None).unwrap()[0].1[0],
             Some(Datum::Int8(i64::from(i32::MAX) + 1))
         );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn noncurrent_toast_corruption_is_not_silently_dropped() {
+        let tmp = TempDir::new().unwrap();
+        let engine = open(tmp.path());
+        engine
+            .exec(
+                None,
+                "CREATE TABLE docs (id INT8, content TEXT, scope TEXT)",
+            )
+            .unwrap();
+        let entry = engine.describe_table("docs").unwrap();
+        let toast = entry.toast.unwrap();
+        let corrupted = pg_am_heap::toast::ToastPointer {
+            va_rawsize: 1,
+            va_extsize: 2,
+            va_toastrelid: toast.rel_oid.0 as u32,
+            va_valueid: 999_999,
+        };
+        let col_types = vec![ColumnType::Int8, ColumnType::Text, ColumnType::Text];
+        let tuple = encode_tuple(
+            TupleHeader::new(
+                TxnId(2),
+                TxnId::INVALID,
+                0,
+                [0; 16],
+                Tid {
+                    page_id: PageId(1),
+                    slot_id: 0,
+                },
+                0,
+            ),
+            &col_types,
+            &[Some(Datum::Int8(1)), Some(Datum::External(corrupted)), None],
+        )
+        .unwrap();
+        let rel = RelationDesc {
+            rel_oid: entry.oid,
+            first_page: entry.first_page,
+            columns: &col_types,
+        };
+        let error = engine
+            .decode_inverted_text_physical(&rel, &col_types, 1, &tuple)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::Heap(pg_am_heap::HeapError::Corrupted(_))
+        ));
         engine.shutdown();
     }
 

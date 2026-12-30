@@ -529,6 +529,14 @@ impl SegmentStore {
         !self.pending_documents.is_empty()
     }
 
+    pub(crate) fn pending_document_count(&self) -> usize {
+        self.pending_documents.len()
+    }
+
+    pub(crate) fn has_pending_document(&self, tid: Tid) -> bool {
+        self.pending_documents.contains_key(&tid)
+    }
+
     /// Whether the consumed prefix can be published as an empty coverage
     /// segment without skipping document changes or a failed seal transition.
     pub fn can_advance_coverage(&self) -> bool {

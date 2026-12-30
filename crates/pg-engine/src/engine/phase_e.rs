@@ -506,6 +506,31 @@ impl Engine {
 
 #[cfg(any(test, feature = "test-harness"))]
 impl Engine {
+    /// Catch an inverted index up for lifecycle tests.
+    #[doc(hidden)]
+    pub fn refresh_inverted_for_test(
+        &self,
+        index: &super::IndexEntry,
+        entry: &super::TableEntry,
+    ) -> Result<crate::planner::InvertedIndexMetadata> {
+        self.refresh_inverted(index, entry)
+    }
+
+    /// Count committed deletions still waiting for the snapshot horizon.
+    #[doc(hidden)]
+    pub fn deferred_inverted_delete_count_for_test(
+        &self,
+        index_oid: pg_storage::types::Oid,
+    ) -> usize {
+        self.deferred_inverted
+            .lock()
+            .get(&index_oid)
+            .map_or(0, |entries| entries.values().map(Vec::len).sum())
+    }
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+impl Engine {
     /// Invoke catalog compaction directly for the Stage 1 discriminating test.
     #[doc(hidden)]
     pub fn compact_catalog_relation_for_test(

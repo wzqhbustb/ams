@@ -71,3 +71,32 @@ GC removes excess dead versions while preserving current workload rows. Page cou
 
 
 The pre-existing Criterion commands also completed: `cargo bench -p pg-am-btree --bench create_index --bench btree_split` (median 2.9887s for `open_and_create_index_1m_rows`, 10.603s for `insert_wide_keys_sequential`) and `cargo bench -p pg-engine --bench m2c_btree_tps` (medians 1.5417s and 62.239ms at 1 thread, 4.7873s and 2.2916s at 100 threads). These are single-run local readings, not regression thresholds.
+
+
+## Stage 7b — inverted-index delayed deletion
+
+Date: 2026-12-29 (local release build, single run per row count)
+
+Command (both row counts run in one invocation):
+
+```bash
+cargo test --release -p pg-engine --test phase_e_inverted_lifecycle \
+  delayed_fulltext_reading -- --ignored --nocapture
+```
+
+The fixture builds an inverted index and a B+Tree on `docs(id)`, then inserts 100,000 or 1,000,000 rows containing `rust common`. A read transaction remains open while five rounds each update 100 rows. The reported `refresh_query_ms` covers a WAL refresh plus an inverted full-text query. `deferred` is the number of committed deletions retained for the reader. Every round used `InvertedScan` and returned all 100,000 / 1,000,000 rows visible to that snapshot; after the reader ends, the deferred list drains to zero.
+
+| Measurement | 100k rows | 1M rows |
+|---|---:|---:|
+| Deferred deletes, rounds 0–4 | 100 / 200 / 300 / 400 / 500 | 100 / 200 / 300 / 400 / 500 |
+| Refresh + query, round 0 | 739.321 ms | 7,622.366 ms |
+| Refresh + query, round 1 | 258.952 ms | 2,790.400 ms |
+| Refresh + query, round 2 | 269.520 ms | 2,762.403 ms |
+| Refresh + query, round 3 | 253.713 ms | 3,098.235 ms |
+| Refresh + query, round 4 | 255.861 ms | 3,416.440 ms |
+| Result rows in every round | 100,000 | 1,000,000 |
+| Deferred deletes after reader closes | 0 | 0 |
+
+These are local single-run readings, not regression thresholds. The larger first-round cost is expected because replay and index maintenance, rather than only the query, are included. The separate non-ignored lifecycle tests cover old snapshots (including `gc_once`), durable coverage, slot reuse, own writes, shared write-view capacity and retry, zero-token documents, duplicate documents, and tied BM25 scores; the release readings do not replace them.
+
+Tier 2 load acceptance on 2026-12-30 used `cargo test -p pg-engine --release --test phase3_tier2 -- --ignored --nocapture` and passed both tests (10,000 documents, 16 clients, 6,000 commits each). Commit-to-visible p95 was 686.562 ms with merge enabled and 436.688 ms with merge disabled, both below the 1 s assertion. This is the meaningful Tier 2 gate; the default-feature debug command leaves both tests ignored and is not an acceptance run.

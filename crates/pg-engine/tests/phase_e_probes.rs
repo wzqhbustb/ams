@@ -97,28 +97,6 @@ fn fulltext_with_extra_predicate_uses_inverted_index() {
     );
 }
 
-// Baseline failure: the read transaction returns SeqScan (reason=SnapshotFallback).
-#[test]
-#[ignore = "Phase E Stage 7b: another commit does not force a full-text SeqScan"]
-fn fulltext_read_transaction_keeps_inverted_scan_after_another_commit() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = prepare_fulltext_table(tmp.path());
-    let reader = engine.begin_txn().unwrap();
-    engine
-        .exec(
-            None,
-            "INSERT INTO docs (id, content, scope) VALUES (2, 'other', 'b')",
-        )
-        .unwrap();
-    assert_plan(
-        &engine,
-        &reader,
-        "SELECT id FROM docs WHERE content @@ 'rust'",
-        &["InvertedScan"],
-        &["SnapshotFallback", "SeqScan"],
-    );
-}
-
 // Baseline failure: count(*) is not accepted by the parser.
 #[test]
 #[ignore = "Phase E Stage 8: count(*) and a parameter LIMIT parse"]
@@ -249,28 +227,6 @@ fn in_and_bm25_score_order_by_parse() {
             "SELECT id FROM docs WHERE id IN (1, 2) ORDER BY bm25_score(content, 'rust') DESC, id",
         )
         .unwrap();
-}
-
-// Baseline failure: own writes currently return SnapshotFallback, not OwnInvertedWrites.
-#[test]
-#[ignore = "Phase E Stage 7b: own writes force OwnInvertedWrites"]
-fn fulltext_after_own_writes_uses_named_fallback() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let engine = prepare_fulltext_table(tmp.path());
-    let txn = engine.begin_txn().unwrap();
-    engine
-        .exec(
-            Some(&txn),
-            "INSERT INTO docs (id, content, scope) VALUES (2, 'writer', 'a')",
-        )
-        .unwrap();
-    assert_plan(
-        &engine,
-        &txn,
-        "SELECT id FROM docs WHERE content @@ 'rust'",
-        &["SeqScan", "OwnInvertedWrites"],
-        &["InvertedScan"],
-    );
 }
 
 fn assert_stage(error: &EngineError, stage: &str) {
